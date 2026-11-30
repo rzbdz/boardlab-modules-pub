@@ -305,17 +305,17 @@ async function siteCommand({ client, args, argv, flag, json, out }: RemoteContex
 }
 
 const site: Command = {
-  name: 'site', noBoard: true, usage: ['site show | pull | push | sync | set <种类> <id> -f <文件> | remove <种类> <id>\tbsp 站点：SDK、编译服务器和 SoC 资料，boardd 保存、同步到每台板卡主机；skill <id> 是 SDK 自己的 SKILL.md（见 boardlab site help）'],
+  name: 'site', noBoard: true, usage: ['site show | pull | push | sync | set <种类> <id> -f <文件> | remove <种类> <id>\tbsp 站点：SDK、编译服务器和 SoC 资料，boardd 保存、同步到每台板卡主机；skill <id> 是 SDK 自己的 SKILL.md（boardlab site help 看全部）'],
   run: siteCommand,
 }
 
 const sdk: Command = {
-  name: 'sdk', noBoard: true, usage: ['sdk <操作> …\tSDK：在构建服务器上租源码树、编译、读写文件、跑命令；skill <sdk> 取 SDK 自己的 SKILL.md（boardd 那边的 boardctrl sdk 执行，见 boardlab sdk help）'],
+  name: 'sdk', noBoard: true, usage: ['sdk <操作> …\tSDK：在构建服务器上租源码树、编译、读写文件、跑命令；skill <sdk> 取 SDK 自己的 SKILL.md（boardd 那边的 boardctrl sdk 执行；boardlab sdk help 看全部）'],
   run: sdkCommand,
 }
 
 const registry: Command = {
-  name: 'registry', noBoard: true, usage: ['registry sdk <操作> … | registry hosts\tSDK 目录（SDK、启动和刷机流程、构建服务器）：看、改、回滚，改动推到各板卡主机（见 boardlab registry help）'],
+  name: 'registry', noBoard: true, usage: ['registry sdk <操作> … | registry hosts\tSDK 目录（SDK、启动和刷机流程、构建服务器）：看、改、回滚，改动推到各板卡主机；boardlab registry help 看全部'],
   run: ({ client, argv, json }) => registryCommand(client, argv, json),
 }
 
