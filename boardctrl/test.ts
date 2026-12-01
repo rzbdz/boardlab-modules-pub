@@ -12,10 +12,17 @@ describe('a host event, as lab news', () => {
     }
   })
 
-  it('does NOT re-list on a lease change: boardd renews its own lease at every sync, and that is a dut.leased', () => {
+  it('does NOT re-list on boardd\'s own lease renewal: that is what boardd does at every sync, so reacting would loop', () => {
     // Reacting to this would sync -> renew -> emit dut.leased -> sync ... every couple of seconds. Keep it ignored.
     expect(newsOf({ topic: 'dut.leased', data: { host: 'h1', dut: 'b1', holder: 'boardlab:user:me' } })).toBeNull()
-    expect(newsOf({ topic: 'dut.released', data: { host: 'h1', dut: 'b1' } })).toBeNull()
+    expect(newsOf({ topic: 'dut.released', data: { host: 'h1', dut: 'b1', holder: 'boardlab:user:me' } })).toBeNull()
+    // Not by us: someone leased or let go of the board directly on the host, and `heldBy` is what `lock` reads.
+    expect(newsOf({ topic: 'dut.leased', data: { host: 'h1', dut: 'b1', holder: 'user:bob' } })).toEqual({ news: { kind: 'hosts', host: 'h1' } })
+    expect(newsOf({ topic: 'dut.released', data: { host: 'h1', dut: 'b1', holder: 'user:bob' } })).toEqual({ news: { kind: 'hosts', host: 'h1' } })
+  })
+
+  it('re-lists after a board is refreshed or updated on the host: its name, model or SoC may have changed', () => {
+    for (const topic of ['dut.refreshed', 'dut.updated']) expect(newsOf({ topic, data: { host: 'h1' } })).toEqual({ news: { kind: 'hosts', host: 'h1' } })
   })
 
   it('turns a port change into ports news and forgets the host\'s stale snapshot', () => {

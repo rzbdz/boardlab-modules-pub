@@ -38,11 +38,11 @@ type HostEvent = { host?: string, topic?: string, data?: Record<string, any> }
  * What a host event tells boardd about a lab, or null for an event that changes nothing it lists. `forget` drops a
  * cached host view whose port snapshot the event invalidated.
  *
- * Lease changes (`dut.leased` / `dut.released`) are deliberately absent: boardd renews its own host lease at every
- * sync, that renewal is itself a `dut.leased`, and turning it into a "list the boards again" would sync, renew, and
- * emit `dut.leased` once more -- a tight loop that spawned a `boardctrl dut acquire` (and a `watch` line) every
- * couple of seconds. A lease someone else takes shows on their next action or the minute's sync, which is soon enough
- * to update a list.
+ * boardd's own lease renewals (`dut.leased` under `HOLDER_PREFIX`) are deliberately absent: boardd renews its host
+ * lease at every sync, that renewal is itself a `dut.leased`, and turning it into a "list the boards again" would
+ * sync, renew, and emit `dut.leased` once more -- a tight loop that spawned a `boardctrl dut acquire` (and a `watch`
+ * line) every couple of seconds. A lease someone else takes directly on the host is news (it is what `heldBy` and a
+ * refused `lock` read), so it is listed; only our own renewals are left out.
  */
 export function newsOf(event: HostEvent): { news: LabNews, forget?: string } | null {
   const data = event.data ?? {}
@@ -52,8 +52,10 @@ export function newsOf(event: HostEvent): { news: LabNews, forget?: string } | n
   if (event.topic === 'registry.ports' && host) return { news: { kind: 'ports', host, added: flat(data.added), removed: flat(data.removed) }, forget: host }
   if (event.topic === 'registry.announced' && host) return { news: { kind: 'hosts', host } }
   if (event.topic === 'dut.ports' && at) return { news: { kind: 'ports', host: at, added: flat(data.added), removed: flat(data.removed) }, forget: at }
-  // A board registered, removed, renamed, or a slot came and went: list the boards again. (Not a lease change; see above.)
-  if (at && /^dut\.(added|removed|renamed|slots|attention|rebuilt)/.test(event.topic ?? '')) return { news: { kind: 'hosts', host: at } }
+  // A board registered, removed, renamed after a re-read, or a slot came and went: list the boards again.
+  if (at && /^dut\.(added|removed|renamed|refreshed|updated|slots|attention|rebuilt)/.test(event.topic ?? '')) return { news: { kind: 'hosts', host: at } }
+  // A lease taken or given back by someone other than boardd: `heldBy` changed, so the list is read again.
+  if (at && /^dut\.(leased|released)/.test(event.topic ?? '') && typeof data.holder === 'string' && !data.holder.startsWith(HOLDER_PREFIX)) return { news: { kind: 'hosts', host: at } }
   return null
 }
 
@@ -684,7 +686,9 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         // The board host pulls the SDK's build from its build server and runs the SDK's boot recipe.
         const job = await boardctrlCli<{ lines?: string[] }>(config, ['dut', 'boot', device, '--sdk', sdk.sdk, '--method', sdk.method,
           ...(sdk.variant ? ['--variant', sdk.variant] : []), ...(sdk.brk ? ['--break', sdk.brk] : []),
-          ...(sdk.bootArgs ? ['--boot-args', sdk.bootArgs] : []),
+          // One token with the value inline: a command line often starts with `-` (dyndbg="-p ..."), and argparse
+          // reads a separate `--boot-args` followed by `-x` as a missing value.
+          ...(sdk.bootArgs ? [`--boot-args=${sdk.bootArgs}`] : []),
           ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(progress, report), undefined, signal, at)
         return (job.lines ?? []).join('\n')
       },
