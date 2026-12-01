@@ -658,6 +658,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         // The board host pulls the SDK's build from its build server and runs the SDK's boot recipe.
         const job = await boardctrlCli<{ lines?: string[] }>(config, ['dut', 'boot', device, '--sdk', sdk.sdk, '--method', sdk.method,
           ...(sdk.variant ? ['--variant', sdk.variant] : []), ...(sdk.brk ? ['--break', sdk.brk] : []),
+          ...(sdk.bootArgs ? ['--boot-args', sdk.bootArgs] : []),
           ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(progress, report), undefined, signal, at)
         return (job.lines ?? []).join('\n')
       },
