@@ -156,6 +156,42 @@ describe('the notification bus', () => {
     await expect(call(lab, 'GET', '/api/alerts/records/999')).rejects.toMatchObject({ code: 'not-found' })
   })
 
+  it('tells about a failed run once, not again on every start, and still tells about the next one', async () => {
+    // A run that fails after this boardd is up is news, once. A failed run already in the store when a boardd starts is
+    // history — its alert was sent then — so a start records the store's end and a restart resumes after it. The restart
+    // used to re-read every failure it still held on each start (a reset that failed once came back at every boardd
+    // start, as if it had just happened).
+    const db = join(dir(), 'alerts-runs.sqlite')
+    const sent: string[] = []
+    const post = async (_url: string, payload: any) => { sent.push(JSON.stringify(payload)); return { ok: true, detail: 'HTTP 200' } }
+    const alertOf = (what: string) => sent.filter(item => item.includes(what)).length
+    const first = new BoardLab({ db: openDatabase(db), modules: [alerts({ post, tickMs: 20 })] })
+    await call(first, 'POST', '/api/alerts/channels', { id: 'lab', kind: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/00000000-0000-0000-0000-000000000000' })
+    // A failure in a boardd that has started watching is news, once…
+    await expect(first.kernel.doing(['board-1'], 'reset', '复位', 'user:dana', async () => { throw new Error('GPIO timeout') })).rejects.toThrow('GPIO timeout')
+    first.start()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(alertOf('复位失败')).toBe(1)
+    // One that fails while this boardd runs is sent once, and the position moves past it.
+    await expect(first.kernel.doing(['board-2'], 'boot', '内存启动', 'user:dana', async () => { throw new Error('no USB') })).rejects.toThrow('no USB')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(alertOf('内存启动失败')).toBe(1)
+    first.stop(); first.kernel.db.close()
+    // The same database, a new boardd: nothing old is sent again, not even one that failed before its first look…
+    const restarted = new BoardLab({ db: openDatabase(db), modules: [alerts({ post, tickMs: 20 })] })
+    restarted.start()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(alertOf('复位失败')).toBe(1)
+    expect(alertOf('内存启动失败')).toBe(1)
+    // …and the next failure is still news, once.
+    await expect(restarted.kernel.doing(['board-3'], 'flash', '刷机', 'user:dana', async () => { throw new Error('no board') })).rejects.toThrow('no board')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    restarted.stop(); restarted.kernel.db.close()
+    expect(alertOf('刷机失败')).toBe(1)
+    expect(alertOf('复位失败')).toBe(1)
+    expect(alertOf('内存启动失败')).toBe(1)
+  })
+
   it('bounds even the first line and leaves a short cause unchanged', () => {
     const long = '板'.repeat(CARD_BODY + 30)
     for (const body of [long, `${long}\nconsole output`]) {

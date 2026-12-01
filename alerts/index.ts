@@ -77,6 +77,8 @@ export interface AlertOptions {
   post?: (url: string, payload: unknown) => Promise<{ ok: boolean, detail: string | null, status?: number }>
   /** The machine a card's footer names: a chat group collects alerts from more than one boardd. The release comes from ctx. */
   machine?: string
+  /** How often a finished run is looked for (default 5 s); tests pass a short one. */
+  tickMs?: number
 }
 
 const TABLE = `CREATE TABLE IF NOT EXISTS alerts (
@@ -225,6 +227,7 @@ export function alerts(options: AlertOptions = {}): Module<{ raise(alert: { topi
   const shown = options.shown ?? 20
   const post = options.post ?? defaultPost
   const machine = options.machine
+  const tickMs = options.tickMs ?? 5000
   return {
     id: 'alerts',
     title: '通知',
@@ -323,10 +326,20 @@ export function alerts(options: AlertOptions = {}): Module<{ raise(alert: { topi
         const e = event as { type?: string, board?: string, message?: string | null }
         if (e.type === 'attention' && e.board && e.message) void raise({ topic: 'attention', board: e.board, title: `${e.board}：等人操作`, body: e.message, actor: 'boardd' }).catch(() => {})
       })
-      let seen = 0
+      // Where the run store was read up to, kept in the settings: a restart resumes after the runs it has already told
+      // about. Starting from zero re-announced every failed run the store still held on each boardd start — one old
+      // reset failure pushed to the group again at every restart, as if it had just happened. A boardd with no position
+      // yet (an upgrade to this) starts at the store's end: what is already there ended before this boardd looked, and
+      // its alert was sent then.
+      let seen = Number(k.setting('alerts.runs_seen') ?? 0) || 0
+      if (k.setting('alerts.runs_seen') === null) {
+        seen = Number((k.db.prepare('SELECT MAX(rowid) AS top FROM runs').get() as Row | undefined)?.top ?? 0)
+        k.setSetting('alerts.runs_seen', String(seen))
+      }
       const watchRuns = () => {
         const rows = k.db.prepare(`SELECT rowid AS ord, id, kind, label, holder, status, message FROM runs WHERE ended_at IS NOT NULL AND rowid > ? ORDER BY rowid`).all(seen) as Row[]
-        for (const row of rows) seen = Math.max(seen, Number(row.ord ?? 0))
+        const moved = rows.length ? Math.max(...rows.map(row => Number(row.ord ?? 0))) : seen
+        if (moved !== seen) k.setSetting('alerts.runs_seen', String((seen = moved)))
         const boards = (id: string) => (k.db.prepare('SELECT board FROM run_boards WHERE run=?').all(id) as Row[]).map(r => String(r.board))
         for (const row of rows) {
           if (String(row.status) === 'running') continue
@@ -339,7 +352,7 @@ export function alerts(options: AlertOptions = {}): Module<{ raise(alert: { topi
         }
       }
       // A finished run is seen within a few seconds: a failure is worth knowing about while a person is still near.
-      const timer = setInterval(() => { try { watchRuns() } catch { /* the store is not readable yet; next tick */ } }, 5000)
+      const timer = setInterval(() => { try { watchRuns() } catch { /* the store is not readable yet; next tick */ } }, tickMs)
       timer.unref?.()
       lab.addService(() => () => clearInterval(timer))
 
