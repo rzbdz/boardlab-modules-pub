@@ -31,6 +31,32 @@ const TIMEOUT_MS = 60_000
 const RESET_TIMEOUT_MS = 30 * 60_000
 const BOOT_TIMEOUT_MS = 30 * 60_000
 
+/** A boardctrl host event, and what it means for the lab's board list (see `newsOf`). */
+type HostEvent = { host?: string, topic?: string, data?: Record<string, any> }
+
+/**
+ * What a host event tells boardd about a lab, or null for an event that changes nothing it lists. `forget` drops a
+ * cached host view whose port snapshot the event invalidated.
+ *
+ * Lease changes (`dut.leased` / `dut.released`) are deliberately absent: boardd renews its own host lease at every
+ * sync, that renewal is itself a `dut.leased`, and turning it into a "list the boards again" would sync, renew, and
+ * emit `dut.leased` once more -- a tight loop that spawned a `boardctrl dut acquire` (and a `watch` line) every
+ * couple of seconds. A lease someone else takes shows on their next action or the minute's sync, which is soon enough
+ * to update a list.
+ */
+export function newsOf(event: HostEvent): { news: LabNews, forget?: string } | null {
+  const data = event.data ?? {}
+  const host = String(data.host ?? '')
+  const flat = (side: Record<string, string[]> | undefined) => [...(side?.tty ?? []), ...(side?.usb ?? []).map(item => item.split(' ')[0]!)]
+  const at = host || String(event.host ?? '')
+  if (event.topic === 'registry.ports' && host) return { news: { kind: 'ports', host, added: flat(data.added), removed: flat(data.removed) }, forget: host }
+  if (event.topic === 'registry.announced' && host) return { news: { kind: 'hosts', host } }
+  if (event.topic === 'dut.ports' && at) return { news: { kind: 'ports', host: at, added: flat(data.added), removed: flat(data.removed) }, forget: at }
+  // A board registered, removed, renamed, or a slot came and went: list the boards again. (Not a lease change; see above.)
+  if (at && /^dut\.(added|removed|renamed|slots|attention|rebuilt)/.test(event.topic ?? '')) return { news: { kind: 'hosts', host: at } }
+  return null
+}
+
 /** The controller CLI on this machine: `boardctrl` when it is installed, else the old `bsp`. */
 export function cliName(): string {
   const found = (process.env.PATH ?? '').split(':').filter(Boolean).find(dir => existsSync(join(dir, 'boardctrl')))
@@ -716,15 +742,10 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
           for (const line of lines) {
             let event: { host?: string, topic?: string, data?: Record<string, any> }
             try { event = JSON.parse(line) } catch { continue }
-            const data = event.data ?? {}
-            const host = String(data.host ?? '')
-            const flat = (side: Record<string, string[]> | undefined) => [...(side?.tty ?? []), ...(side?.usb ?? []).map(item => item.split(' ')[0]!)]
-            const at = host || String(event.host ?? '')
-            if (event.topic === 'registry.ports' && host) { forgetHost(config, host); onNews({ kind: 'ports', host, added: flat(data.added), removed: flat(data.removed) } satisfies LabNews) }
-            else if (event.topic === 'registry.announced' && host) onNews({ kind: 'hosts', host })
-            else if (event.topic === 'dut.ports' && at) { forgetHost(config, at); onNews({ kind: 'ports', host: at, added: flat(data.added), removed: flat(data.removed) } satisfies LabNews) }
-            // A board registered, removed, renamed, leased elsewhere, or a slot came and went: list the boards again.
-            else if (at && /^dut\.(added|removed|renamed|slots|leased|released|attention|rebuilt)/.test(event.topic ?? '')) onNews({ kind: 'hosts', host: at })
+            const mapped = newsOf(event)
+            if (!mapped) continue
+            if (mapped.forget) forgetHost(config, mapped.forget)
+            onNews(mapped.news)
           }
         })
         // The stream is half boardctrl's stdin, which never ends: its output ending (or the stream failing) is the end.
