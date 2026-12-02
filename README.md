@@ -1,35 +1,55 @@
-# boardlab-modules-pub
+<h1 align="center">boardlab modules</h1>
 
-boardlab 的公共模块市场：随 boardlab 发布的模块之外，可以从这里装模块。一个模块就是一段注册到 boardd 的代码，装上以后和随 boardlab 发的模块一样：同样的配置、同样的 `inject`/`provide`、同样的页面和接口。
+<p align="center">
+  <b>The public module market for boardlab.</b><br>
+  Install these modules on a boardd and it gains capabilities the distribution does not ship —<br>
+  image markets, human requests, notifications, serial watch, remote board hosts and more.
+</p>
+
+<p align="center">
+  <img alt="Market for boardlab" src="https://img.shields.io/badge/market-for%20boardlab-171a20?style=flat-square">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-black?style=flat-square">
+</p>
+
+---
+
+boardlab ships a set of modules; a **module market** is a git repository of more. A market module is registered into
+boardd exactly like a shipped module — same configuration, same `inject`/`provide` services, same page views and API —
+but it lives here, evolves on its own schedule, and reaches a lab that chooses it.
 
 ```sh
 boardlab market add pub git@github.com:rzbdz/boardlab-modules-pub.git
 boardlab market show pub
 ```
 
-然后在 boardd 的 `boardd.json` 的 `modules` 里写上要装的模块，重启 boardd。
+Then name the modules you want in boardd's `boardd.json` under `modules` and restart boardd. A module that is not
+enabled is simply not present; nothing else changes.
 
-## 市场里有什么
+## What is in the market
 
-| 模块 | 带来什么 | 标签 |
+| Module | What it brings | Tags |
 | --- | --- | --- |
-| `nexus-images` | Nexus raw 仓库的镜像市场 | `images` `market` |
-| `human` | 人工请求：AI 请人插拔线、接板子、按按钮，人点「我做好了」；带 `boardlab ask` 命令 | `human` |
-| `feedback` | 反馈：AI 用 boardlab 时提的请求，维护的人看和关闭；带 `boardlab feedback` 命令 | `feedback` |
-| `alerts` | 通知总线：失败、等人、老化匹配记下来，推到飞书群（交互式卡片）或页面；带 `boardlab alerts` 命令 | `notifications` |
-| `console-watch` | 串口监控：老化/长跑时盯多块板的串口，命中或缺行发到通知总线；带 `boardlab watch` 命令，要 `alerts` | `console` `watch` |
-| `market` | 模块市场自己的页面：加市场、装/卸模块、拉新版本并让 boardd 重新加载 | `module` `market` |
-| `sftp-images` | 构建服务器上的目录（ssh）：每个目录是一个文件夹，里面符合 glob 的文件是镜像 | `images` `ssh` |
-| `clients` | 给编译机、笔记本装 boardlab 命令行，连到这台 boardd：加机器、装、看状态、删（页面上做） | `clients` `ssh` |
-| `local` | 接在本机上的板子：槽位、serial-mux 串口、本机 fastboot、扫描 | `lab` `boards` `serial` |
-| `home-assistant` | Home Assistant 上的复位/下载开关，槽位跟着控制器走（要 `local`） | `lab` `boards` |
-| `script-slots` | 脚本驱动的槽位：智能插座之类的脚本复位（要 `local`） | `lab` `boards` |
-| `boardctrl` | boardctrl 板卡主机和 SDK：板子接在别的 Linux 机器上，boardd 用 ssh 装上 boardctrld；带 `boardlab host`、`boardlab registry` 等命令 | `lab` `boards` `sdk` |
-| `login-disable` | 串口免密登录：识别串口上的 Bianbu/Ubuntu/Debian，自己登录一次，把串口 getty 改成自动登录，可还原；带 `boardlab login-disable` 命令 | `console` `login` |
+| [`nexus-images`](nexus-images/module.ts) | An image market over a Nexus raw repository: a folder is a folder of the market, a file is an image. | `images` `market` |
+| [`human`](human) | Human requests: an agent asks a person to plug a cable, seat a board or press a button, and waits for the answer; adds `boardlab ask`. | `human` |
+| [`feedback`](feedback) | Feedback: requests an agent files while using boardlab, for a maintainer to read and close; adds `boardlab feedback`. | `feedback` |
+| [`alerts`](alerts) | A notification bus: failures, waiting human requests and aging-test hits reach a configured chat channel or the page; adds `boardlab alerts`. | `notifications` `alerts` |
+| [`console-watch`](console-watch) | Serial watch: follow many boards during a long run, and report a matched line or a missing one; adds `boardlab watch`. Needs `alerts`. | `console` `watch` `aging` |
+| [`market`](market) | The market page: add markets, install and remove modules, pull updates and reload boardd. | `module` `market` |
+| [`sftp-images`](sftp-images) | An image market over directories on a build server reached by SSH: files matching a glob are images. | `images` `market` `ssh` |
+| [`terminal`](terminal) | A shell in the browser: each tab is a tmux session on the boardd machine and survives a reload or a restart. | `terminal` |
+| [`boardlab`](boardlab) | Another boardd as a backend: one instance per remote lab, forwarding boards, locks, the queue and history to it. | `backend` `hub` |
+| [`clients`](clients) | Configure the CLI on build machines and laptops: add a machine, install boardlab there, see its state. | `clients` `ssh` |
+| [`local`](local) | Boards on this machine: slots, serial-mux consoles, local fastboot and scans. | `lab` `boards` `serial` |
+| [`home-assistant`](home-assistant) | Reset and download switches on Home Assistant, with slots that follow their controller. Needs `local`. | `lab` `boards` `home-assistant` |
+| [`script-slots`](script-slots) | Script-driven slots: reset a board through a smart plug or any script. Needs `local`. | `lab` `boards` `script` |
+| [`boardctrl`](boardctrl) | Board hosts and SDKs: boards on another Linux machine, reached by boardd over SSH; adds `boardlab host`, `boardlab registry` and more. | `lab` `boards` `boardctrl` `sdk` |
+| [`login-disable`](login-disable) | Password-free serial login: recognize Ubuntu or Debian on the console, log in once and switch serial getty to auto-login, reversibly; adds `boardlab login-disable`. | `console` `login` `serial` |
 
-## 写一个模块
+## Writing a module
 
-一个模块是市场里一个目录，入口在 `market.json` 里写了，默认是 `<模块>/module.js`（或 `index.js`、`module.ts`，Node 24 直接跑 TypeScript）。模块的默认导出是 `{ id, title, setup }`：
+A module is one directory in the market. Its entry point is named in `market.json`; by default it is
+`<module>/module.js` (or `index.js`, or `module.ts` — Node 24 runs TypeScript directly). The module's default export
+is `{ id, title, setup }`:
 
 ```ts
 import type { Module } from 'boardlab'
@@ -37,39 +57,45 @@ import type { Module } from 'boardlab'
 export default {
   id: 'hello', title: 'Hello',
   setup(lab, ctx) {
-    lab.api.addOne('hello', { method: 'GET', path: '/api/hello', about: '打个招呼', handle: () => ({ text: `hello, ${ctx.config.name ?? 'world'}` }) })
+    lab.api.addOne('hello', {
+      method: 'GET', path: '/api/hello', about: 'Say hello',
+      handle: () => ({ text: `hello, ${ctx.config.name ?? 'world'}` }),
+    })
     return {}
   },
 } satisfies Module
 ```
 
-- `import 'boardlab'` 得到的是 boardd 自己那套（`BoardError`、`TextReply`、市场、lab 的类型），不需要 `node_modules`，别的包也不会被解析。
-- `setup(lab, ctx)` 里注册的一切随模块卸载一起撤销：`ctx.effect`、`ctx.on`、`ctx.provide`，以及 `lab.…` 上带 undo 的那些调用。
-- `inject` 声明需要的服务，`provide` 声明提供的服务：缺的服务没人给时，模块在 boardd 里是「等着」，不会启动。
-- 模块更新在 boardd 下次启动生效。
+- `import 'boardlab'` resolves to the SDK boardd itself carries — `BoardError`, `TextReply`, market and lab types —
+  so the module needs no `node_modules` of its own and bundles nothing else.
+- Everything `setup(lab, ctx)` registers is undone when the module is unloaded: `ctx.effect`, `ctx.on`, `ctx.provide`,
+  and the `lab.…` calls that return an undo.
+- `inject` names services the module needs and `provide` names services it offers. A module whose injected service has
+  no provider waits in boardd rather than starting half-configured.
+- A module update takes effect the next time boardd starts.
 
-### 页面、命令和帮助
+### Page parts, commands and help
 
-市场里的模块可以带三样和它一起走的东西，都在 `market.json` 那一项里写：
+A market module can carry three things with it, each named in its `market.json` entry:
 
-| 字段 | 是什么 |
+| Field | What it is |
 | --- | --- |
-| `ui` | 页面部分：`{ module, views }`，浏览器直接 import 这个文件。必须 `import … from 'boardlab/ui'`（页面的 import map 指到 boardd 自己的 SDK），不能 import 市场里的别的文件 |
-| `cli` | `boardlab` 命令：导出 `{ title, commands }`（`RemoteCommandGroup`）。命令在装了模块的 boardd 上跑，用 `ctx.client` 访问 boardd |
-| `docs` | 帮助页目录，默认是入口旁边的 `docs/`。每个 `.md` 是一页，名字是 `<模块>/<文件名>`，页面上 `view.help` 写这个名字 |
+| `ui` | Its page part: `{ module, views }`, imported by the browser directly. It must `import … from 'boardlab/ui'` (the page's import map points at boardd's own SDK) and must not import other files from the market. |
+| `cli` | `boardlab` commands: exports `{ title, commands }` (a `RemoteCommandGroup`). They run on the boardd that has the module and reach it through `ctx.client`. |
+| `docs` | A help page directory, `docs/` beside the entry by default. Each `.md` is a page named `<module>/<file>`, which a view's `help` field refers to. |
 
-`ui` 写的是**浏览器能直接跑的文件**（`.js`）。用 TypeScript 写源码的话，把它编译好再提交：
+`ui` names a file the **browser runs directly** (`.js`). Write it in TypeScript and build it before committing:
 
 ```sh
-pnpm build     # 每个带 ui 的模块：<模块>/ui.ts -> <模块>/ui.js，把 boardlab/ui 留在外面
+pnpm build     # each module with a ui: <module>/ui.ts -> <module>/ui.js, with boardlab/ui left external
 ```
 
-`ui.js` 是构建产物，也要提交：市场是 git clone 的，boardd 不编译。
+`ui.js` is a build product and is committed too: the market is a git clone, and boardd does not compile it.
 
 ```ts
 export const ui = {
   module: 'hello',
-  views: (state) => [{ id: 'hello', slot: 'page', title: 'Hello', help: 'hello/hello', body: [] }],
+  views: () => [{ id: 'hello', slot: 'page', title: 'Hello', help: 'hello/hello', body: [] }],
 }
 ```
 
@@ -77,17 +103,30 @@ export const ui = {
 export const commands = {
   title: 'Hello', id: 'hello',
   commands: [{
-    name: 'hello', noBoard: true, usage: ['hello [名字]\t打个招呼'],
+    name: 'hello', noBoard: true, usage: ['hello [name]\tSay hello'],
     async run({ args, client }) { console.log(await client.call('GET', '/api/hello')) },
   }],
 }
 ```
 
-模块在市场里的依赖就用 `inject`：`nexus-spacemit` 写 `inject: ["nexus"]`，而不是把目录套进 `nexus/` 里。
+Take dependencies between modules through `inject`, not by nesting directories: a module that needs another's
+service declares `inject: ["that-service"]`.
 
-## 加上一个模块
+## Adding a module
 
-1. `mkdir <模块>`，写 `<模块>/module.js`（或`.ts`）。
-2. 在 `market.json` 的 `modules` 里加一项：`id`、`title`、`about`、`tags`、`inject`/`provide`，有页面、命令或帮助就再写 `ui`、`cli`、`docs`。
-   页面部分用 `pnpm build` 编译，和源码一起提交。
-3. 提交，推上来。装了市场的机器 `boardlab market update pub` 就能看到改了什么。
+1. `mkdir <module>` and write `<module>/module.js` (or `.ts`).
+2. Add an entry to `market.json` under `modules`: `id`, `title`, `about`, `tags`, `inject`/`provide`, plus `ui`,
+   `cli` or `docs` when the module has them. Build the page part with `pnpm build` and commit it with the source.
+3. Commit and push. A lab that has the market sees the change with `boardlab market update pub`.
+
+## Development
+
+```sh
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm build
+```
+
+`tsconfig.json` resolves `boardlab` through a checkout of [better-boardlab](https://github.com/rzbdz/better-boardlab)
+beside this repository, so keep the two checkouts side by side when working on a module.
