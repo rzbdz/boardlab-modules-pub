@@ -10,7 +10,7 @@
 import { call, custom, text, type ModuleUi, type PageState, type Values, type ViewContext, type View } from 'boardlab/ui'
 
 interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'idle' }
-interface Snapshot { host: string, reachable: boolean, reason?: string | null, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
+interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
 
 let debuggers: Debugger[] = []
 let snapshots: Snapshot[] = []
@@ -63,6 +63,8 @@ function manager(boards: string[], here: string | undefined): any[] {
   // failed read as one rather than as an empty list.
   if (!read) body.push(text(failed ? '读不到调试器：boardd 暂时没有回答（稍后自动重试）。' : '正在读调试器…', failed ? 'warn' : 'neutral'))
   else if (!debuggers.length) body.push(text('还没有调试器。在 boardd.json 里给 jtag-debugger 加上 hosts（id、ssh、tcl、gdb）。', 'warn'))
+  // A target list that is empty because its first read has not come back says so, rather than "there are none".
+  else if (snapshots.some(item => item.reading) && !snapshots.some(item => (item.targets?.length ?? 0) > 0)) body.push(text('正在读目标和寄存器…', 'neutral'))
   for (const item of debuggers) {
     const snap = snapOf(item.id)
     const attached = item.attached

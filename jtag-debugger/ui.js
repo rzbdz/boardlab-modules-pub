@@ -43,6 +43,7 @@ function manager(boards, here) {
   const body = [];
   if (!read) body.push(text(failed ? "\u8BFB\u4E0D\u5230\u8C03\u8BD5\u5668\uFF1Aboardd \u6682\u65F6\u6CA1\u6709\u56DE\u7B54\uFF08\u7A0D\u540E\u81EA\u52A8\u91CD\u8BD5\uFF09\u3002" : "\u6B63\u5728\u8BFB\u8C03\u8BD5\u5668\u2026", failed ? "warn" : "neutral"));
   else if (!debuggers.length) body.push(text("\u8FD8\u6CA1\u6709\u8C03\u8BD5\u5668\u3002\u5728 boardd.json \u91CC\u7ED9 jtag-debugger \u52A0\u4E0A hosts\uFF08id\u3001ssh\u3001tcl\u3001gdb\uFF09\u3002", "warn"));
+  else if (snapshots.some((item) => item.reading) && !snapshots.some((item) => (item.targets?.length ?? 0) > 0)) body.push(text("\u6B63\u5728\u8BFB\u76EE\u6807\u548C\u5BC4\u5B58\u5668\u2026", "neutral"));
   for (const item of debuggers) {
     const snap = snapOf(item.id);
     const attached = item.attached;

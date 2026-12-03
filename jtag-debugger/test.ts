@@ -199,6 +199,37 @@ describe('a debugger is a resource, not a slot', () => {
   })
 })
 
+describe('the debuggers answer', () => {
+  it('returns at once, saying a snapshot is still being read, and refreshes behind it', async () => {
+    // The fake ssh answers `targets` only when asked for a capture; give this test an answer that names targets (and
+    // put the shared fake back afterwards, so the tests after this one see what they expect).
+    const script = join(fake.dir, 'ssh')
+    const original = readFileSync(script, 'utf8')
+    writeFileSync(script, [
+      '#!/bin/sh',
+      `printf '%s\n' "$*" >> '${fake.dir}/calls.log'`,
+      'case "$*" in',
+      '  *python3*reg*) printf "pc: 0xffffffff80e56de8\n" ;;',
+      '  *python3*) printf "    TargetName         Type       Endian TapName            State       \n--  ------------------ ---------- ------ ---------------- ------------\n 0  k3.x100.0          riscv      little k3.cpu             halted\n" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    try {
+      const made = lab('snapshot-fresh')
+      const started = Date.now()
+      const first = await call(made, 'GET', '/api/jtag/debuggers')
+      // The fake ssh answers at once, so this mostly pins the shape: the first answer does not wait for a host read.
+      expect(Date.now() - started).toBeLessThan(2000)
+      expect(first.snapshots[0]).toMatchObject({ host: 'k3-75', reading: true })
+      // The read that was started behind it lands in the cache for the next draw.
+      let next = first
+      for (let i = 0; i < 50 && next.snapshots[0].reading; i++) { await new Promise(resolve => setTimeout(resolve, 20)); next = await call(made, 'GET', '/api/jtag/debuggers') }
+      expect(next.snapshots[0].reading).toBeUndefined()
+      expect(next.snapshots[0].targets.length).toBeGreaterThan(0)
+    } finally { writeFileSync(script, original) }
+  })
+})
+
 describe('a board that goes away', () => {
   it('takes its debugger back to idle, and ends the gdb holding the probe', async () => {
     const made = lab('reap')

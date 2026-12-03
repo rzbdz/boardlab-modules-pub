@@ -163,6 +163,9 @@ export function parseTargets(text: string): Target[] {
 
 export interface Snapshot {
   host: string
+  /** The first read for this host has not come back yet: the lists are empty because they are not known, not because
+   *  the target has none. */
+  reading?: boolean
   reachable: boolean
   reason?: string | null
   targets: Target[]
@@ -263,17 +266,36 @@ export function module(settings: JtagSettings): Module {
       }
       lab.kernel.schema(`CREATE TABLE IF NOT EXISTS jtag_attachments (
         debugger TEXT PRIMARY KEY, board TEXT NOT NULL, holder TEXT NOT NULL, since TEXT NOT NULL)`)
-      // The last snapshot per debugger, answered for a few seconds instead of asking the host on every page draw: the
-      // page asks every 4 s and the panel is opened often, while `targets` over ssh is a round trip each time. Belt and
-      // braces: a short TTL, and a forced read on attach/reset.
+      // The last snapshot per debugger: the page asks every 4 s and the panel is opened often, while `targets` over
+      // ssh is a round trip each time. A read answers from what it has at once — however old — and refreshes behind it,
+      // so a draw never waits on the host; a forced read (attach, reset, the state watch) waits, because it is what a
+      // person is looking for.
       const cache = new Map<string, { at: number, snap: Snapshot }>()
       const SNAP_TTL = 2500
+      const reading = new Set<string>()
+      /** Ask the host again unless a read is already under way; the answer lands in the cache for the next draw. */
+      const requery = (host: HostSetting) => {
+        if (reading.has(host.id)) return
+        reading.add(host.id)
+        snapshot(host)
+          .then(snap => cache.set(host.id, { at: Date.now(), snap }))
+          .catch(() => {})
+          .finally(() => reading.delete(host.id))
+      }
       const snapshots = async (hosts: HostSetting[], force = false): Promise<Snapshot[]> => Promise.all(hosts.map(async host => {
         const known = cache.get(host.id)
-        if (!force && known && Date.now() - known.at < SNAP_TTL) return known.snap
-        const snap = await snapshot(host)
-        cache.set(host.id, { at: Date.now(), snap })
-        return snap
+        if (force) {
+          const snap = await snapshot(host)
+          cache.set(host.id, { at: Date.now(), snap })
+          return snap
+        }
+        // Nothing yet (the first draw after a start, or just after an attach): read once, so the window is not empty.
+        if (!known) {
+          requery(host)
+          return { host: host.id, reachable: true, targets: [], registers: [], at: new Date().toISOString(), reading: true } as Snapshot
+        }
+        if (Date.now() - known.at >= SNAP_TTL) requery(host)
+        return known.snap
       }))
       const attachments = (): Attachment[] => (lab.kernel.db.prepare('SELECT * FROM jtag_attachments ORDER BY since').all() as Array<Record<string, unknown>>)
         .map(row => ({ debuggerId: String(row.debugger), board: String(row.board), holder: String(row.holder), since: String(row.since) }))
