@@ -464,9 +464,10 @@ var ui = {
     const board = context.board ? state.boards.find((item) => item.name === context.board) : void 0;
     if (board) {
       const labBoard = !!board.lab && !board.lab.empty && labs.some((lab) => lab.id === board.lab.id);
-      const home = labBoard ? labs.find((lab) => lab.id === board.lab.id) : void 0;
-      if (!labBoard) return [];
       if (hasDebug(board)) void readDebug(board.name);
+      const debug = debugView(board);
+      if (!labBoard) return debug.length ? [{ id: "boardctrl-debug", slot: "board", title: "\u8C03\u8BD5", body: debug }] : [];
+      const home = labs.find((lab) => lab.id === board.lab.id);
       return [{
         id: "boardctrl-board",
         slot: "board",
@@ -549,7 +550,7 @@ function debugPath(board) {
   return paths.get(board) ?? null;
 }
 function hasDebug(board) {
-  return !!board.lab?.debug;
+  return !!(board.debug ?? board.lab?.debug);
 }
 function readDebug(board, refresh = false) {
   if (!refresh && paths.has(board)) return Promise.resolve(paths.get(board) ?? null);
