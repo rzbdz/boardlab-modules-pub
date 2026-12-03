@@ -123,11 +123,15 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
   const global = (config: LabConfig, host?: string) => ['--json', '--stateless', ...(direct(config) ? ['--url', boardctrldUrl(config)]
     : host ? ['-r', host] : config.username.trim() ? ['-r', config.username.trim()] : [])]
   const site = options.stateDir ? statePath(options.stateDir, 'boardctrl/site') : null
-  const env = (config: LabConfig) => cliEnv({ config, site, sshKey: options.sshKey, direct: direct(config), url: registryUrl(config) })
+  /** A board's own control lines are changed by whoever holds its lease, never by the shared host token alone: every
+   *  command that acts on a board presents the lease boardd holds on it, so the host lets it through. */
+  const env = (config: LabConfig, target?: { readonly lease: string | null }) => ({
+    ...cliEnv({ config, site, sshKey: options.sshKey, direct: direct(config), url: registryUrl(config) }), ...(target?.lease ? { BOARDCTRL_LEASE: target.lease } : {}),
+  })
   /** Run a boardctrl command; `signal` stops it as `cancellable` says (`dut`/`job cancel` under the lease of `on`, the board). */
   const boardctrlCli = async <T>(config: LabConfig, args: string[], timeoutMs = TIMEOUT_MS, onStderr?: (line: string) => void, host?: string, signal?: AbortSignal, on?: { readonly device: string, readonly lease: string | null }): Promise<T> => {
     const result = await cancellable(
-      (onLine, kill) => run([...global(config, host), ...args], { env: env(config), timeoutMs, onStderr: onLine, signal: kill }),
+      (onLine, kill) => run([...global(config, host), ...args], { env: env(config, on), timeoutMs, onStderr: onLine, signal: kill }),
       (what, at) => boardctrlCli(config, what, 60_000, undefined, at ?? host),
       { onStderr, signal, stop: on ? () => ['dut', 'cancel', on.device, ...lease(on.lease)] : undefined, jobArgs: on ? () => lease(on.lease) : undefined, graceMs: cancelGraceMs })
     let envelope: { ok: boolean, result?: T, warnings?: string[], error?: { code?: string, message?: string, hint?: string, details?: Record<string, unknown> } } | null = null
@@ -433,12 +437,12 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
           actions: CHANNEL_ACTIONS.filter(action => (pin.actions ?? []).includes(action) || (action === 'pulse' && pin.channel?.mode === 'relay') || (action === 'click' && pin.channel?.mode === 'button')),
         })))
       },
-      async set(config, { device }, channel, action, ms) {
+      async set(config, { device, lease: token }, channel, action, ms) {
         if (!channel.startsWith(`${device}/`)) throw new Error(`${channel} 不是 ${device} 的线（要以 ${device}/ 开头）`)
         // boardctrl groups the actions by channel kind: relays switch and pulse, buttons are pressed and clicked.
         const [group, verb] = ({ on: ['relay', 'on'], off: ['relay', 'off'], toggle: ['relay', 'toggle'], pulse: ['relay', 'pulse'], press: ['button', 'press'], release: ['button', 'release'], click: ['button', 'click'] } as const)[action]
         const timed = verb === 'pulse' || verb === 'click'
-        const result = await boardctrlCli<{ target?: string, state?: string }>(config, [group, verb, channel, ...(timed && ms ? ['--ms', String(ms)] : [])], TIMEOUT_MS + (ms ?? 0), undefined, await hostOfBoard(config, device))
+        const result = await boardctrlCli<{ target?: string, state?: string }>(config, [group, verb, channel, ...(timed && ms ? ['--ms', String(ms)] : [])], TIMEOUT_MS + (ms ?? 0), undefined, await hostOfBoard(config, device), undefined, { device, lease: token })
         return `${channel}：${verb}${timed && ms ? ` ${ms}ms` : ''}${result.state ? `，现在 ${result.state}` : ''}`
       },
     },

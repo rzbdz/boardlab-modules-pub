@@ -4,9 +4,11 @@
  * ssh tunnel per lab, opened on first use with boardd's key and kept while it is used. boardd adds the lab's token to
  * every request, so the browser never holds it, and only people may open it.
  *
- * The host's GPIO service does not check leases, and the token boardd adds gets past everything on the host: a change
- * made from the page while someone else holds one of the host's boards would work their board's lines under them. So
- * changes (POST) are refused while a board of the lab is locked by anyone but the caller; reading (GET) stays open.
+ * A board's own control lines (its reset, download and power lines) belong to whoever holds that board's lease: the
+ * host's GPIO service refuses a change to them from anyone else (`core/caller.py`, `X-Boardctrl-Lease`). boardd puts
+ * the leases it holds for the caller on the request, so the page works the lines of the boards that person holds and
+ * of boards nobody holds — setting one up before it is registered, say — while another lab member's board is refused
+ * at the host with who holds it. Reading (GET) stays open.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
@@ -14,7 +16,7 @@ import { createServer } from 'node:net'
 import { RawReply, BoardError, isHuman, type Endpoint, type BoardLab } from 'boardlab'
 
 /** Headers that belong to one hop, never passed on. */
-const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'cookie', 'authorization', 'x-bsp-token', 'content-length', 'origin', 'referer'])
+const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'cookie', 'authorization', 'x-bsp-token', 'x-boardctrl-lease', 'content-length', 'origin', 'referer'])
 const IDLE_MS = 10 * 60_000
 
 interface Tunnel { port: number, child: ChildProcess | null, ready: Promise<void>, used: number }
@@ -77,14 +79,19 @@ export function panelEndpoints(lab: BoardLab, options: { sshKey?: string | null,
     return tunnel.port
   }
 
-  /** Someone other than `holder` using a board of the lab: its lock in boardd, or a lease taken on the host itself. */
-  const otherHolder = (id: string, holder: string): { board: string, holder: string } | null => {
+  /**
+   * The host leases of the boards the caller holds here, as the host's header: boardd takes one for every lock, so a
+   * board the person holds opens its own lines and nobody else's does. A board nobody holds needs none (the host
+   * keeps its lines free).
+   */
+  const leases = (id: string, holder: string): string => {
+    const tokens: string[] = []
     for (const board of lab.boards.list()) {
-      if (board.lab?.id !== id) continue
-      const held = lab.locks.held(board.name)?.holder ?? board.lab.heldBy
-      if (held && held !== holder) return { board: board.name, holder: held }
+      if (board.lab?.id !== id || lab.locks.held(board.name)?.holder !== holder) continue
+      const token = lab.backends.route(board.name).target.lease
+      if (token) tokens.push(token)
     }
-    return null
+    return tokens.join(' ')
   }
 
   const pass = async ({ params, query, headers, caller, signal, body }: Parameters<Endpoint['handle']>[0], method: 'GET' | 'POST') => {
@@ -92,11 +99,8 @@ export function panelEndpoints(lab: BoardLab, options: { sshKey?: string | null,
     const id = String(params.lab ?? '')
     const settings = lab.backends.labSettings().find(item => item.id === id)
     if (!settings || settings.addedAs !== 'boardctrl') throw new BoardError('not-found', `没有 boardctrl 实验室 ${id}`)
-    if (method === 'POST') {
-      const other = otherHolder(id, caller.holder)
-      if (other) throw new BoardError('forbidden', `${other.board} 正被 ${other.holder} 使用：它放锁之前，GPIO 面板只能看，不能改这台主机的线`)
-    }
     const token = lab.backends.config(id).password
+    const held = method === 'POST' ? leases(id, caller.holder) : ''
     const port = await local(id, settings.url)
     const rest = params['*'] || '/'
     if (/(^|\/)\.\.(\/|$)/.test(rest)) throw new BoardError('invalid', '路径不合法')
@@ -106,6 +110,8 @@ export function panelEndpoints(lab: BoardLab, options: { sshKey?: string | null,
     const payload = method === 'POST' ? Buffer.from(body && Object.keys(body).length ? JSON.stringify(body) : '') : null
     if (payload) { sent['content-type'] = 'application/json'; sent['content-length'] = String(payload.length) }
     sent['x-forwarded-prefix'] = `/api/boardctrl/hosts/${id}/panel`
+    // The leases the caller holds, which the host checks a board's own lines against; the page never has a token.
+    if (held) sent['x-boardctrl-lease'] = held
     if (token) sent.authorization = `Bearer ${token}`
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const outgoing = httpRequest({ host: '127.0.0.1', port, method, path: rest + (search ? `?${search}` : ''), headers: sent }, resolve)
