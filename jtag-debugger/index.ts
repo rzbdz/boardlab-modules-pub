@@ -86,6 +86,11 @@ interface Shell {
   detaching?: boolean
   /** gdb has lost its target (`Remote communication error` …) and has not come back since: offer 「重开 gdb」. */
   lost?: boolean
+  /**
+   * How many streams are watching this screen. The ssh is shared by every page: while one is still open it is not
+   * killed and replaced (that closes the other page's view of the session), and when the last one closes it is.
+   */
+  viewers: number
 }
 
 /** A small python client for OpenOCD's TCL port: `\x1a` ends a command and each reply. */
@@ -373,9 +378,9 @@ export function module(settings: JtagSettings): Module {
       function shell(host: HostSetting, rows = 40, cols = 120): Shell {
         const known = shells.get(host.id)
         if (known && known.child.exitCode === null) return known
-        // A live attach is not kept while another one is made: the old client is dropped by the new attach command,
-        // and its exit is not news.
-        if (known) { known.detaching = true; known.child.kill() }
+        // A live attach is not kept while another one is made — unless it is still being watched by a page, which the
+        // sharing above is exactly for.
+        if (known && known.viewers === 0) { known.detaching = true; known.child.kill() }
         // A pty on the shell's machine (`script`), so tmux draws a screen: `ssh -tt` alone gives `tmux attach` no termios.
         // One attached client only: a client left over from a boardd that went away would keep its own size and
         // prompt tmux to draw a smaller pane than the window. It is dropped before this one attaches.
@@ -384,7 +389,7 @@ export function module(settings: JtagSettings): Module {
         const remote = `TERM=xterm-256color exec script -q -e -c ${quote(attach)} /dev/null`
         const child = spawn('ssh', ['-tt', ...SSH, shellHost(host), remote], { stdio: ['pipe', 'pipe', 'pipe'] })
         if (process.env.JTAG_DEBUG) process.stderr.write(`[jtag ${host.id}] attach: ssh ${['-tt', ...SSH, shellHost(host), remote].join(' ')}\n`)
-        const made: Shell = { host, child, outputs: new Set(), ended: new Set(), rows, cols, retries: 0, lived: false }
+        const made: Shell = { host, child, outputs: new Set(), ended: new Set(), rows, cols, retries: 0, lived: false, viewers: 0 }
         shells.set(host.id, made)
         // "It lived": it was up long enough that its end is a real event, not a first-attach race.
         const alive = setTimeout(() => { made.lived = true }, 2000)
@@ -574,10 +579,15 @@ export function module(settings: JtagSettings): Module {
               // The record says the probe is wired to the board: if the host lost the shell, put it back.
               await ensureSession(host).catch(() => {})
               if (signal.aborted) return
-              const made = shell(host, rows, cols)
+              /**
+               * This page's view of the debugger's screen. Exactly one ssh is watched at a time; when the session is
+               * lost and taken again, the page watches the new one, and the old one is counted out. The count is what
+               * lets two pages share one ssh instead of one closing the other's screen.
+               */
+              let watching: Shell | null = null
               const out = (data: Buffer) => emit('output', data.toString('utf8'))
               /** gdb is drawn at the page's own width: tmux's window is the size of this page. */
-              const fit = () => resize(made, rows, cols)
+              const fit = () => watching ? resize(watching, rows, cols) : Promise.resolve()
               /**
                * A page that (re)opens gets the whole screen redrawn by tmux itself, at the page's own size: a capture
                * replayed as text keeps the column moves of the width it was drawn at, which land wrong in another
@@ -591,6 +601,15 @@ export function module(settings: JtagSettings): Module {
                   `if [ -n "$C" ]; then stty -F "$C" rows ${rows} cols ${cols} 2>/dev/null || true; fi; ` +
                   `tmux -L ${TMUX_DIR} refresh-client -t ${SESSION(host)} -S 2>/dev/null || true`).catch(() => {})
               }
+              /** Stop watching one screen: one viewer fewer, and the ssh goes when the last page looking at it does. */
+              const release = (made: Shell) => {
+                made.outputs.delete(out); made.ended.delete(gone)
+                made.viewers = Math.max(0, made.viewers - 1)
+                if (made.viewers === 0) {
+                  made.detaching = true; made.child.kill()
+                  if (shells.get(host.id) === made) shells.delete(host.id)
+                }
+              }
               const gone = (why: string) => {
                 emit('output', `\r\n\x1b[2m[${why}，正在重连…]\x1b[0m\r\n`)
                 // The screen is taken again (a few times, then left to the page's own reconnect): a shell that came
@@ -600,7 +619,9 @@ export function module(settings: JtagSettings): Module {
                     await ensureSession(host)
                     if (signal.aborted) return
                     const next = shell(host, rows, cols)
-                    next.outputs.add(out); next.ended.add(gone as unknown as (why: string) => void)
+                    next.outputs.add(out); next.ended.add(gone); next.viewers++
+                    if (watching && watching !== next) release(watching)
+                    watching = next
                     await replay()
                   } catch (error) {
                     if (signal.aborted) return
@@ -610,11 +631,18 @@ export function module(settings: JtagSettings): Module {
                 }
                 void reopen(1)
               }
-              made.outputs.add(out); made.ended.add(gone)
+              const made = shell(host, rows, cols)
+              made.outputs.add(out); made.ended.add(gone); made.viewers++
+              watching = made
               emit('ready', { debugger: host.id, board: attachmentOf(host.id)!.board })
               await replay()
               const ping = setInterval(() => emit('ping', Date.now()), 20_000)
-              signal.addEventListener('abort', () => { clearInterval(ping); made.outputs.delete(out); made.ended.delete(gone) }, { once: true })
+              signal.addEventListener('abort', () => {
+                clearInterval(ping)
+                // The page is gone: so is its viewer, and the ssh if it was the last one.
+                if (watching) release(watching)
+                watching = null
+              }, { once: true })
             })
           },
         },

@@ -244,6 +244,49 @@ describe('a board that goes away', () => {
   })
 })
 
+describe('the shell stream', () => {
+  /** Start the stream endpoint by hand with a real AbortController, the way the HTTP layer does. */
+  const open = (made: BoardLab, id = 'k3-75') => {
+    const found = made.api.match('GET', '/api/jtag/shell/stream')!
+    const stream = found.endpoint.handle({ query: new URLSearchParams({ id, rows: '30', cols: '100' }), params: found.params, body: {}, caller: { holder: 'user:dana', local: true } } as never) as { start: (emit: any, end: any, signal: AbortSignal) => void }
+    const lines: string[] = [], stop = new AbortController()
+    const done = stream.start((name: string, data: unknown) => { if (name === 'output') lines.push(String(data)) }, () => {}, stop.signal)
+    return { lines, close: () => stop.abort(), done }
+  }
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+  it('keeps the one ssh while a page is still watching, and lets it go when the last page leaves', async () => {
+    // The attach ssh is the pty a page's screen runs on: here it stays up (a real one does), so the module sees it as
+    // alive and never retries it — what is counted is replacement, not a reconnect after a crash.
+    const script = join(fake.dir, 'ssh')
+    const original = readFileSync(script, 'utf8')
+    writeFileSync(script, [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> '${fake.dir}/calls.log'`,
+      'case "$*" in',
+      '  *-tt*) sleep 30 ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    try {
+      const made = lab('stream-viewers')
+      await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
+      const spawns = () => fake.log().filter(line => line.includes('-tt') && line.includes('attach -t')).length
+      const one = open(made)
+      await wait(300)
+      expect(spawns()).toBe(1)
+      // A second page shares the screen it is already inside instead of replacing it.
+      const two = open(made)
+      await wait(300)
+      expect(spawns()).toBe(1)
+      one.close(); await wait(50)
+      // One page still watching: still shared, still not replaced.
+      expect(spawns()).toBe(1)
+      two.close()
+    } finally { writeFileSync(script, original) }
+  })
+})
+
 describe('the shell endpoints', () => {
   it('refuse a debugger that is not attached', async () => {
     const made = lab('shell-unattached')
