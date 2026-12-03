@@ -16,25 +16,53 @@ let debuggers: Debugger[] = []
 let snapshots: Snapshot[] = []
 let read = false
 let reading = false
+/**
+ * How many times the module's answer has been read, and whether the last one failed: a view can be asked again with the
+ * same state (the page's own redraws), and an answer that has arrived since must be drawn then, not seconds later.
+ */
+let epoch = 0
+let failed = false
+let started = false
+/** The read in flight, so a caller that asks while one runs waits for the answer rather than for a no-op. */
+let pending: Promise<void> = Promise.resolve()
 
-function refresh() {
-  if (reading) return
+export function refresh(): Promise<void> {
+  if (reading) return pending
   reading = true
-  call('GET', 'api/jtag/debuggers')
-    .then(got => { const answer = got as { debuggers?: Debugger[], snapshots?: Snapshot[] }; debuggers = answer.debuggers || []; snapshots = answer.snapshots || []; read = true })
-    .catch(() => {})
+  pending = call('GET', 'api/jtag/debuggers')
+    .then(got => {
+      const answer = got as { debuggers?: Debugger[], snapshots?: Snapshot[] }
+      debuggers = answer.debuggers || []; snapshots = answer.snapshots || []
+      read = true; failed = false; epoch++
+    })
+    .catch(() => { failed = true })
     .finally(() => { reading = false })
+  return pending
 }
-refresh()
-setInterval(refresh, 6000)
+/** Start the module's own read once the page has something to draw it in: the first answer then comes before a person looks. */
+function begin() {
+  if (started) return
+  started = true
+  void refresh()
+  setInterval(() => void refresh(), 6000)
+}
 
 function snapOf(id: string) { return snapshots.find(item => item.host === id) }
+/** How far a target is from the one a person wants to see: a stuck or gone hart first, a running one last. */
+const badness = (state: string) => state === 'halted' ? 0 : state === 'running' ? 2 : 1
+/** `目标 16 个：halted 16`, with the first few named, for the collapsed list's one line. */
+function summaryOf(targets: Snapshot['targets']): string {
+  const counts = new Map<string, number>()
+  for (const target of targets) counts.set(target.state, (counts.get(target.state) ?? 0) + 1)
+  return `目标 ${targets.length} 个（${[...counts].map(([state, n]) => `${state} ${n}`).join(' · ')}）`
+}
 
 
 function manager(boards: string[], here: string | undefined): any[] {
   const body = []
-  // Before the first answer, say it is reading; only say there are none once a read has said so.
-  if (!read) body.push(text('正在读调试器…', 'neutral'))
+  // The first answer arrives with (or before) the view: say there is nothing only once a read has said so, and say a
+  // failed read as one rather than as an empty list.
+  if (!read) body.push(text(failed ? '读不到调试器：boardd 暂时没有回答（稍后自动重试）。' : '正在读调试器…', failed ? 'warn' : 'neutral'))
   else if (!debuggers.length) body.push(text('还没有调试器。在 boardd.json 里给 jtag-debugger 加上 hosts（id、ssh、tcl、gdb）。', 'warn'))
   for (const item of debuggers) {
     const snap = snapOf(item.id)
@@ -52,14 +80,19 @@ function manager(boards: string[], here: string | undefined): any[] {
             ...(attached && item.gdb === 'lost' ? [{ label: 'gdb', value: { warn: '已断开（目标没了）：点「重开 gdb」' } }] : []),
           ],
         },
-        // The state tab's material lives here too, so the window is useful before attaching.
+        // The state tab's material lives here too, so the window is useful before attaching. A K3 has sixteen harts, so
+        // the targets are a collapsed list with the worst state first, not a table that pushes the actions off-screen.
         ...(snap && snap.registers && snap.registers.length ? [{
           kind: 'table', columns: [{ key: 'r', title: '寄存器' }, { key: 'v', title: '值' }],
           rows: snap.registers.map(entry => ({ key: entry.label, cells: { r: entry.label, v: { code: entry.value } } })),
         }] : []),
         ...(snap && snap.targets && snap.targets.length ? [{
-          kind: 'table', columns: [{ key: 't', title: '目标' }, { key: 's', title: '状态' }],
-          rows: snap.targets.map(target => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === 'halted' ? 'warn' : 'neutral' })),
+          kind: 'details', summary: summaryOf(snap.targets),
+          load: async () => [{
+            kind: 'table', columns: [{ key: 't', title: '目标' }, { key: 's', title: '状态' }],
+            rows: [...snap.targets].sort((a, b) => badness(a.state) - badness(b.state) || a.name.localeCompare(b.name))
+              .map(target => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === 'halted' ? 'warn' : 'neutral' })),
+          }],
         }] : []),
         attached
           ? {
@@ -105,6 +138,8 @@ function manager(boards: string[], here: string | undefined): any[] {
 export const ui: ModuleUi = {
   module: 'jtag-debugger',
   views(state: PageState, context: ViewContext): View[] {
+    void epoch // the read this view was built from: an answer that came since draws now
+    begin()
     const boards = (state?.boards ?? []).map(board => board.name)
     const here = context?.board
     const attached = debuggers.find(item => item.attached)
@@ -138,5 +173,7 @@ export const ui: ModuleUi = {
       }, body)],
     }]
   },
-  extra: { everyMs: 4000, refresh },
+  // The manager shows the latest read whenever the page draws it (the page redraws on boardd's changes and on its own
+  // poll); the Shell tab is live over SSE. `begin` owns this module's poll.
+  extra: { refresh },
 }

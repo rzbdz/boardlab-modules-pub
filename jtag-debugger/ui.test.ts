@@ -15,8 +15,9 @@ async function draw(answer: unknown, board?: string): Promise<any> {
   vi.stubGlobal('fetch', vi.fn(async () => Response.json(answer)))
   vi.resetModules()
   vi.doMock('boardlab/ui', async () => ({ call: async () => answer, custom: (type: string, data: unknown, fallback: unknown) => ({ kind: 'custom', type, data, fallback }), text: (value: string, tone?: string) => ({ kind: 'text', text: value, tone }) }))
-  const { ui } = await import('./ui.ts')
-  await new Promise(done => setTimeout(done, 10))
+  const { ui, refresh } = await import('./ui.ts')
+  // The module reads its answer when the page first draws it; a test reads it directly, as that first view would.
+  await refresh()
   const state = { boards: [{ name: 'board-1' }, { name: 'board-2' }], labs: [], modules: [] } as never
   const view = ui.views(state, { board } as never)[0] as View
   return { view, ui }
@@ -39,6 +40,29 @@ const debuggerAnswer = (over: Record<string, unknown> = {}) => ({
 })
 
 afterEach(() => { vi.doUnmock('boardlab/ui'); vi.unstubAllGlobals() })
+
+describe('before the first answer', () => {
+  it('says it is reading — never that there are none — and starts the read when the page first draws it', async () => {
+    const calls: string[] = []
+    vi.resetModules()
+    vi.doMock('boardlab/ui', async () => ({
+      call: async () => { calls.push('read'); return debuggerAnswer() },
+      custom: (type: string, data: unknown, fallback: unknown) => ({ kind: 'custom', type, data, fallback }),
+      text: (value: string, tone?: string) => ({ kind: 'text', text: value, tone }),
+    }))
+    const { ui, refresh } = await import('./ui.ts')
+    const state = { boards: [{ name: 'board-1' }], labs: [], modules: [] } as never
+    // Nothing has been read yet: the first view asks for it and says so, rather than claiming an empty list.
+    const first = ui.views(state, {} as never)[0] as View
+    expect(JSON.stringify(managerOf(first))).toContain('正在读调试器')
+    expect(JSON.stringify(managerOf(first))).not.toContain('还没有调试器')
+    await refresh()
+    // The view it draws next is built from the answer that arrived.
+    for (let i = 0; i < 50 && !calls.length; i++) await new Promise(done => setTimeout(done, 10))
+    const next = ui.views(state, {} as never)[0] as View
+    expect(() => groupOf(managerOf(next), '10.0.0.75 上的 J-Link')).not.toThrow()
+  })
+})
 
 describe('an idle debugger', () => {
   it('is offered the form that marks it attached, defaulting to the board the page is on', async () => {
@@ -87,12 +111,27 @@ describe('an attached debugger', () => {
 })
 
 describe('the snapshot', () => {
-  it('shows the first target and its registers while halted', async () => {
+  it('shows the registers while halted, and the many targets behind one summary line', async () => {
     const { view } = await draw(debuggerAnswer())
     const group = groupOf(managerOf(view), '10.0.0.75 上的 J-Link')
     const tables = group.body.filter((element: any) => element.kind === 'table')
-    expect(tables.length).toBe(2)
+    expect(tables.length).toBe(1)
     expect(tables[0].rows[0].cells.r).toBe('pc')
-    expect(tables[1].rows[0].cells.t).toBe('k3.x100.0')
+    // Sixteen harts do not get sixteen rows in the manager: a collapsed list says how many, and opens to the table.
+    const details = group.body.find((element: any) => element.kind === 'details')
+    expect(details.summary).toContain('目标 1 个')
+    expect(details.summary).toContain('halted 1')
+    const opened = await details.load()
+    expect(opened[0].rows[0].cells.t).toBe('k3.x100.0')
+  })
+
+  it('puts a halted hart above a running one, so what is stuck is what is read first', async () => {
+    const { view } = await draw({
+      debuggers: [{ id: 'k3-75', title: 'J-Link', ssh: 'root@h', state: 'attached', attached: 'b', holder: 'u', shell: true, gdb: 'live' }],
+      snapshots: [{ host: 'k3-75', reachable: true, targets: [{ name: 'k3.x100.0', state: 'running' }, { name: 'k3.x100.1', state: 'halted' }], registers: [] }],
+    })
+    const details = groupOf(managerOf(view), 'J-Link').body.find((element: any) => element.kind === 'details')
+    const rows = (await details.load())[0].rows
+    expect(rows.map((row: any) => row.cells.t)).toEqual(['k3.x100.1', 'k3.x100.0'])
   })
 })

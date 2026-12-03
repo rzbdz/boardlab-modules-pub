@@ -4,27 +4,45 @@ var debuggers = [];
 var snapshots = [];
 var read = false;
 var reading = false;
+var epoch = 0;
+var failed = false;
+var started = false;
+var pending = Promise.resolve();
 function refresh() {
-  if (reading) return;
+  if (reading) return pending;
   reading = true;
-  call("GET", "api/jtag/debuggers").then((got) => {
+  pending = call("GET", "api/jtag/debuggers").then((got) => {
     const answer = got;
     debuggers = answer.debuggers || [];
     snapshots = answer.snapshots || [];
     read = true;
+    failed = false;
+    epoch++;
   }).catch(() => {
+    failed = true;
   }).finally(() => {
     reading = false;
   });
+  return pending;
 }
-refresh();
-setInterval(refresh, 6e3);
+function begin() {
+  if (started) return;
+  started = true;
+  void refresh();
+  setInterval(() => void refresh(), 6e3);
+}
 function snapOf(id) {
   return snapshots.find((item) => item.host === id);
 }
+var badness = (state) => state === "halted" ? 0 : state === "running" ? 2 : 1;
+function summaryOf(targets) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const target of targets) counts.set(target.state, (counts.get(target.state) ?? 0) + 1);
+  return `\u76EE\u6807 ${targets.length} \u4E2A\uFF08${[...counts].map(([state, n]) => `${state} ${n}`).join(" \xB7 ")}\uFF09`;
+}
 function manager(boards, here) {
   const body = [];
-  if (!read) body.push(text("\u6B63\u5728\u8BFB\u8C03\u8BD5\u5668\u2026", "neutral"));
+  if (!read) body.push(text(failed ? "\u8BFB\u4E0D\u5230\u8C03\u8BD5\u5668\uFF1Aboardd \u6682\u65F6\u6CA1\u6709\u56DE\u7B54\uFF08\u7A0D\u540E\u81EA\u52A8\u91CD\u8BD5\uFF09\u3002" : "\u6B63\u5728\u8BFB\u8C03\u8BD5\u5668\u2026", failed ? "warn" : "neutral"));
   else if (!debuggers.length) body.push(text("\u8FD8\u6CA1\u6709\u8C03\u8BD5\u5668\u3002\u5728 boardd.json \u91CC\u7ED9 jtag-debugger \u52A0\u4E0A hosts\uFF08id\u3001ssh\u3001tcl\u3001gdb\uFF09\u3002", "warn"));
   for (const item of debuggers) {
     const snap = snapOf(item.id);
@@ -44,16 +62,21 @@ function manager(boards, here) {
             ...attached && item.gdb === "lost" ? [{ label: "gdb", value: { warn: "\u5DF2\u65AD\u5F00\uFF08\u76EE\u6807\u6CA1\u4E86\uFF09\uFF1A\u70B9\u300C\u91CD\u5F00 gdb\u300D" } }] : []
           ]
         },
-        // The state tab's material lives here too, so the window is useful before attaching.
+        // The state tab's material lives here too, so the window is useful before attaching. A K3 has sixteen harts, so
+        // the targets are a collapsed list with the worst state first, not a table that pushes the actions off-screen.
         ...snap && snap.registers && snap.registers.length ? [{
           kind: "table",
           columns: [{ key: "r", title: "\u5BC4\u5B58\u5668" }, { key: "v", title: "\u503C" }],
           rows: snap.registers.map((entry) => ({ key: entry.label, cells: { r: entry.label, v: { code: entry.value } } }))
         }] : [],
         ...snap && snap.targets && snap.targets.length ? [{
-          kind: "table",
-          columns: [{ key: "t", title: "\u76EE\u6807" }, { key: "s", title: "\u72B6\u6001" }],
-          rows: snap.targets.map((target) => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === "halted" ? "warn" : "neutral" }))
+          kind: "details",
+          summary: summaryOf(snap.targets),
+          load: async () => [{
+            kind: "table",
+            columns: [{ key: "t", title: "\u76EE\u6807" }, { key: "s", title: "\u72B6\u6001" }],
+            rows: [...snap.targets].sort((a, b) => badness(a.state) - badness(b.state) || a.name.localeCompare(b.name)).map((target) => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === "halted" ? "warn" : "neutral" }))
+          }]
         }] : [],
         attached ? {
           kind: "actions",
@@ -119,6 +142,8 @@ function manager(boards, here) {
 var ui = {
   module: "jtag-debugger",
   views(state, context) {
+    void epoch;
+    begin();
     const boards = (state?.boards ?? []).map((board) => board.name);
     const here = context?.board;
     const attached = debuggers.find((item) => item.attached);
@@ -159,8 +184,11 @@ var ui = {
       }, body)]
     }];
   },
-  extra: { everyMs: 4e3, refresh }
+  // The manager shows the latest read whenever the page draws it (the page redraws on boardd's changes and on its own
+  // poll); the Shell tab is live over SSE. `begin` owns this module's poll.
+  extra: { refresh }
 };
 export {
+  refresh,
   ui
 };
