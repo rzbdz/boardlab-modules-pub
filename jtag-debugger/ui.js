@@ -8,8 +8,9 @@ function refresh() {
   if (reading) return;
   reading = true;
   call("GET", "api/jtag/debuggers").then((got) => {
-    debuggers = got.debuggers || [];
-    snapshots = got.snapshots || [];
+    const answer = got;
+    debuggers = answer.debuggers || [];
+    snapshots = answer.snapshots || [];
     read = true;
   }).catch(() => {
   }).finally(() => {
@@ -66,7 +67,7 @@ function manager(boards, here) {
               run: async () => {
                 const done = await call("POST", "api/jtag/shell/reset", { debugger: item.id });
                 refresh();
-                return { message: done && done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09" };
+                return { message: done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09" };
               }
             },
             {
@@ -134,7 +135,7 @@ var ui = {
         run: async () => {
           const done = await call("POST", "api/jtag/shell/reset", { debugger: attached.id });
           refresh();
-          return { message: done && done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09" };
+          return { message: done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09" };
         }
       }]
     }] : [];

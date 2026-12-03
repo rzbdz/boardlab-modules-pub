@@ -7,7 +7,7 @@
  * shell, whose terminal fills the window. Modern draws the `custom('<module>.panel')` as a floating window; every other
  * frontend shows the same body inline.
  */
-import { call, custom, text, type ModuleUi, type PageState, type ViewContext, type View } from 'boardlab/ui'
+import { call, custom, text, type ModuleUi, type PageState, type Values, type ViewContext, type View } from 'boardlab/ui'
 
 interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'idle' }
 interface Snapshot { host: string, reachable: boolean, reason?: string | null, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
@@ -21,7 +21,7 @@ function refresh() {
   if (reading) return
   reading = true
   call('GET', 'api/jtag/debuggers')
-    .then(got => { debuggers = got.debuggers || []; snapshots = got.snapshots || []; read = true })
+    .then(got => { const answer = got as { debuggers?: Debugger[], snapshots?: Snapshot[] }; debuggers = answer.debuggers || []; snapshots = answer.snapshots || []; read = true })
     .catch(() => {})
     .finally(() => { reading = false })
 }
@@ -67,7 +67,7 @@ function manager(boards: string[], here: string | undefined): any[] {
                 {
                   kind: 'action', id: `restart-${item.id}`, label: '重开调试', intent: 'neutral',
                   confirm: { title: '重开 gdb？', body: '板子复位或 OpenOCD 重启之后，旧的 gdb 已经连不上了；重开一个新的、连上现在这个目标。OpenOCD 本身不动。', action: '重开' },
-                  run: async () => { const done = await call('POST', 'api/jtag/shell/reset', { debugger: item.id }); refresh(); return { message: done && done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },
+                  run: async () => { const done = await call<{ note?: string }>('POST', 'api/jtag/shell/reset', { debugger: item.id }); refresh(); return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },
                 },
                 {
                   kind: 'action', id: `detach-${item.id}`, label: '拔下', intent: 'danger',
@@ -87,7 +87,7 @@ function manager(boards: string[], here: string | undefined): any[] {
               ],
               submit: {
                 kind: 'action', id: `attach-${item.id}`, label: '标记接上', intent: 'primary',
-                run: async (values) => {
+                run: async (values: Values) => {
                   const board = String(values.board || '')
                   if (!board) throw new Error('先选一块板子')
                   await call('POST', 'api/jtag/attach', { debugger: item.id, board, purpose: String(values.purpose || 'JTAG 调试') })
@@ -117,7 +117,7 @@ export const ui: ModuleUi = {
       kind: 'actions', actions: [{
         kind: 'action', id: 'restart-bar', label: attached.gdb === 'lost' ? '已断开 · 重开' : '重开调试', intent: attached.gdb === 'lost' ? 'primary' : 'neutral',
         confirm: { title: '重开调试？', body: '板子复位后，旧的 gdb 连不上、OpenOCD 也不再认目标：会先停掉 OpenOCD 重新起（配置了启动命令时），再开一个新的 gdb。', action: '重开' },
-        run: async () => { const done = await call('POST', 'api/jtag/shell/reset', { debugger: attached.id }); refresh(); return { message: done && done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },
+        run: async () => { const done = await call<{ note?: string }>('POST', 'api/jtag/shell/reset', { debugger: attached.id }); refresh(); return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },
       }],
     }] : []
     return [{

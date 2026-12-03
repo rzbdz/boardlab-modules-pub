@@ -22,7 +22,7 @@ async function draw(answer: unknown, board?: string): Promise<any> {
   return { view, ui }
 }
 
-const panelOf = (view: View) => view.body.find(element => element.kind === 'custom') as Extract<Element, { kind: 'custom' }>
+const panelOf = (view: View) => view.body.find(element => element.kind === 'custom') as Extract<Element, { kind: 'custom' }> & { data: Record<string, any> }
 const managerOf = (view: View) => panelOf(view).fallback as Element[]
 /** The first group for a debugger (the manager groups each one). */
 const groupOf = (elements: Element[], title: string) => {
