@@ -11,8 +11,7 @@ var pending = Promise.resolve();
 function refresh() {
   if (reading) return pending;
   reading = true;
-  pending = call("GET", "api/jtag/debuggers").then((got) => {
-    const answer = got;
+  pending = call("GET", "api/jtag/debuggers").then((answer) => {
     debuggers = answer.debuggers || [];
     snapshots = answer.snapshots || [];
     read = true;

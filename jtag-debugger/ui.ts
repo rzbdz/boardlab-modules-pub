@@ -29,9 +29,8 @@ let pending: Promise<void> = Promise.resolve()
 export function refresh(): Promise<void> {
   if (reading) return pending
   reading = true
-  pending = call('GET', 'api/jtag/debuggers')
-    .then(got => {
-      const answer = got as { debuggers?: Debugger[], snapshots?: Snapshot[] }
+  pending = call<{ debuggers?: Debugger[], snapshots?: Snapshot[] }>('GET', 'api/jtag/debuggers')
+    .then(answer => {
       debuggers = answer.debuggers || []; snapshots = answer.snapshots || []
       read = true; failed = false; epoch++
     })
