@@ -7,7 +7,7 @@
 import { Duplex } from 'node:stream'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { CancelledError, CHANNEL_ACTIONS, noticing, type FlashPlan, type LabConfig, type LabDevice, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type Progress, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
+import { CancelledError, CHANNEL_ACTIONS, noticing, type FlashPlan, type LabConfig, type LabDevice, type BuildMethod, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type Progress, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
 import { muxSession } from '../serial-mux/client.ts'
 import { cliEnv } from './cli-env.ts'
 import { boardctrlDebug } from './debug.ts'
@@ -189,10 +189,32 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
     return { found, message }
   }
   const lease = (token: string | null | undefined) => token && token !== SLOT_LEASE ? ['--lease', token] : []
-  /** Break points by catalog target, briefly: `boardctrl sdk show` is slow and the page asks on every dialog change. */
+  /** An SDK's catalog record (methods, breakers, variants), briefly: `boardctrl sdk show` is slow and the page asks on
+   *  every dialog change. */
   const BREAKS_TTL_MS = 30_000
-  const breaksCache = new Map<string, { at: number, value: { load: string[], download: string[] } }>()
-  const breaksAsking = new Map<string, Promise<{ load: string[], download: string[] }>>()
+  interface ShownSdk {
+    boot_status?: Record<string, string>
+    breakers?: Record<string, string[]>
+    variants?: Record<string, Record<string, string>>
+  }
+  const sdkCache = new Map<string, { at: number, value: ShownSdk }>()
+  const sdkAsking = new Map<string, Promise<ShownSdk>>()
+  const shownSdk = async (config: LabConfig, sdkId: string): Promise<ShownSdk> => {
+    const key = `${config.url}\u0000${sdkId}`
+    const hit = sdkCache.get(key)
+    if (hit && Date.now() - hit.at < BREAKS_TTL_MS) return hit.value
+    const asking = sdkAsking.get(key)
+    if (asking) return asking
+    const ask = (async () => {
+      const shown = await boardctrlCli<ShownSdk & { boot?: Record<string, string> }>(config, ['sdk', 'show', sdkId], 60_000)
+      const value: ShownSdk = { boot_status: shown.boot_status ?? shown.boot, breakers: shown.breakers,
+        variants: (shown as { variants?: Record<string, Record<string, string>> }).variants ?? Object.fromEntries(Object.entries((shown as { boot_variants?: Record<string, Record<string, string>> }).boot_variants ?? {})) }
+      sdkCache.set(key, { at: Date.now(), value })
+      return value
+    })()
+    sdkAsking.set(key, ask)
+    try { return await ask } finally { sdkAsking.delete(key) }
+  }
   const bootMarks = bootMarksOf((config, device) => boardctrlCli<{ marks?: BootMark[] }>(config, ['dut', 'boot-marks', device], 30_000))
   /**
    * A person is asked to press something: boardctrld says what in the DUT's status (`needs_human`), while the reset (or
@@ -715,23 +737,31 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
           ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(askingProgress(progress), report), undefined, signal, at)
         return (job.lines ?? []).join('\n')
       },
-      async breaks(config, sdk) {
-        // The recipe's `breaker:` steps, from the CATALOG (not the host): boardctrl sdk show lists them. The page asks as
-        // soon as the boot dialog opens and again on every change, and the catalog changes at most when it syncs:
-        // a short cache keeps the dialog instant, and concurrent asks share one call.
-        const key = `${config.url}\u0000${sdk}`
-        const hit = breaksCache.get(key)
-        if (hit && Date.now() - hit.at < BREAKS_TTL_MS) return hit.value
-        const asking = breaksAsking.get(key)
-        if (asking) return asking
-        const ask = (async () => {
-          const shown = await boardctrlCli<{ breakers?: { load?: string[], download?: string[] } }>(config, ['sdk', 'show', sdk], 60_000)
-          const value = { load: shown.breakers?.load ?? [], download: shown.breakers?.download ?? [] }
-          breaksCache.set(key, { at: Date.now(), value })
-          return value
-        })()
-        breaksAsking.set(key, ask)
-        try { return await ask } finally { breaksAsking.delete(key) }
+      async methods(config, sdk) {
+        // The ways boardctrl starts an SDK: two, load (RAM) and download (flash to media); their readiness is the SDK's
+        // own `boot.<method>.status`, as the catalog has it.
+        const shown = await shownSdk(config, sdk).catch(() => ({}) as ShownSdk)
+        const status = shown.boot_status ?? {}
+        const way = (id: string, title: string, writes: boolean): BuildMethod => status[id] === 'ready' || !(id in status)
+          ? { id, title, ready: true, writes }
+          : { id, title, ready: false, why: status[id] === 'todo' ? 'SDK 里这种方式还没写（status: todo）' : `SDK 里这种方式的状态是 ${status[id]}`, writes }
+        return [way('load', '内存启动', false), way('download', '刷机', true)]
+      },
+      async breaks(config, sdk, method) {
+        // The recipe's `breaker:` steps, from the CATALOG (not the host): boardctrl sdk show lists them.
+        const shown = await shownSdk(config, sdk).catch(() => ({}) as ShownSdk)
+        return shown.breakers?.[method || 'load'] ?? []
+      },
+      async variants(config, sdk, method) {
+        const shown = await shownSdk(config, sdk).catch(() => ({}) as ShownSdk)
+        return Object.entries(shown.variants?.[method || 'load'] ?? {}).map(([id, title]) => ({ id, title }))
+      },
+      async flashers(config) {
+        // The flash hooks the host has, as `boardctrl status` reports them (`modules.dut.hooks.flash`): a person may
+        // name one. A host that does not report them offers none, and the backend picks.
+        type HostStatus = { modules?: { dut?: { hooks?: { flash?: string[] } } } }
+        const status = await boardctrlCli<HostStatus>(config, ['status'], 60_000).catch(() => ({}) as HostStatus)
+        return (status.modules?.dut?.hooks?.flash ?? []).map(id => ({ id, title: id }))
       },
       // What a board host unpacks and flashes: a package at a link, or one pulled from a build server over ssh.
       accepts: { schemes: ['http', 'https', 'ssh'], suffixes: ['.zip', '.tar.gz', '.tgz', '.tar'] },
