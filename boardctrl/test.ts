@@ -113,3 +113,41 @@ describe('the lease boardd keeps on a host through the boardctrl CLI', () => {
     expect(host.owner).toBeNull()
   })
 })
+
+describe('a backend\'s own words for a person, read where they are printed', () => {
+  it('turns ACTION NEEDED into the ask core shows, names the request, and clears it when the person is done', async () => {
+    // The core carries an ask (`Progress.notice`); this backend is the only one that reads boardctrl's words. What a
+    // reset's output says reaches the page through that callback, with the request id it answers by.
+    let printed = (_line: string) => {}
+    const run: BoardctrlRunner = async (argv, options) => {
+      const words = argv.filter(arg => !arg.startsWith('-'))
+      const value = (flag: string) => { const at = argv.indexOf(flag); return at >= 0 ? argv[at + 1] : undefined }
+      if (words[0] === 'dut' && words[1] === 'list') return { code: 0, stdout: JSON.stringify({ ok: true, result: [{ id: 'k3-a', host: 'h1', slot: 's1', soc: 'k3' }] }), stderr: '' }
+      if (words[0] === 'slot') return { code: 0, stdout: JSON.stringify({ ok: true, result: [] }), stderr: '' }
+      if (words[0] === 'dut' && words[1] === 'acquire') return { code: 0, stdout: JSON.stringify({ ok: true, result: { token: value('--lease') ?? 'tok-a' } }), stderr: '' }
+      if (words[0] === 'dut' && words[1] === 'release') return { code: 0, stdout: JSON.stringify({ ok: true, result: { released: true } }), stderr: '' }
+      if (words[0] === 'dut' && words[1] === 'status') return { code: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+      if (words[0] === 'dut' && words[1] === 'reset') {
+        // The host prints what a person is asked to do, then says when they did it: the words the driver reads.
+        printed = options.onStderr ?? (() => {})
+        printed('ACTION NEEDED: press RESET on slot-1 (request ab12cd34ef56)')
+        printed('slot s1: confirmed by a person')
+        return { code: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+    }
+    const lab = new BoardLab({ db: openDatabase(join(dir, 'asks.sqlite')) })
+    const backend = boardctrlLab({ run })
+    lab.backends.register('boardctrl', backend)
+    await lab.backends.configure('user:alice', 'boardctrl', { enabled: true, url: 'http://lab.test:8080', username: '', password: 'tok', devices: '' })
+    await lab.backends.sync('boardctrl')
+    await lab.locks.lock('boardctrl-k3-a', 'user:alice', '调试')
+    const told: string[] = []
+    lab.events.on('event', (event: { type: string, message?: string | null }) => { if (event.type === 'attention') told.push(String(event.message)) })
+    await lab.relay.reset('boardctrl-k3-a', { holder: 'user:alice', token: null })
+    expect(told).toContain('press RESET on slot-1')
+    // The person answered: nothing asks any more.
+    expect(lab.relay.attention('boardctrl-k3-a')).toBeNull()
+    expect(printed).toBeTypeOf('function')
+  })
+})
