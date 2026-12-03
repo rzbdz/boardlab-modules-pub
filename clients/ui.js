@@ -88,9 +88,11 @@ function clientsContext(clients) {
 }
 var ui = {
   module: "clients",
-  views(state) {
-    const clients = state.clients;
-    if (!clients) return [];
+  // Its own part of boardd's state, under its id: the machines and how they stand.
+  own: (state) => state.clients ?? {},
+  views(state, context) {
+    const clients = context.own;
+    if (!clients || !Array.isArray(clients.machines)) return [];
     const noRelease = clients.release ? void 0 : "\u8FD9\u4E2A boardd \u662F\u4ECE\u6E90\u7801\u8DD1\u7684";
     const behind = clients.machines.filter((machine) => badge(machine, clients).tone !== "ok");
     return [{

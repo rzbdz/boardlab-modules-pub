@@ -5,7 +5,7 @@
  * in.
  */
 import { call, stream } from 'boardlab/ui'
-import { action, job, notice, open, text, type Badge, type Element, type Field, type ModuleUi, type PageState, type View } from 'boardlab/ui'
+import { action, job, notice, open, text, type Badge, type Element, type Field, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 
 interface Status { reachable: boolean | null, version: string | null, revision: string | null, remote: string | null, checkedAt: string | null, error: string | null }
 interface Machine { id: string, address: string, user: string, jump?: string, sshPort?: number, status: Status, busy: boolean }
@@ -100,9 +100,11 @@ function clientsContext(clients: Clients): string {
 
 export const ui: ModuleUi = {
   module: 'clients',
-  views(state: PageState): View[] {
-    const clients = (state as PageState & { clients?: Clients }).clients
-    if (!clients) return []
+  // Its own part of boardd's state, under its id: the machines and how they stand.
+  own: (state: unknown): Record<string, unknown> => ((state as { clients?: Clients }).clients ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
+    const clients = context.own as Clients | undefined
+    if (!clients || !Array.isArray(clients.machines)) return []
     const noRelease = clients.release ? undefined : '这个 boardd 是从源码跑的'
     const behind = clients.machines.filter(machine => badge(machine, clients).tone !== 'ok')
     return [{
