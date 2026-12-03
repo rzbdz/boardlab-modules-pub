@@ -228,6 +228,10 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
    * A progress line of a run that may wait for a person: boardctrl's own words (`ACTION NEEDED: … (request …)`, and
    * the line that says the person did it) read HERE, in the backend that prints them, into the ask core shows
    * (`Progress.notice`). Core never reads a backend's words.
+   *
+   * `ask` is the progress the lines belong to. A person's answer is what its `notice` says: boardctrl's output ending
+   * says nothing about it (a reset's output ends when the board is reset, whether or not anybody pressed anything), so
+   * an ask already told is not cleared here — the next `dut status` poll, or the run's end, says it is over.
    */
   const asking = (notice?: Progress['notice']) => (line: string) => {
     if (!notice) return
