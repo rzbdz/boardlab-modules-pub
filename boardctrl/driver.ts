@@ -7,7 +7,7 @@
 import { Duplex } from 'node:stream'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { CancelledError, CHANNEL_ACTIONS, askedIn, type FlashPlan, type LabConfig, type LabDevice, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
+import { attentionIn, CancelledError, CHANNEL_ACTIONS, type FlashPlan, type LabConfig, type LabDevice, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
 import { muxSession } from '../serial-mux/client.ts'
 import { cliEnv } from './cli-env.ts'
 import { boardctrlDebug } from './debug.ts'
@@ -220,11 +220,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
   }
 
   /** Progress lines of a reset: what a person is asked to do (with boardctrl's request id), and when it is done. */
-  const attention = (notice?: Notice) => notice && ((line: string) => {
-    const asked = askedIn(line)
-    if (asked) notice(asked.message, asked.request)
-    else if (/: (confirmed by a person|detected )/.test(line)) notice(null)
-  })
+  const attention = (notice?: Notice) => notice && ((line: string) => attentionIn(notice, line))
 
   /** The host each DUT is on, as last listed; a DUT not listed yet is looked up. */
   const hostOf = new Map<string, string>()
