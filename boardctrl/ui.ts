@@ -48,6 +48,7 @@ function install(lab: LabSettings | null): Element[] {
           if (!lab && !signal.aborted) await call('POST', 'api/labs/remove', { id }).catch(() => {})
           throw error
         }
+        // boardd stops an install between its steps (ssh, scp, the installer's stages), so the page offers 取消.
       }, { intent: 'primary', cancellable: true }),
     },
   ]
@@ -439,10 +440,10 @@ export const ui: ModuleUi = {
     const board = context.board ? state.boards.find(item => item.name === context.board) : undefined
     if (board) {
       const labBoard = !!board.lab && !board.lab.empty && labs.some(lab => lab.id === board.lab!.id)
-      // The debug block is the board's own (`Board.debug`): a board registered by hand with only a debug path has one
-      // too, and it is the only part of this view such a board needs.
       // A board its host can debug carries the debug block: the path is asked for once, then kept.
       if (hasDebug(board)) void readDebug(board.name)
+      // The debug block is the board's own (`Board.debug`): a board registered by hand with only a debug path has one
+      // too, and it is the only part of this view such a board needs.
       const debug = debugView(board)
       if (!labBoard) return debug.length ? [{ id: 'boardctrl-debug', slot: 'board', title: '调试', body: debug }] : []
       const home = labs.find(lab => lab.id === board.lab!.id)
