@@ -7,6 +7,7 @@ var reading = false;
 var epoch = 0;
 var failed = false;
 var started = false;
+var lastRead = 0;
 var pending = Promise.resolve();
 function refresh() {
   if (reading) return pending;
@@ -25,7 +26,12 @@ function refresh() {
   return pending;
 }
 function begin() {
-  if (started) return;
+  if (Date.now() - lastRead < 800) return;
+  lastRead = Date.now();
+  if (started) {
+    void refresh();
+    return;
+  }
   started = true;
   void refresh();
   setInterval(() => void refresh(), 6e3);

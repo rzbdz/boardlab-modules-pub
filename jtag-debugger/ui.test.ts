@@ -125,6 +125,21 @@ describe('the snapshot', () => {
     expect(opened[0].rows[0].cells.t).toBe('k3.x100.0')
   })
 
+  it('reads when a board page opens it, not only on the poll', async () => {
+    const calls: string[] = []
+    vi.resetModules()
+    vi.doMock('boardlab/ui', async () => ({
+      call: async () => { calls.push('read'); return debuggerAnswer() },
+      custom: (type: string, data: unknown, fallback: unknown) => ({ kind: 'custom', type, data, fallback }),
+      text: (value: string, tone?: string) => ({ kind: 'text', text: value, tone }),
+    }))
+    const { ui } = await import('./ui.ts')
+    const state = { boards: [{ name: 'board-1' }], labs: [], modules: [] } as never
+    ui.views(state, { board: 'board-1' } as never)
+    for (let i = 0; i < 50 && !calls.length; i++) await new Promise(done => setTimeout(done, 5))
+    expect(calls.length).toBeGreaterThan(0)
+  })
+
   it('puts a halted hart above a running one, so what is stuck is what is read first', async () => {
     const { view } = await draw({
       debuggers: [{ id: 'k3-75', title: 'J-Link', ssh: 'root@h', state: 'attached', attached: 'b', holder: 'u', shell: true, gdb: 'live' }],

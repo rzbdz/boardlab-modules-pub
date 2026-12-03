@@ -23,6 +23,8 @@ let reading = false
 let epoch = 0
 let failed = false
 let started = false
+/** When a view last asked for a read. */
+let lastRead = 0
 /** The read in flight, so a caller that asks while one runs waits for the answer rather than for a no-op. */
 let pending: Promise<void> = Promise.resolve()
 
@@ -38,9 +40,17 @@ export function refresh(): Promise<void> {
     .finally(() => { reading = false })
   return pending
 }
-/** Start the module's own read once the page has something to draw it in: the first answer then comes before a person looks. */
+/**
+ * Start the module's own read once the page has something to draw it in: the first answer then comes before a person
+ * looks. A view is drawn on a board's page only, so this runs again each time a page is opened; the poll itself is
+ * started once, and a view opened again reads at once rather than waiting for the next tick.
+ */
 function begin() {
-  if (started) return
+  // A view drawn again in the same breath (the page redraws several times a second while a job runs) does not start
+  // another read: one every `REFRESH_MS` at most.
+  if (Date.now() - lastRead < 800) return
+  lastRead = Date.now()
+  if (started) { void refresh(); return }
   started = true
   void refresh()
   setInterval(() => void refresh(), 6000)
