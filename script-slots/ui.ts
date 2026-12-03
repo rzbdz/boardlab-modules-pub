@@ -3,7 +3,7 @@
  * people paste here, and the form to add or change one.
  */
 import { call } from 'boardlab/ui'
-import { action, open, text, type Element, type ModuleUi, type View } from 'boardlab/ui'
+import { action, open, text, type Element, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 import type { Slot } from '../local/shared.ts'
 
 const slotApi = {
@@ -33,12 +33,18 @@ function slotForm(slot: Slot | null, taken: Set<number>): Element {
   }
 }
 
+/** What this module adds to boardd's state: the slots table, as the local module offers it (`lab.addState`). */
+interface Own { slots?: Slot[] }
+
 export const ui: ModuleUi = {
   module: 'script-slots',
-  views(state): View[] {
-    const scripted = state.slots.filter(slot => slot.kind === 'script')
+  own: (state: unknown): Record<string, unknown> => ((state as { local?: Own }).local ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
+    const own = (context.own ?? {}) as Own
+    const slots = own.slots ?? []
+    const scripted = slots.filter(slot => slot.kind === 'script')
     const boardIn = (slot: number) => state.boards.find(board => board.slot === slot)
-    const taken = new Set(state.slots.map(slot => slot.slot))
+    const taken = new Set(slots.map(slot => slot.slot))
     return [{
       id: 'script-slots', slot: 'settings', title: '自定义槽位',
       body: [

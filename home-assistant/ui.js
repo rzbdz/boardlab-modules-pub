@@ -9,10 +9,12 @@ var haApi = {
 var verdict = (ha) => `${ha.verifyOk ? "\u8FDE\u63A5\u6B63\u5E38" : "\u8FDE\u63A5\u5931\u8D25"}\uFF1A${ha.verifyMessage ?? ""}`;
 var ui = {
   module: "home-assistant",
-  views(state) {
-    const ha = state.ha;
+  own: (state) => state["home-assistant"] ?? {},
+  views(state, context) {
+    const own = context.own ?? {};
+    const ha = own.ha;
     if (!ha) return [];
-    const slots = state.slots.filter((slot) => slot.kind === "ha").length;
+    const slots = (own.slots ?? []).filter((slot) => slot.kind === "ha").length;
     return [{
       id: "ha",
       slot: "settings",

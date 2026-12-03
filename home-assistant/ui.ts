@@ -3,7 +3,7 @@
  * machine's Home Assistant controller and its address and token.
  */
 import { call } from 'boardlab/ui'
-import { action, notice, plain, text, type ModuleUi, type View } from 'boardlab/ui'
+import { action, notice, plain, text, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 import type { HaSettings } from './shared.ts'
 
 const haApi = {
@@ -14,12 +14,17 @@ const haApi = {
 
 const verdict = (ha: HaSettings) => `${ha.verifyOk ? '连接正常' : '连接失败'}：${ha.verifyMessage ?? ''}`
 
+/** What this module adds to boardd's state: its controller's settings, and the slots it drives (`lab.addState`). */
+interface Own { ha?: HaSettings, slots?: Array<{ slot: number, kind: string }> }
+
 export const ui: ModuleUi = {
   module: 'home-assistant',
-  views(state): View[] {
-    const ha = state.ha
+  own: (state: unknown): Record<string, unknown> => ((state as { 'home-assistant'?: Own })['home-assistant'] ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
+    const own = (context.own ?? {}) as Own
+    const ha = own.ha
     if (!ha) return []
-    const slots = state.slots.filter(slot => slot.kind === 'ha').length
+    const slots = (own.slots ?? []).filter(slot => slot.kind === 'ha').length
     return [{
       id: 'ha', slot: 'settings', title: 'Home Assistant',
       status: !ha.enabled ? { tone: 'warn', text: '未开启' } : ha.verifiedAt ? { tone: ha.verifyOk ? 'ok' : 'error', text: ha.verifyOk ? '连接正常' : '连接失败' } : undefined,

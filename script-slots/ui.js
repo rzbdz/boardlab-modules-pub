@@ -26,10 +26,13 @@ function slotForm(slot, taken) {
 }
 var ui = {
   module: "script-slots",
-  views(state) {
-    const scripted = state.slots.filter((slot) => slot.kind === "script");
+  own: (state) => state.local ?? {},
+  views(state, context) {
+    const own = context.own ?? {};
+    const slots = own.slots ?? [];
+    const scripted = slots.filter((slot) => slot.kind === "script");
     const boardIn = (slot) => state.boards.find((board) => board.slot === slot);
-    const taken = new Set(state.slots.map((slot) => slot.slot));
+    const taken = new Set(slots.map((slot) => slot.slot));
     return [{
       id: "script-slots",
       slot: "settings",
