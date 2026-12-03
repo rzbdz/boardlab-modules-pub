@@ -143,7 +143,11 @@ export function hostLab(options: HostOptions = {}): Backend {
         return result.token
       },
       async give(config, name, token) {
-        try { await as(config).unlock(name, token) } finally { mine.delete(name) }
+        // The host answers with what its own lab stopped (a console, a debug server): the central boardd tells the person.
+        try {
+          const out = await as(config).unlock(name, token) as { sessions?: string[] }
+          return out?.sessions?.length ? { sessions: out.sessions } : undefined
+        } finally { mine.delete(name) }
       },
     },
     relay: {

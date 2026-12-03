@@ -52,6 +52,14 @@ class Bench implements Backend {
     },
   }
   download: Backend['download'] = { stage: async () => 'staged', present: async () => true }
+  // Like `dut release`: the board's sessions end with the lease, and the answer names them.
+  lease: Backend['lease'] = {
+    take: async () => 't-host',
+    give: async (_config, device) => {
+      this.calls.push(`release ${device}`)
+      return { sessions: ['console', 'debug'] }
+    },
+  }
 }
 
 let hosts = 0
@@ -101,6 +109,21 @@ describe('a hub over host boardds', () => {
       await central.backends.sync('lab1')
       expect(one.lab.locks.held('boardctrl-k3-a')).toBeNull()
     } finally { await one.running.close(); await two.running.close() }
+  })
+
+  it('hears what the host stopped when a lock goes back through the hub', async () => {
+    const one = await host()
+    try {
+      const central = await hub({ lab1: portOf(one.running) })
+      const events: Array<{ type: string, board?: string, sessions?: string[] }> = []
+      central.events.on('event', (event: { type: string }) => events.push(event as never))
+      const { token } = await central.locks.lock('lab1-boardctrl-k3-a', 'claude:s1', '调试')
+      expect(await central.locks.release('lab1-boardctrl-k3-a', { holder: 'claude:s1', token })).toEqual({ errors: [], sessions: ['console', 'debug'] })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      // `dut release` ended the console and the debug server on the host; the hub's boardd tells the person.
+      expect(one.bench.calls).toContain('release k3-a')
+      expect(events.filter(event => event.type === 'sessions-stopped')).toEqual([{ type: 'sessions-stopped', board: 'lab1-boardctrl-k3-a', sessions: ['console', 'debug'] }])
+    } finally { await one.running.close() }
   })
 
   it('shows a board held on the host itself as held, and a board waiting for a person with what to do', async () => {

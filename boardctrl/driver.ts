@@ -775,7 +775,13 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
           '--ttl', String(LEASE_TTL_S), ...lease(holder.token)])
         return result.token
       },
-      give: async (config, device, token) => { if (!isSlot(device) && token !== SLOT_LEASE) await boardctrlCli(config, ['dut', 'release', device, ...lease(token)]) },
+      give: async (config, device, token) => {
+        if (isSlot(device) || token === SLOT_LEASE) return
+        // `dut release` stops the board's sessions with the lease (a console, a debug server) and names them: boardd tells
+        // the person what letting go of the board stopped.
+        const out = await boardctrlCli<{ sessions_stopped?: string[] }>(config, ['dut', 'release', device, ...lease(token)])
+        return out?.sessions_stopped?.length ? { sessions: out.sessions_stopped } : undefined
+      },
     },
     async caches(config) {
       const hosts = await boardctrlCli<Array<{ host: string, cache?: HostCache | null, error?: string }>>(config, ['hosts'], 30_000).catch(error => { throw new Error(`读不到主机：${(error as Error).message}`) })
