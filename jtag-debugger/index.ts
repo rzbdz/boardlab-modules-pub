@@ -253,7 +253,7 @@ export function module(settings: JtagSettings): Module {
     about: '板卡主机上的 JTAG 调试器：标记接上一块板子，开一个共享的 GDB shell（人和 agent 同一会话）',
     tags: ['debug', 'jtag'],
     setup(lab, ctx) {
-      const hosts = readHosts(settings, ctx.config)
+      const hosts = readHosts(settings, ctx.config, ctx.log)
       // One ssh connection per machine, reused: the page polls every few seconds and each draw runs several commands.
       useControl(ctx.stateDir ? join(ctx.stateDir, 'jtag-ssh') : '')
       const find = (id: string) => {
@@ -643,7 +643,9 @@ export function module(settings: JtagSettings): Module {
         for (const attachment of attachments()) if (!present.has(attachment.board)) lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(attachment.debuggerId)
       }
       reap()
-      ctx.log(`jtag-debugger：${hosts.length} 台调试器（${hosts.map(item => `${item.id} ${item.ssh}${item.shellOn ? `，shell 在 ${item.shellOn}` : ''}`).join('、')}）`)
+      ctx.log(hosts.length
+        ? `jtag-debugger：${hosts.length} 台调试器（${hosts.map(item => `${item.id} ${item.ssh}${item.shellOn ? `，shell 在 ${item.shellOn}` : ''}`).join('、')}）`
+        : 'jtag-debugger：还没有调试器。在 boardd.json 里给 jtag-debugger 加上 hosts（id、ssh、tcl、gdb）')
       lab.addService(() => () => {
         for (const timer of timers) clearTimeout(timer)
         for (const made of shells.values()) made.child.kill()
@@ -654,11 +656,19 @@ export function module(settings: JtagSettings): Module {
 }
 
 /** Settings may come from `boardd.json` or from the module's own defaults. */
-export function readHosts(settings: JtagSettings, config: Record<string, unknown>): HostSetting[] {
-  const raw = Array.isArray(config.hosts) ? config.hosts : settings.hosts
-  const hosts = (raw as Array<Record<string, unknown>>).map(item => ({
+export function readHosts(settings: JtagSettings, config: Record<string, unknown>, warn: (line: string) => void = () => {}): HostSetting[] {
+  const raw = Array.isArray(config.hosts) ? (config.hosts as Array<Record<string, unknown>>) : settings.hosts as unknown as Array<Record<string, unknown>>
+  // An entry without a name or an address cannot be reached or chosen: it is left out, and said so, rather than made
+  // into a debugger the page offers and every action on which fails with a puzzling ssh error.
+  const usable = raw.filter((item, index) => {
+    const missing = ['id', 'ssh'].filter(key => !String(item?.[key] ?? '').trim())
+    if (!missing.length) return true
+    warn(`jtag-debugger：第 ${index + 1} 个 hosts 项没有 ${missing.join('、')}，跳过`)
+    return false
+  })
+  const hosts = usable.map(item => ({
     id: String(item.id ?? ''), ssh: String(item.ssh ?? ''), title: item.title ? String(item.title) : undefined,
-    tcl: String(item.tcl ?? '127.0.0.1:16663'), gdb: String(item.gdb ?? '127.0.0.1:3340'),
+    tcl: String(item.tcl || '127.0.0.1:16663'), gdb: String(item.gdb || '127.0.0.1:3340'),
     shellOn: item.shellOn ? String(item.shellOn) : undefined,
     gdbBin: item.gdbBin ? String(item.gdbBin) : undefined,
     relay: item.relay ? String(item.relay) : undefined,
@@ -666,6 +676,7 @@ export function readHosts(settings: JtagSettings, config: Record<string, unknown
     openocdLog: item.openocdLog ? String(item.openocdLog) : undefined,
     target: item.target ? String(item.target) : undefined,
   }))
-  if (!hosts.length) throw new BoardError('invalid', 'jtag-debugger 没有配置任何调试器（hosts: [{id, ssh, tcl, gdb}]）')
+  // No hosts is not an error: the module still loads, and its page says what to add. Throwing here would make a
+  // market that was installed but not yet configured disappear altogether, taking the instructions with it.
   return hosts
 }

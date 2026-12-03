@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
-import { module as jtagDebugger, parseTargets, sendKeys, shellCommand, sshRun, useControl } from './index.ts'
+import { module as jtagDebugger, parseTargets, readHosts, sendKeys, shellCommand, sshRun, useControl } from './index.ts'
 
 const dirs: string[] = []
 function dir(): string {
@@ -150,6 +150,22 @@ describe('ssh connections', () => {
     await sshRun(SSH, 'true').catch(() => {})
     const line = fake.log().filter(item => item.includes('true')).at(-1) ?? ''
     expect(line).not.toContain('ControlMaster')
+  })
+})
+
+describe('the settings', () => {
+  it('loads with no hosts at all, so the page can say what to add', () => {
+    expect(readHosts({ hosts: [] }, {})).toEqual([])
+  })
+
+  it('leaves out an entry that cannot be reached or chosen, and says so', () => {
+    const said: string[] = []
+    const hosts = readHosts({ hosts: [] }, { hosts: [{ id: 'k3-75', ssh: 'root@h', tcl: '', gdb: '' }, { id: '', ssh: 'root@h' }, {}] }, line => said.push(line))
+    expect(hosts).toHaveLength(1)
+    expect(hosts[0]).toMatchObject({ id: 'k3-75', tcl: '127.0.0.1:16663', gdb: '127.0.0.1:3340' })
+    // Each entry names what it is missing, by the line it came from.
+    expect(said.join('\n')).toContain('第 2 个 hosts 项没有 id')
+    expect(said.join('\n')).toContain('第 3 个 hosts 项没有 id、ssh')
   })
 })
 
