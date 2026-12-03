@@ -49,7 +49,8 @@ describe('serial-mux protocol', () => {
     })
     await new Promise<void>(resolve => server.listen(join(home, 'sock', 'com260.sock'), resolve))
     const session = await new SerialMux(home).open('com260')
-    expect(session.hello).toEqual({ alias: 'com260', device: '/dev/ttyUSB1', baud: 115200, transport: 'serial' })
+    // The page is told how serial-mux stamps the time it read a line, so it can draw it without knowing this format.
+    expect(session.hello).toEqual({ alias: 'com260', device: '/dev/ttyUSB1', baud: 115200, transport: 'serial', stamp: '^\\[\\d{4}-\\d\\d-\\d\\d (\\d\\d:\\d\\d:\\d\\d)\\] ?' })
     expect(session.history).toEqual(['[2026-10-28 10:00:00] login:'])
     const output = new Promise<string>(resolve => session.onOutput(data => resolve(data.toString())))
     session.send('ls\n')

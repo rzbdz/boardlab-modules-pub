@@ -150,7 +150,9 @@ export function muxSession(stream: Duplex, name: string, options: { token?: stri
       let messages: Array<Record<string, unknown>>
       try { messages = decoder.push(chunk) } catch (error) { stream.destroy(); return fail(error as Error) }
       for (const message of messages) {
-        if (message.type === 'hello_ack') hello = { alias: String(message.alias), device: (message.device as string) ?? null, baud: Number(message.baud), transport: String(message.transport) }
+        // serial-mux writes the time it read a line as `[YYYY-MM-DD HH:MM:SS] ` at the line's start (its day log,
+        // and the history a session gets): the page is told that, so it draws the time without knowing this format.
+        if (message.type === 'hello_ack') hello = { alias: String(message.alias), device: (message.device as string) ?? null, baud: Number(message.baud), transport: String(message.transport), stamp: '^\\[\\d{4}-\\d\\d-\\d\\d (\\d\\d:\\d\\d:\\d\\d)\\] ?' }
         else if (message.type === 'history' && hello && !settled) {
           settled = true
           clearTimeout(timer)
