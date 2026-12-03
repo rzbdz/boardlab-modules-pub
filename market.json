@@ -207,6 +207,20 @@
       "cli": "login-disable/cli.ts",
       "inject": [],
       "provide": []
+    },
+    {
+      "id": "jtag-debugger",
+      "title": "JTAG 调试",
+      "about": "板卡主机上的 JTAG 调试器：标记接上一块板子，开一个共享的 GDB shell（人和 agent 同一会话）；带 boardlab jtag 命令",
+      "tags": [
+        "debug",
+        "jtag"
+      ],
+      "entry": "jtag-debugger/index.ts",
+      "ui": "jtag-debugger/ui.js",
+      "cli": "jtag-debugger/cli.ts",
+      "inject": [],
+      "provide": []
     }
   ]
 }

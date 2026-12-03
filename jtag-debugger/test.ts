@@ -1,0 +1,208 @@
+/**
+ * The jtag-debugger module, against a real BoardLab and fake hardware:
+ *
+ * - a debugger is a *resource*, not a board slot: marking it attached records a wiring fact and takes no lock;
+ * - one debugger is attached to one board at a time (a second attach is refused, detach frees it);
+ * - a debugger id that is not configured is refused, naming the ones that are;
+ * - the shell endpoints refuse to open for a debugger that is not attached, and an empty command is refused;
+ * - `shellCommand` builds a local `target remote` when the shell is on the board host, a remote pipe over `ssh -W`
+ *   when it is on another machine, and honours a configured `relay`;
+ * - `sendKeys` writes text literally and turns Ctrl-C into tmux's `C-c` key;
+ * - `parseTargets` reads openocd's targets table.
+ *
+ * The module reaches its hosts over ssh; the tests never let it: every attach here goes to a host the fake ssh cannot
+ * reach, and what is checked is the module's own state and the shape of what it builds. No test touches hardware.
+ */
+import { describe, expect, it, beforeAll, afterAll } from 'vitest'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openDatabase } from 'boardlab-core/core/db.ts'
+import { BoardLab } from 'boardlab-core/core/lab.ts'
+import { module as jtagDebugger, parseTargets, sendKeys, shellCommand } from './index.ts'
+
+const dirs: string[] = []
+function dir(): string {
+  const made = mkdtempSync(join(tmpdir(), 'boardlab-jtag-'))
+  dirs.push(made)
+  return made
+}
+process.on('exit', () => { for (const made of dirs) rmSync(made, { recursive: true, force: true }) })
+
+/**
+ * A fake `ssh` first on PATH: it logs its argv and answers as a host that took the command — a tmux probe finds its
+ * session, a capture answers gdb's prompt. Nothing leaves this machine.
+ */
+function fakeSsh(): { log: () => string[], dir: string } {
+  const made = mkdtempSync(join(tmpdir(), 'boardlab-jtag-ssh-'))
+  dirs.push(made)
+  const log = join(made, 'calls.log')
+  const ssh = join(made, 'ssh')
+  writeFileSync(ssh, [
+    '#!/bin/sh',
+    `printf '%s\n' "$*" >> '${log}'`,
+    'case "$*" in',
+    '  *capture-pane*) printf "The target architecture is set to \\"riscv:rv64\\".\\n0xffffffff80e56de8 in ?? ()\\n(gdb) \\n" ;;',
+    'esac',
+    'exit 0',
+  ].join('\n'))
+  chmodSync(ssh, 0o755)
+  return { log: () => { try { return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) } catch { return [] } }, dir: made }
+}
+
+let fake = fakeSsh()
+
+const SSH = { id: 'k3-75', ssh: 'root@board-host', tcl: '127.0.0.1:16663', gdb: '127.0.0.1:3340' }
+let savedPath = ''
+
+function lab(name: string, hosts: unknown[] = [{ ...SSH, shellOn: 'pan@build' }]): BoardLab {
+  const made = new BoardLab({ db: openDatabase(join(dir(), `${name}.sqlite`)), now: () => Date.parse('2026-12-03T10:00:00Z') })
+  made.boards.add('user:dana', { name: 'board-1', slot: 1 } as never)
+  made.boards.add('user:dana', { name: 'board-2', slot: 2 } as never)
+  made.use(jtagDebugger({ hosts } as never))
+  return made
+}
+
+async function call(made: BoardLab, method: 'GET' | 'POST', path: string, body: Record<string, unknown> = {}, holder = 'user:dana'): Promise<any> {
+  const url = new URL(path, 'http://boardd')
+  const found = made.api.match(method, url.pathname)
+  if (!found) throw new Error(`no ${method} ${url.pathname}`)
+  return found.endpoint.handle({ query: url.searchParams, params: found.params, body, caller: { holder, local: true } } as never)
+}
+
+beforeAll(() => { savedPath = process.env.PATH ?? ''; process.env.PATH = `${fake.dir}:${savedPath}` })
+afterAll(() => { process.env.PATH = savedPath })
+
+describe('parseTargets', () => {
+  it('reads the targets table openocd prints', () => {
+    const table = [
+      '    TargetName         Type       Endian TapName            State       ',
+      '--  ------------------ ---------- ------ ---------------- ------------',
+      ' 0  k3.x100.0          riscv      little k3.cpu             halted',
+      '15* k3.a100.15         riscv      little k3.cpu             running',
+    ].join('\n')
+    expect(parseTargets(table)).toEqual([
+      { name: 'k3.x100.0', state: 'halted' },
+      { name: 'k3.a100.15', state: 'running' },
+    ])
+  })
+
+  it('reads nothing from text that is not a table', () => {
+    expect(parseTargets('error: no targets')).toEqual([])
+  })
+})
+
+describe('shellCommand', () => {
+  it('attaches locally when the shell is on the board host', () => {
+    const command = shellCommand(SSH)
+    expect(command).toContain('gdb-multiarch')
+    expect(command).toContain(`'target remote 127.0.0.1:3340'`)
+    expect(command).not.toContain('ssh')
+  })
+
+  it('reaches the probe over a remote pipe when the shell is elsewhere', () => {
+    const command = shellCommand({ ...SSH, shellOn: 'pan@build', gdbBin: '/opt/riscv-gdb' })
+    expect(command).toContain('/opt/riscv-gdb')
+    expect(command).toContain('target remote | ssh -o BatchMode=yes')
+    expect(command).toContain('-W 127.0.0.1:3340 root@board-host')
+  })
+
+  it('uses a configured relay, with {port} substituted', () => {
+    const command = shellCommand({ ...SSH, gdb: '127.0.0.1:3350', shellOn: 'pan@build', relay: 'my-relay --to {port}' })
+    expect(command).toContain('target remote | my-relay --to 3350')
+  })
+
+  it('selects a target when one is named', () => {
+    expect(shellCommand({ ...SSH, target: 'k3.x100.0' })).toContain(`'thread k3.x100.0'`)
+  })
+})
+
+describe('sendKeys', () => {
+  it('sends text literally', () => {
+    expect(sendKeys('s', 'p/x $pc')).toBe("tmux -L boardlab-jtag send-keys -t s -l 'p/x $pc'")
+  })
+
+  it('turns Ctrl-C into the key tmux turns into an interrupt', () => {
+    expect(sendKeys('s', '\u0003')).toBe('tmux -L boardlab-jtag send-keys -t s C-c')
+  })
+
+  it('splits text around a control byte, keeping the text as it was', () => {
+    expect(sendKeys('s', 'abc\u0003def')).toBe("tmux -L boardlab-jtag send-keys -t s -l 'abc' C-c -l 'def'")
+  })
+
+  it('quotes a single quote in text', () => {
+    expect(sendKeys('s', `it's`)).toContain(`-l 'it'\\''s'`)
+  })
+})
+
+describe('a debugger is a resource, not a slot', () => {
+  it('is idle until marked attached, then says which board it is wired to', async () => {
+    const made = lab('attach-lists')
+    expect((await call(made, 'GET', '/api/jtag/debuggers')).debuggers[0]).toMatchObject({ id: 'k3-75', state: 'idle', attached: null })
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 'test' })
+    expect((await call(made, 'GET', '/api/jtag/debuggers')).debuggers[0]).toMatchObject({ state: 'attached', attached: 'board-1' })
+  })
+
+  it('takes no lock: someone holding nothing may still mark it attached', async () => {
+    const made = lab('attach-no-lock')
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 'test' }, 'user:other')
+    expect((await call(made, 'GET', '/api/jtag/debuggers')).debuggers[0].holder).toBe('user:other')
+    expect(made.locks.held('board-1')).toBeNull()
+  })
+
+  it('refuses a second board while attached, and frees it on detach', async () => {
+    const made = lab('attach-conflict')
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 'test' })
+    await expect(call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-2', purpose: 'test' })).rejects.toThrow(/已经接在 board-1/)
+    await call(made, 'POST', '/api/jtag/detach', { debugger: 'k3-75' })
+    expect((await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-2', purpose: 'test' })).attachment).toMatchObject({ board: 'board-2' })
+  })
+
+  it('refuses a board that is not there and a debugger that is not configured', async () => {
+    const made = lab('attach-refusals')
+    await expect(call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'nope', purpose: 't' })).rejects.toThrow(/没有板子 nope/)
+    await expect(call(made, 'POST', '/api/jtag/attach', { debugger: 'nope', board: 'board-1', purpose: 't' })).rejects.toThrow(/没有调试器 nope（有：k3-75）/)
+  })
+})
+
+describe('the shell endpoints', () => {
+  it('refuse a debugger that is not attached', async () => {
+    const made = lab('shell-unattached')
+    await expect(call(made, 'GET', '/api/jtag/shell/stream?id=k3-75&rows=30&cols=100')).rejects.toThrow(/没有接在板子上/)
+    await expect(call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: 'p/x $pc' })).rejects.toThrow(/没有接在板子上/)
+  })
+
+  it('refuse an empty command', async () => {
+    const made = lab('shell-empty')
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
+    await expect(call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: '' })).rejects.toThrow(/要发一句命令/)
+  })
+
+  it('treat a resize with no shell running as a no-op, and refuse a reset that is not attached', async () => {
+    const made = lab('shell-resize')
+    expect(await call(made, 'POST', '/api/jtag/shell/resize', { id: 'k3-75', rows: 20, cols: 80 })).toEqual({ ok: true })
+    await expect(call(made, 'POST', '/api/jtag/shell/reset', { debugger: 'k3-75' })).rejects.toThrow(/没有接在板子上/)
+  })
+})
+
+describe('which machine the shell runs on', () => {
+  it('is shellOn when configured, the board host otherwise', async () => {
+    expect((await call(lab('shell-on'), 'GET', '/api/jtag/debuggers')).debuggers[0].shellOn).toBe('pan@build')
+    expect((await call(lab('shell-default', [SSH]), 'GET', '/api/jtag/debuggers')).debuggers[0].shellOn).toBe('root@board-host')
+  })
+
+  it('starts the session on the shell host, never writing to the board host\'s tmux', async () => {
+    const made = lab('ssh-destinations')
+    await expect(call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })).resolves.toBeTruthy()
+    // Each logged run is `<ssh opts> <destination> <command>`; the destination is its first word with an `@`.
+    const destination = (line: string) => line.split(/\s+/).filter(Boolean).find(word => word.includes('@')) ?? ''
+    const lines = fake.log()
+    // A tmux command goes to the shell's machine, never to the board host; gdb is never started on the board host.
+    const tmuxLines = lines.filter(line => line.includes('tmux -L'))
+    expect(tmuxLines.length).toBeGreaterThan(0)
+    expect(lines.filter(line => line.includes('tmux -L') && destination(line) === 'root@board-host' && line.includes('new-session'))).toEqual([])
+    expect(tmuxLines.filter(line => line.includes('new-session')).every(line => destination(line) === 'pan@build')).toBe(true)
+    // The board host is still the one asked for the target state (`targets` over its TCL port): the split is real.
+    expect(lines.some(line => destination(line) === 'root@board-host' && line.includes('python3'))).toBe(true)
+  })
+})

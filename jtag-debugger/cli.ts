@@ -1,0 +1,111 @@
+/**
+ * `boardlab jtag`: drive a debugger the way an agent needs — send a gdb command, get back what gdb printed.
+ *
+ *   boardlab jtag list                       调试器、接线与开关
+ *   boardlab jtag attach <debugger> <board>  标记接上（像把探针插到板子上），不占锁
+ *   boardlab jtag detach <debugger>          拔下
+ *   boardlab jtag regs <debugger>            目标与寄存器
+ *   boardlab jtag send <debugger> <命令…>     直接发一句 gdb 命令，返回它的输出
+ *   boardlab jtag reset <debugger>           重开 gdb（板子复位后旧的 gdb 已经连不上了）
+ *
+ * `send` is the same path a person types into: the command goes into the one gdb on the host (its tmux session), and the
+ * reply is read back. No second gdb, so it never fights OpenOCD's single client with the page.
+ */
+import type { RemoteCommand, RemoteCommandGroup } from 'boardlab'
+
+interface Debugger { id: string, title: string, ssh: string, state: string, attached: string | null, holder: string | null, shell: boolean }
+interface Snapshot { host: string, reachable: boolean, reason?: string | null, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
+
+const jtag: RemoteCommand = {
+  name: 'jtag', noBoard: true,
+  usage: [
+    'jtag list\t调试器、接在哪块板、有没有在跑的 gdb',
+    'jtag attach <debugger> <board>\t标记接上（不占板子的锁）',
+    'jtag detach <debugger>\t拔下',
+    'jtag regs <debugger>\t目标与寄存器',
+    'jtag send <debugger> <gdb 命令…>\t发一句 gdb 命令，返回输出',
+    'jtag interrupt <debugger>\t按 Ctrl-C（打断正卡住的 continue）',
+    'jtag reset <debugger>\t重开调试：板子复位后旧 gdb/OpenOCD 都连不上，这里一起重开',
+  ],
+  async run({ args, client, out }) {
+    const [what] = args
+    const call = <T>(method: 'GET' | 'POST', path: string, body?: unknown) => client.call<T>(method, path, body)
+    const list = async () => (await call<{ debuggers: Debugger[] }>('GET', '/api/jtag/debuggers')).debuggers
+    const one = async (id: string) => {
+      const found = (await list()).find(item => item.id === id)
+      if (!found) throw new Error(`没有调试器 ${id}：boardlab jtag list 看看有哪些`)
+      return found
+    }
+
+    if (!what || what === 'list') {
+      const debuggers = await list()
+      out(debuggers, () => {
+        if (!debuggers.length) return console.log('还没有调试器：在 boardd.json 里给 jtag-debugger 配 hosts')
+        for (const item of debuggers) {
+          console.log(`${item.id}  ${item.attached ? `接在 ${item.attached}` : '未接'}${item.holder ? `（${item.holder} 标的）` : ''}${item.shell ? '  gdb 在跑' : ''}  ${item.title}`)
+        }
+      })
+      return
+    }
+
+    if (what === 'attach') {
+      const [, id, board] = args
+      if (!id || !board) throw new Error('用法：boardlab jtag attach <debugger> <board>')
+      await call('POST', '/api/jtag/attach', { debugger: id, board, purpose: 'boardlab jtag attach' })
+      console.log(`${id} 已标记接在 ${board}`)
+      return
+    }
+
+    if (what === 'detach') {
+      const [, id] = args
+      if (!id) throw new Error('用法：boardlab jtag detach <debugger>')
+      await call('POST', '/api/jtag/detach', { debugger: id })
+      console.log(`${id} 已拔下`)
+      return
+    }
+
+    if (what === 'regs') {
+      const [, id] = args
+      if (!id) throw new Error('用法：boardlab jtag regs <debugger>')
+      const snap = await call<Snapshot>('GET', `/api/jtag/snapshot?debugger=${encodeURIComponent(id)}`)
+      out(snap, () => {
+        if (!snap.reachable) return console.log(`连不上：${snap.reason ?? ''}`)
+        const counts = new Map<string, number>()
+        for (const target of snap.targets) counts.set(target.state, (counts.get(target.state) ?? 0) + 1)
+        console.log(`目标 ${snap.targets.length} 个：${[...counts].map(([state, n]) => `${state} ${n}`).join(' · ')}`)
+        for (const entry of snap.registers) console.log(`  ${entry.label} = ${entry.value}`)
+      })
+      return
+    }
+
+    if (what === 'interrupt') {
+      const [, id] = args
+      if (!id) throw new Error('用法：boardlab jtag interrupt <debugger>')
+      // A lone Ctrl-C byte: the shell writes it to gdb as the key it is.
+      await call('POST', '/api/jtag/shell/input', { id, data: '\u0003' })
+      console.log(`${id}：已发 Ctrl-C`)
+      return
+    }
+
+    if (what === 'reset') {
+      const [, id] = args
+      if (!id) throw new Error('用法：boardlab jtag reset <debugger>')
+      const done = await call<{ ok: boolean, openocd: boolean, note?: string }>('POST', '/api/jtag/shell/reset', { debugger: id })
+      console.log(`${id}：${done.openocd ? 'OpenOCD 与 gdb 都已重开' : 'gdb 已重开（没配 OpenOCD 启动命令，OpenOCD 没动）'}${done.note ? `；${done.note}` : ''}`)
+      return
+    }
+
+    if (what === 'send') {
+      const [, id, ...words] = args
+      const command = words.join(' ')
+      if (!id || !command) throw new Error('用法：boardlab jtag send <debugger> <gdb 命令…>')
+      const reply = await call<{ output: string }>('POST', '/api/jtag/shell/command', { debugger: id, command })
+      console.log(reply.output.trim() || '（没有输出）')
+      return
+    }
+
+    throw new Error('用法：boardlab jtag list|attach|detach|regs|send|interrupt|reset（boardlab help jtag）')
+  },
+}
+
+export const commands: RemoteCommandGroup = { id: 'jtag', summary: 'JTAG 调试器：标记接上、看目标与寄存器、发 gdb 命令', title: '调试', commands: [jtag] }

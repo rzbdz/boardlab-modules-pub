@@ -1,0 +1,165 @@
+// jtag-debugger/ui.ts
+import { call, custom, text } from "boardlab/ui";
+var debuggers = [];
+var snapshots = [];
+var read = false;
+var reading = false;
+function refresh() {
+  if (reading) return;
+  reading = true;
+  call("GET", "api/jtag/debuggers").then((got) => {
+    debuggers = got.debuggers || [];
+    snapshots = got.snapshots || [];
+    read = true;
+  }).catch(() => {
+  }).finally(() => {
+    reading = false;
+  });
+}
+refresh();
+setInterval(refresh, 6e3);
+function snapOf(id) {
+  return snapshots.find((item) => item.host === id);
+}
+function manager(boards, here) {
+  const body = [];
+  if (!read) body.push(text("\u6B63\u5728\u8BFB\u8C03\u8BD5\u5668\u2026", "neutral"));
+  else if (!debuggers.length) body.push(text("\u8FD8\u6CA1\u6709\u8C03\u8BD5\u5668\u3002\u5728 boardd.json \u91CC\u7ED9 jtag-debugger \u52A0\u4E0A hosts\uFF08id\u3001ssh\u3001tcl\u3001gdb\uFF09\u3002", "warn"));
+  for (const item of debuggers) {
+    const snap = snapOf(item.id);
+    const attached = item.attached;
+    body.push({
+      kind: "group",
+      title: item.title || item.id,
+      body: [
+        {
+          kind: "facts",
+          items: [
+            { label: "\u4E3B\u673A", value: { code: item.ssh } },
+            ...item.shellOn ? [{ label: "gdb \u8DD1\u5728", value: { code: item.shellOn } }] : [],
+            { label: "\u63A5\u7EBF", value: attached ? { strong: `\u5DF2\u63A5\u5728 ${attached}` } : { muted: "\u672A\u63A5" } },
+            ...attached ? [{ label: "\u6807\u8BB0\u8005", value: { code: item.holder || "\u2014" } }] : [],
+            // gdb lost its target (the board was reset, OpenOCD restarted): a button, not a hidden recovery.
+            ...attached && item.gdb === "lost" ? [{ label: "gdb", value: { warn: "\u5DF2\u65AD\u5F00\uFF08\u76EE\u6807\u6CA1\u4E86\uFF09\uFF1A\u70B9\u300C\u91CD\u5F00 gdb\u300D" } }] : []
+          ]
+        },
+        // The state tab's material lives here too, so the window is useful before attaching.
+        ...snap && snap.registers && snap.registers.length ? [{
+          kind: "table",
+          columns: [{ key: "r", title: "\u5BC4\u5B58\u5668" }, { key: "v", title: "\u503C" }],
+          rows: snap.registers.map((entry) => ({ key: entry.label, cells: { r: entry.label, v: { code: entry.value } } }))
+        }] : [],
+        ...snap && snap.targets && snap.targets.length ? [{
+          kind: "table",
+          columns: [{ key: "t", title: "\u76EE\u6807" }, { key: "s", title: "\u72B6\u6001" }],
+          rows: snap.targets.map((target) => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === "halted" ? "warn" : "neutral" }))
+        }] : [],
+        attached ? {
+          kind: "actions",
+          actions: [
+            {
+              kind: "action",
+              id: `restart-${item.id}`,
+              label: "\u91CD\u5F00\u8C03\u8BD5",
+              intent: "neutral",
+              confirm: { title: "\u91CD\u5F00 gdb\uFF1F", body: "\u677F\u5B50\u590D\u4F4D\u6216 OpenOCD \u91CD\u542F\u4E4B\u540E\uFF0C\u65E7\u7684 gdb \u5DF2\u7ECF\u8FDE\u4E0D\u4E0A\u4E86\uFF1B\u91CD\u5F00\u4E00\u4E2A\u65B0\u7684\u3001\u8FDE\u4E0A\u73B0\u5728\u8FD9\u4E2A\u76EE\u6807\u3002OpenOCD \u672C\u8EAB\u4E0D\u52A8\u3002", action: "\u91CD\u5F00" },
+              run: async () => {
+                const done = await call("POST", "api/jtag/shell/reset", { debugger: item.id });
+                refresh();
+                return { message: done && done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09" };
+              }
+            },
+            {
+              kind: "action",
+              id: `detach-${item.id}`,
+              label: "\u62D4\u4E0B",
+              intent: "danger",
+              confirm: { title: `\u62D4\u4E0B\u8C03\u8BD5\u5668 ${item.title || item.id}\uFF1F`, body: "\u5B83\u7684 gdb shell \u4F1A\u7ED3\u675F\uFF0C\u677F\u5B50\u9501\u4ECD\u7136\u662F\u4F60\u7684\u3002", action: "\u62D4\u4E0B" },
+              run: async () => {
+                await call("POST", "api/jtag/detach", { debugger: item.id });
+                refresh();
+                return { message: "\u5DF2\u62D4\u4E0B" };
+              }
+            }
+          ]
+        } : {
+          kind: "form",
+          submitLabel: "\u6807\u8BB0\u63A5\u4E0A",
+          fields: [
+            // The board whose page the person is on is the obvious answer: attaching it to this bench's board.
+            {
+              kind: "choice",
+              id: "board",
+              label: "\u63A5\u5728\u54EA\u5757\u677F\u5B50",
+              initial: here && boards.includes(here) ? here : void 0,
+              options: (here && boards.includes(here) ? [here, ...boards.filter((name) => name !== here)] : boards).map((name) => ({ value: name, label: name }))
+            },
+            { kind: "text", id: "purpose", label: "\u7528\u9014", placeholder: "\u770B\u542F\u52A8\u6D41\u7A0B / \u8C03\u5185\u6838 panic\u2026" }
+          ],
+          submit: {
+            kind: "action",
+            id: `attach-${item.id}`,
+            label: "\u6807\u8BB0\u63A5\u4E0A",
+            intent: "primary",
+            run: async (values) => {
+              const board = String(values.board || "");
+              if (!board) throw new Error("\u5148\u9009\u4E00\u5757\u677F\u5B50");
+              await call("POST", "api/jtag/attach", { debugger: item.id, board, purpose: String(values.purpose || "JTAG \u8C03\u8BD5") });
+              refresh();
+              return { message: `\u5DF2\u6807\u8BB0\uFF1A${item.title || item.id} \u63A5\u5728 ${board}` };
+            }
+          }
+        }
+      ]
+    });
+  }
+  return body;
+}
+var ui = {
+  module: "jtag-debugger",
+  views(state, context) {
+    const boards = (state?.boards ?? []).map((board) => board.name);
+    const here = context?.board;
+    const attached = debuggers.find((item) => item.attached);
+    const body = manager(boards, here);
+    const title = "\u8C03\u8BD5\u5668";
+    const toolbar = attached ? [{
+      kind: "actions",
+      actions: [{
+        kind: "action",
+        id: "restart-bar",
+        label: attached.gdb === "lost" ? "\u5DF2\u65AD\u5F00 \xB7 \u91CD\u5F00" : "\u91CD\u5F00\u8C03\u8BD5",
+        intent: attached.gdb === "lost" ? "primary" : "neutral",
+        confirm: { title: "\u91CD\u5F00\u8C03\u8BD5\uFF1F", body: "\u677F\u5B50\u590D\u4F4D\u540E\uFF0C\u65E7\u7684 gdb \u8FDE\u4E0D\u4E0A\u3001OpenOCD \u4E5F\u4E0D\u518D\u8BA4\u76EE\u6807\uFF1A\u4F1A\u5148\u505C\u6389 OpenOCD \u91CD\u65B0\u8D77\uFF08\u914D\u7F6E\u4E86\u542F\u52A8\u547D\u4EE4\u65F6\uFF09\uFF0C\u518D\u5F00\u4E00\u4E2A\u65B0\u7684 gdb\u3002", action: "\u91CD\u5F00" },
+        run: async () => {
+          const done = await call("POST", "api/jtag/shell/reset", { debugger: attached.id });
+          refresh();
+          return { message: done && done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09" };
+        }
+      }]
+    }] : [];
+    return [{
+      id: "jtag",
+      // A resource over the page, not a board's own panel: `floating` asks the frontend to draw it over the page (no
+      // tab of its own) — the debugger belongs to no board until it is attached. A frontend that does not draw the
+      // panel still shows the body as an ordinary page view.
+      slot: "page",
+      title: "\u8C03\u8BD5\u5668",
+      help: "jtag-debugger/jtag",
+      floating: true,
+      body: [custom("jtag-debugger.panel", {
+        title,
+        icon: "plug",
+        board: here,
+        tabTitle: "\u7BA1\u7406",
+        toolbar,
+        // Attached: the window gains a Shell tab (a terminal at the module's own api) beside 管理 and 状态.
+        ...attached ? { terminal: { api: "api/jtag/shell", id: attached.id } } : {}
+      }, body)]
+    }];
+  },
+  extra: { everyMs: 4e3, refresh }
+};
+export {
+  ui
+};
