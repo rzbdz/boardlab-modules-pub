@@ -533,7 +533,7 @@ export function module(settings: JtagSettings): Module {
         },
         {
           method: 'GET', path: '/api/jtag/shell/stream',
-          about: 'gdb shell 的输出（?id=，rows，cols）：先重画整屏，再实时推送',
+          about: 'gdb shell 的输出（?id=，rows，cols）：先重画整屏，再实时推送；页面断开后输出仍留在面板里，重连即补上',
           handle: ({ query }) => {
             const host = find(String(query.get('id') ?? ''))
             if (!attachmentOf(host.id)) throw new BoardError('conflict', `${host.id} 没有接在板子上：先标记接上`)
@@ -562,7 +562,22 @@ export function module(settings: JtagSettings): Module {
               }
               const gone = (why: string) => {
                 emit('output', `\r\n\x1b[2m[${why}，正在重连…]\x1b[0m\r\n`)
-                ensureSession(host).then(() => { if (!signal.aborted) { const next = shell(host, rows, cols); next.outputs.add(out); next.ended.add(gone); replay() } }).catch((error: Error) => { emit('closed', error.message); end() })
+                // The screen is taken again (a few times, then left to the page's own reconnect): a shell that came
+                // back without a screen would show nothing until the page happened to open it again.
+                const reopen = async (tries: number) => {
+                  try {
+                    await ensureSession(host)
+                    if (signal.aborted) return
+                    const next = shell(host, rows, cols)
+                    next.outputs.add(out); next.ended.add(gone as unknown as (why: string) => void)
+                    await replay()
+                  } catch (error) {
+                    if (signal.aborted) return
+                    if (tries > 0) { await new Promise(resolve => setTimeout(resolve, 1500)); return reopen(tries - 1) }
+                    emit('closed', error instanceof Error ? error.message : String(error)); end()
+                  }
+                }
+                void reopen(1)
               }
               made.outputs.add(out); made.ended.add(gone)
               emit('ready', { debugger: host.id, board: attachmentOf(host.id)!.board })
