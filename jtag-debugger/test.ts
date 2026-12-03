@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { module as jtagDebugger, parseTargets, readHosts, sendKeys, shellCommand, sshRun, useControl } from './index.ts'
+import * as jtagModule from './index.ts'
 
 const dirs: string[] = []
 function dir(): string {
@@ -156,6 +157,20 @@ describe('ssh connections', () => {
 describe('the settings', () => {
   it('loads with no hosts at all, so the page can say what to add', () => {
     expect(readHosts({ hosts: [] }, {})).toEqual([])
+  })
+
+  it('loads the way a market loader calls it: the factory with no argument, then setup with an empty config', async () => {
+    // `core/src/server/markets.ts` does `typeof exported === 'function' ? exported() : exported`: a module whose factory
+    // needed its settings argument failed setup for every ordinary install, taking the page's instructions with it.
+    const factory = (jtagModule as { default?: unknown, module: unknown }).module ?? (jtagModule as { default?: unknown }).default
+    expect(typeof factory).toBe('function')
+    const made = (factory as (settings?: unknown) => { setup: (lab: unknown, ctx: unknown) => unknown })()
+    const lab = new BoardLab({ db: openDatabase(join(dir(), 'market-loader.sqlite')) })
+    lab.boards.add('user:dana', { name: 'board-1', slot: 1 } as never)
+    const ctx = { config: {}, stateDir: dir(), log: () => {}, effect: () => () => {}, on: () => () => {}, provide: (name: string, value: unknown) => value, service: () => ({}), shipped: () => null, timing: {}, configFile: null, release: { version: '0.0.0', revision: 'x' }, id: 'jtag-debugger' }
+    expect(() => made.setup(lab, ctx)).not.toThrow()
+    const answer = await call(lab, 'GET', '/api/jtag/debuggers')
+    expect(answer.debuggers).toEqual([])
   })
 
   it('leaves out an entry that cannot be reached or chosen, and says so', () => {

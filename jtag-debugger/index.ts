@@ -254,7 +254,7 @@ const SESSION = (host: HostSetting) =>
 /** The name the sessions had before `shellOn`: killed on both machines so its gdb stops holding the probe. */
 const LEGACY = (host: HostSetting) => `boardlab-jtag-${host.id.replace(/[^A-Za-z0-9_-]/g, '-')}`
 
-export function module(settings: JtagSettings): Module {
+export function module(settings: JtagSettings = { hosts: [] }): Module {
   return {
     id: 'jtag-debugger',
     title: 'JTAG 调试',
@@ -404,8 +404,10 @@ export function module(settings: JtagSettings): Module {
           clearTimeout(alive); timers.delete(alive)
           if (shells.get(host.id) === made) shells.delete(host.id)
           // What was watching this screen hears it ended: a page whose shell was killed from under it (a reset, a host
-          // reboot) is taken to a new screen, rather than left on the old one's last frame with a dead input.
-          for (const fn of made.ended) { try { fn('gdb 会话断了') } catch { /* a listener that throws must not hold up the rest */ } }
+          // reboot) is taken to a new screen, rather than left on the old one's last frame with a dead input. Not when
+          // the end was deliberate (a detach): there is no session to go back to, and reopening one would be a gdb on
+          // a probe nobody is attached to. The page says the debugger is gone and offers it again.
+          for (const fn of made.ended) { try { fn(made.detaching ? '调试器已拔下' : 'gdb 会话断了') } catch { /* a listener that throws must not hold up the rest */ } }
           // An attach that ended at once (the session was not there yet, tmux refused, the ssh could not land) is
           // retried a moment later instead of leaving the page on "reconnecting" for good. One that lived is not
           // put back from here: the page asks for its stream again, which is what may reopen it.
@@ -501,7 +503,10 @@ export function module(settings: JtagSettings): Module {
         const host = find(debuggerId)
         const attachment = attachmentOf(debuggerId)
         if (!attachment) return null
-        shells.get(host.id)?.child.kill(); shells.delete(host.id)
+        // Dropped on purpose: a page watching it hears the session end and must not take it as a lost screen to
+        // reopen (that would restart gdb on a probe nobody is attached to).
+        const before = shells.get(host.id)
+        if (before) { before.detaching = true; shells.delete(host.id); before.child.kill() }
         await shellRun(host, `tmux -L ${TMUX_DIR} kill-session -t ${SESSION(host)} 2>/dev/null || true`).catch(() => {})
         await sshRun(host, `tmux -L ${TMUX_DIR} kill-session -t ${LEGACY(host)} 2>/dev/null || true`).catch(() => {})
         lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(debuggerId)
@@ -614,12 +619,21 @@ export function module(settings: JtagSettings): Module {
                 }
               }
               const gone = (why: string) => {
+                // The debugger was detached from its board: there is no session to come back to, and opening one would
+                // be a gdb on a probe nobody is attached to. The page is told it ended and offers the debugger again.
+                if (!attachmentOf(host.id) || why === '调试器已拔下') {
+                  emit('output', `\r\n\x1b[2m[${why}]\x1b[0m\r\n`)
+                  emit('closed', why); end()
+                  return
+                }
                 emit('output', `\r\n\x1b[2m[${why}，正在重连…]\x1b[0m\r\n`)
                 // The screen is taken again (a few times, then left to the page's own reconnect): a shell that came
                 // back without a screen would show nothing until the page happened to open it again.
                 const reopen = async (tries: number) => {
                   try {
                     await ensureSession(host)
+                    // Checked again after every await: the page may have gone while this was in flight, and a screen
+                    // taken for it would then have no one to release it.
                     if (signal.aborted) return
                     const next = shell(host, rows, cols)
                     next.outputs.add(out); next.ended.add(gone); next.viewers++
@@ -730,12 +744,15 @@ export function module(settings: JtagSettings): Module {
 }
 
 /** Settings may come from `boardd.json` or from the module's own defaults. */
-export function readHosts(settings: JtagSettings, config: Record<string, unknown>, warn: (line: string) => void = () => {}): HostSetting[] {
-  const raw = Array.isArray(config.hosts) ? (config.hosts as Array<Record<string, unknown>>) : settings.hosts as unknown as Array<Record<string, unknown>>
+export function readHosts(settings: JtagSettings | undefined, config: Record<string, unknown>, warn: (line: string) => void = () => {}): HostSetting[] {
+  // The market loader calls a module's factory with no argument (`typeof exported === 'function' ? exported() : …`), so
+  // this may arrive undefined; the configuration is then the only source. Defaulting here keeps that ordinary path —
+  // a market installed and not yet configured — from failing setup and taking the page's instructions with it.
+  const raw = (Array.isArray(config.hosts) ? config.hosts : settings?.hosts ?? []) as Array<Record<string, unknown>>
   // An entry without a name or an address cannot be reached or chosen: it is left out, and said so, rather than made
   // into a debugger the page offers and every action on which fails with a puzzling ssh error.
   const usable = raw.filter((item, index) => {
-    const missing = ['id', 'ssh'].filter(key => !String(item?.[key] ?? '').trim())
+    const missing = ['id', 'ssh'].filter(key => !String((item as Record<string, unknown> | null)?.[key] ?? '').trim())
     if (!missing.length) return true
     warn(`jtag-debugger：第 ${index + 1} 个 hosts 项没有 ${missing.join('、')}，跳过`)
     return false
