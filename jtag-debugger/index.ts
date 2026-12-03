@@ -417,6 +417,9 @@ export function module(settings: JtagSettings): Module {
        * can be interrupted. Two ssh calls, only for `boardlab jtag send` — the page types straight into the stream.
        */
       const command = async (host: HostSetting, text: string, timeoutMs = 15_000) => {
+        // An agent sends into the session too, possibly when the host was rebooted since the page last looked: the
+        // session is put back first, so `send-keys` does not fail with "no server running" instead of starting gdb.
+        await ensureSession(host).catch(() => {})
         const session = SESSION(host)
         await shellRun(host, `${sendKeys(session, text)}; tmux -L ${TMUX_DIR} send-keys -t ${session} Enter`)
         // Give gdb a moment to answer, then read the pane it drew. The last prompt line is the one to keep after.
