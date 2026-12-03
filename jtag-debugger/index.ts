@@ -338,12 +338,18 @@ export function module(settings: JtagSettings): Module {
         return { restarted: true as const, why: `OpenOCD 起了，但 ${port} 端口 40 秒内没有开始监听（看 ${log}）` }
       }
 
-      /** The session, started if the host lost it (reboot, a tmux server that went away). Idempotent and serialized. */
-      let starting: Promise<void> | null = null
+      /**
+       * The session, started if the host lost it (reboot, a tmux server that went away). Idempotent and serialized per
+       * host: two debuggers are two machines and must not wait on each other's ssh.
+       */
+      const starting = new Map<string, Promise<void>>()
       const ensureSession = async (host: HostSetting) => {
         if (await sessionAlive(host)) return
-        if (!starting) starting = startShell(host).finally(() => { starting = null })
-        await starting
+        const known = starting.get(host.id)
+        if (known) return known
+        const run = startShell(host).finally(() => starting.delete(host.id))
+        starting.set(host.id, run)
+        return run
       }
       /**
        * A page's size, as tmux's: the session's window is this size, so gdb wraps and draws for the page that is open.
