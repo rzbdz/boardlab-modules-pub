@@ -308,8 +308,7 @@ describe('the CLI machines on the page', () => {
   const machine = (id: string, s: ReturnType<typeof status>) => ({ id, address: `${id}.example.test`, user: 'dev', addedAt: '', addedBy: '', status: s, busy: false })
 
   it('shows each machine\'s version against this boardd\'s', () => {
-    // Its own part of the state reaches its views as `context.own` (a frontend hands it there).
-    const views = ui.views({} as never, { own: clientsView([machine('a', status('0.3.0', 'abc1234')), machine('b', status('0.2.0', 'old0000')), machine('c', status(null, null, { reachable: false }))]) as never })
+    const views = ui.views({ clients: clientsView([machine('a', status('0.3.0', 'abc1234')), machine('b', status('0.2.0', 'old0000')), machine('c', status(null, null, { reachable: false }))]) } as never, {})
     expect(views).toHaveLength(1)
     expect(views[0]).toMatchObject({ id: 'cli-machines', slot: 'settings', title: '客户端配置', help: 'clients', status: { tone: 'warn', text: '3 台' } })
     const list = views[0]!.body.find(element => element.kind === 'list') as { items: Array<{ key: string, status: { text: string } }> }
