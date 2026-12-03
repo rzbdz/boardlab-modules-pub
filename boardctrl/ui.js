@@ -400,6 +400,9 @@ function siteView(labs) {
       produce: "\u8981\u653E\u8FDB\u7AD9\u70B9\u7684 YAML\uFF08\u7F16\u8BD1\u670D\u52A1\u5668\u3001SDK \u548C\u5B83\u7684\u542F\u52A8\u3001\u5237\u673A\u6B65\u9AA4\uFF09\uFF0C\u4EE5\u53CA\u628A\u5B83\u4EEC\u653E\u8FDB\u53BB\u7684 boardlab site set \u547D\u4EE4"
     },
     status: !s ? void 0 : s.problems.length ? { tone: "warn", text: `${s.problems.length} \u4E2A\u95EE\u9898` } : { tone: behind.length ? "warn" : "ok", text: s.revision ?? "\u7A7A" },
+    // The setup step is done once the site is read and has no problems: a site that is installed but warns is not a
+    // finished step for a person setting a lab up, and only this module knows that from its own state.
+    done: !!s && !s.problems.length,
     body: !s ? [siteError ? notice(`\u8BFB\u4E0D\u5230\u7AD9\u70B9\uFF1A${siteError}`) : text("\u8BFB\u53D6\u4E2D\u2026")] : [
       text("\u7AD9\u70B9\u662F\u6BCF\u53F0 boardctrl \u677F\u5361\u4E3B\u673A\u90FD\u8BFB\u7684\u914D\u7F6E\uFF1ASDK\u3001\u7F16\u8BD1\u670D\u52A1\u5668\u548C SoC \u8D44\u6599\u3002\u5728\u8FD9\u91CC\u6539\uFF0C\u518D\u540C\u6B65\u5230\u4E3B\u673A\u3002"),
       {
@@ -487,6 +490,9 @@ var ui = {
       order: 10,
       summary: "\u63A5\u7740\u677F\u5B50\u7684\u673A\u5668\uFF08\u4E5F\u53EF\u4EE5\u5C31\u662F\u8FD9\u53F0\uFF09\uFF1A\u7ED9\u5730\u5740\u548C\u767B\u5F55\u65B9\u5F0F\uFF0Cboardd \u8FC7\u53BB\u88C5\u597D\u3002",
       status: labs.length ? { tone: labs.every((lab) => lab.enabled && lab.verifyOk !== false) ? "ok" : "warn", text: `${labs.length} \u53F0` } : void 0,
+      // Done once there is a host and every one of them is installed and reachable: a host added but not verifying is
+      // not a finished step. Only this module knows which warning means "not set up yet".
+      done: labs.length > 0 && labs.every((lab) => lab.enabled && lab.verifyOk !== false),
       body: [
         text("\u63A5\u7740\u677F\u5B50\u7684\u673A\u5668\u3002\u6BCF\u53F0\u88C5\u4E0A boardctrld\uFF0C\u5C31\u662F\u4E00\u4E2A\u5B9E\u9A8C\u5BA4\uFF1A\u5B83\u7684\u590D\u4F4D\u7EBF\u3001\u4E32\u53E3\u548C\u4E0B\u8F7D\u53E3\u7531 boardd \u7BA1\uFF0C\u9501\u548C\u6392\u961F\u5728\u8FD9\u91CC\u3002"),
         ...labs.length ? [{

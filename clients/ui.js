@@ -106,6 +106,9 @@ var ui = {
         produce: "\u5728\u90A3\u53F0\u673A\u5668\u4E0A\u8981\u8DD1\u7684\u547D\u4EE4\uFF08\u88C5\u547D\u4EE4\u884C\u3001\u8FDE\u5230\u8FD9\u53F0 boardd\u3001\u7ED9 agent \u88C5 skill\uFF09\uFF0C\u6216\u8005\u5728\u9875\u9762\u4E0A\u300C\u6DFB\u52A0\u673A\u5668\u300D\u8981\u586B\u7684\u5185\u5BB9"
       },
       status: clients.machines.length ? { tone: behind.length ? "warn" : "ok", text: `${clients.machines.length} \u53F0` } : void 0,
+      // Done once at least one machine is set up and none is behind: a step with machines still needing an update, or a
+      // boardd that cannot install one, is not a finished step for a person setting a lab up.
+      done: clients.machines.length > 0 && !behind.length,
       body: [
         text("\u7528 boardlab \u547D\u4EE4\u884C\u7684\u673A\u5668\uFF08\u7F16\u8BD1\u670D\u52A1\u5668\u3001\u7B14\u8BB0\u672C\uFF09\u3002boardd \u7528 ssh \u8FC7\u53BB\u88C5\u597D\u547D\u4EE4\u884C\uFF0C\u8BA9\u5B83\u7ECF ssh \u96A7\u9053\u8FDE\u5230\u8FD9\u53F0 boardd\uFF0C\u4EBA\u548C agent \u5C31\u5728\u90A3\u8FB9\u62FF\u677F\u5B50\u3002"),
         {
