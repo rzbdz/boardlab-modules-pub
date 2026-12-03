@@ -51,7 +51,8 @@ export const human: Module<{ inbox(): HumanInbox, list(): HumanRequest[], find(i
         archive.file({ actor: e.holder ?? 'user:boardd', title: `${e.board}：等人操作`, body: e.message, subject, source: 'relay', context: { request: (e as { request?: string | null }).request ?? null } })
       })
 
-      lab.addState(() => ({ human: inbox() }) as unknown as Partial<State>)
+      // Its own part of boardd's state, under its id: the open asks (a page hands it to this module's views only).
+      lab.addState(() => inbox() as unknown as Record<string, unknown>)
       lab.api.add('human', [
         {
           method: 'POST', path: '/api/human/ask',

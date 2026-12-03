@@ -76,7 +76,7 @@ export const feedback: Module<{ inbox(): FeedbackInbox, list(): Feedback[] }> = 
       return toFeedback(row)
     }
 
-    lab.addState(() => ({ feedback: inbox() }) as unknown as Partial<State>)
+    lab.addState(() => inbox() as unknown as Record<string, unknown>)
     lab.api.add('feedback', [
       {
         method: 'POST', path: '/api/feedback',

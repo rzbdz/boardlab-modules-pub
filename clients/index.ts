@@ -111,7 +111,7 @@ export function clientsModule(fixed: Partial<ClientsOptions> = {}): Module {
       let checking: Promise<void> | null = null
       const checkAll = () => checking ??= (async () => { for (const machine of machines()) await check(machine) })().finally(() => { checking = null })
 
-      lab.addState(() => ({ clients: view() }) as Partial<State>)
+      lab.addState(() => view() as unknown as Record<string, unknown>)
       lab.addService(() => {
         const first = setTimeout(() => void checkAll(), 30_000)
         const every = setInterval(() => void checkAll(), options.checkMs ?? 30 * 60_000)

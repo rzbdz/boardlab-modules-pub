@@ -20,9 +20,10 @@ var at = (iso) => {
 };
 var ui = {
   module: "alerts",
-  views(state) {
+  own: (state) => state.alerts ?? {},
+  views(state, context) {
     const data = known;
-    const recent = data?.alerts ?? (state.alerts?.recent ?? []);
+    const recent = data?.alerts ?? (context.own?.recent ?? []);
     const failing = recent.filter((alert) => alert.topic === "failed").length;
     const body = [
       text("\u8981\u4EBA\u77E5\u9053\u7684\u4E8B\u90FD\u8BB0\u5728 boardd \u91CC\uFF1A\u5931\u8D25\u3001\u677F\u5B50\u7B49\u4EBA\u64CD\u4F5C\u3001\u8001\u5316\u76D1\u63A7\u5339\u914D\u3002\u6E20\u9053\u51B3\u5B9A\u8FD9\u4E9B\u4E8B\u63A8\u5230\u54EA\u91CC\u2014\u2014\u63A8\u5230\u4E00\u4E2A\u98DE\u4E66\u7FA4\uFF0C\u4EBA\u4E0D\u5728\u7535\u8111\u524D\u4E5F\u80FD\u6536\u5230\uFF1B\u6D4F\u89C8\u5668\u901A\u77E5\u7531\u9875\u9762\u81EA\u5DF1\u53D1\u3002"),

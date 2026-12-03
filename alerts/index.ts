@@ -356,7 +356,7 @@ export function alerts(options: AlertOptions = {}): Module<{ raise(alert: { topi
       timer.unref?.()
       lab.addService(() => () => clearInterval(timer))
 
-      lab.addState(() => ({ alerts: { recent: list(shown) } }) as unknown as Partial<State>)
+      lab.addState(() => ({ recent: list(shown) }) as unknown as Record<string, unknown>)
       lab.api.add('alerts', [
         {
           method: 'GET', path: '/api/alerts',

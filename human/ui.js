@@ -23,8 +23,9 @@ function history() {
 }
 var ui = {
   module: "human",
-  views(state) {
-    const inbox = state.human;
+  own: (state) => state.human ?? {},
+  views(state, context) {
+    const inbox = context.own;
     const items = inbox?.items ?? [];
     const history_now = history();
     return [{

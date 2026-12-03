@@ -97,7 +97,8 @@ export function homeAssistant(options: { client: HaClient }): Module<HomeAssista
         refresh: async actor => { if (enabled() && configured()) await sync(actor) },
       }
       local.slots.addDriver(driver)
-      lab.addState(() => ({ ha: view() }))
+      // Its own part of the state: the controller's settings; the slots it drives come from the local module's table.
+      lab.addState(() => ({ ...view(), slots: local.slots.list() }))
       // Pick up controller changes made in HA while boardd was down.
       lab.addService(() => { if (enabled() && configured()) void sync().catch(() => {}) })
 

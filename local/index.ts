@@ -54,6 +54,7 @@ export function local(options: { mux: Mux, hardware: Hardware, scanTiming?: Scan
       lab.backends.register(LOCAL, localBackend(slots, options.mux, options.hardware), { configurable: false, isDefault: true })
       followGates(lab, options.mux)
       lab.proposals.addOwner({ owns: proposal => scanner.owns(proposal), resolve: (actor, proposals, decision, given) => scanner.resolve(actor, proposals, decision, given) })
+      // Its own part of boardd's state, under its id: the control slots and the latest scan.
       lab.addState(() => ({ slots: slots.list(), scan: scanner.latest() }))
       lab.addHistory(() => ({ scans: scanner.recent() }))
       lab.api.add(LOCAL, [

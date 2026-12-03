@@ -15,7 +15,8 @@ useTempDir()
 describe('inventory', () => {
   it('starts empty: no boards until a scan or a person registers one', () => {
     const svc = makeLab(new Bench([]).options(openDatabase(join(dir, 'empty.sqlite'))))
-    expect(svc.state('user:dana')).toMatchObject({ boards: [], slots: [], ha: { url: null, hasToken: false } })
+    // A module's part is filed under its id (`lab.addState` in its setup), never beside the core's fields.
+    expect(svc.state('user:dana')).toMatchObject({ boards: [], local: { slots: [] }, 'home-assistant': { url: null, hasToken: false } })
   })
 
   it('registers boards by hand and exports TOML', async () => {

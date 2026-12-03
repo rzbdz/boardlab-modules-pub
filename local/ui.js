@@ -40,7 +40,8 @@ function follow(id, scope, sink, signal) {
       if (ended || reading) return;
       reading = true;
       try {
-        const scan = (await api.state()).scan;
+        const page = await api.state();
+        const scan = page.local?.scan;
         if (!scan || scan.id !== id) return;
         for (const step of scan.steps.slice(seen)) sink.line(`${step.slot !== null ? `\u69FD\u4F4D ${step.slot} \xB7 ` : ""}${shortenLinks(step.summary)}`);
         seen = scan.steps.length;
@@ -76,14 +77,17 @@ function follow(id, scope, sink, signal) {
 }
 var ui = {
   module: "local",
-  views(state) {
+  own: (state) => state.local ?? {},
+  views(state, context) {
+    const own = context.own ?? {};
     const views = [];
-    const scan = state.scan;
+    const scan = own.scan ?? null;
+    const slots = own.slots ?? [];
     const running = scan?.status === "running";
     const boardIn = (slot) => state.boards.find((board) => board.slot === slot);
     const held = state.boards.filter((board) => !!board.lease);
     const minor = state.firmware.find((item) => item.soc === "k3" && item.purpose === "minor-board-info");
-    if (state.slots.length) {
+    if (slots.length) {
       views.push({
         id: "scan",
         slot: "scan",
@@ -97,8 +101,8 @@ var ui = {
             id: "slots",
             label: "\u626B\u63CF\u8303\u56F4",
             disabled: running,
-            initial: state.slots.map((slot) => String(slot.slot)),
-            options: state.slots.map((slot) => ({ value: String(slot.slot), label: `\u69FD\u4F4D ${slot.slot}`, note: `${boardIn(slot.slot)?.name ?? "\u7A7A"}${slot.canFastboot ? "" : " \xB7 \u53EA\u80FD\u590D\u4F4D"}` }))
+            initial: slots.map((slot) => String(slot.slot)),
+            options: slots.map((slot) => ({ value: String(slot.slot), label: `\u69FD\u4F4D ${slot.slot}`, note: `${boardIn(slot.slot)?.name ?? "\u7A7A"}${slot.canFastboot ? "" : " \xB7 \u53EA\u80FD\u590D\u4F4D"}` }))
           },
           {
             kind: "actions",
@@ -109,11 +113,11 @@ var ui = {
               }, { intent: "danger" })
             ] : [
               job("scan", "\u5F00\u59CB\u626B\u63CF", async (input, sink, signal) => {
-                const slots = (input.slots ?? []).map(Number);
-                if (!slots.length) throw new Error("\u5148\u9009\u8981\u626B\u63CF\u7684\u69FD\u4F4D");
-                const started = await scanApi.start(slots);
-                sink.line(`\u9501\u4F4F\u69FD\u4F4D ${slots.join("\u3001")}\uFF0C\u5F00\u59CB\u626B\u63CF`);
-                const end = await follow(started.id, slots, sink, signal);
+                const slots2 = (input.slots ?? []).map(Number);
+                if (!slots2.length) throw new Error("\u5148\u9009\u8981\u626B\u63CF\u7684\u69FD\u4F4D");
+                const started = await scanApi.start(slots2);
+                sink.line(`\u9501\u4F4F\u69FD\u4F4D ${slots2.join("\u3001")}\uFF0C\u5F00\u59CB\u626B\u63CF`);
+                const end = await follow(started.id, slots2, sink, signal);
                 const found = end.result.filter((row) => row.chips.length).length;
                 if (end.status !== "done") throw new Error(end.message ?? `\u626B\u63CF${STATUS[end.status]}`);
                 return { message: `\u626B\u63CF\u5B8C\u6210\uFF1A${found} \u4E2A\u69FD\u4F4D\u6709\u677F\u5B50\uFF0C\u6539\u52A8\u5EFA\u8BAE\u89C1\u4E0B\u65B9`, data: end };

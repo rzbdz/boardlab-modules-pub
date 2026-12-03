@@ -5,7 +5,7 @@
  * backend; both land in the same history.
  */
 import { call } from 'boardlab/ui'
-import { action, text, type ModuleUi, type PageState, type View } from 'boardlab/ui'
+import { action, text, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 
 interface HumanRequest {
   id: number
@@ -51,8 +51,11 @@ function history(): HumanRequest[] | null {
 
 export const ui: ModuleUi = {
   module: 'human',
-  views(state: PageState): View[] {
-    const inbox = (state as PageState & { human?: Inbox }).human
+  own: (state: unknown): Record<string, unknown> => ((state as { human?: Inbox }).human ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
+    // The open asks are this module's own part of boardd's state (its `lab.addState`); a page hands it here and no
+    // frontend reads it.
+    const inbox = context.own as Inbox | undefined
     const items = inbox?.items ?? []
     const history_now = history()
     return [{

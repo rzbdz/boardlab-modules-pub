@@ -6,7 +6,7 @@
  * which alerts go where. Adding a channel with its webhook is the CLI's job (`boardlab alerts channel add`): the URL is
  * a credential a person pastes once, and the API never gives it back.
  */
-import { action, alerts as readBus, call, notice, text, TOPIC_TEXT, TOPICS, type Alert, type AlertsAnswer, type AlertChannel as Channel, type Element, type ModuleUi, type PageState, type View } from 'boardlab/ui'
+import { action, alerts as readBus, call, notice, text, TOPIC_TEXT, TOPICS, type Alert, type AlertsAnswer, type AlertChannel as Channel, type Element, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 
 /** The topics the bus has, and where each goes in a list: the page lists them so a rule can be typed without the CLI. */
 export { TOPICS, TOPIC_TEXT }
@@ -32,9 +32,11 @@ const at = (iso: string) => { const date = new Date(iso); return Number.isNaN(da
 
 export const ui: ModuleUi = {
   module: 'alerts',
-  views(state: PageState): View[] {
+  own: (state: unknown): Record<string, unknown> => ((state as { alerts?: { recent: Alert[] } }).alerts ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
     const data = known
-    const recent = data?.alerts ?? ((state as PageState & { alerts?: { recent: Alert[] } }).alerts?.recent ?? [])
+    // The newest alerts are this module's own part of boardd's state; the read of the whole list is its `known`.
+    const recent = data?.alerts ?? ((context.own as { recent?: Alert[] } | undefined)?.recent ?? [])
     const failing = recent.filter(alert => alert.topic === 'failed').length
     const body: Element[] = [
       text('要人知道的事都记在 boardd 里：失败、板子等人操作、老化监控匹配。渠道决定这些事推到哪里——推到一个飞书群，人不在电脑前也能收到；浏览器通知由页面自己发。'),

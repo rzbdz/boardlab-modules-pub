@@ -3,9 +3,9 @@
  * live steps and a cancel), what the latest scan found, and past scans on the history page.
  */
 import { api, call } from 'boardlab/ui'
-import { action, job, notice, text, type Element, type ModuleUi, type View } from 'boardlab/ui'
+import { action, job, notice, text, type Element, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 import { events } from 'boardlab/ui'
-import type { Scan, ScanRow, ScanStep } from './shared.ts'
+import type { Scan, ScanRow, ScanStep, Slot } from './shared.ts'
 
 const scanApi = {
   start: (slots: number[]) => call<Scan>('POST', 'api/scan', { slots, confirmed: true }),
@@ -51,7 +51,9 @@ function follow(id: string, scope: number[], sink: { line(text: string): void, p
       if (ended || reading) return
       reading = true
       try {
-        const scan: Scan | null | undefined = (await api.state()).scan
+        // The scan as this module reported it (its own part of the state, under its id); a scan event says when to look.
+        const page = await api.state() as { local?: { scan?: Scan | null } }
+        const scan: Scan | null | undefined = page.local?.scan
         if (!scan || scan.id !== id) return
         for (const step of scan.steps.slice(seen)) sink.line(`${step.slot !== null ? `槽位 ${step.slot} · ` : ''}${shortenLinks(step.summary)}`)
         seen = scan.steps.length
@@ -74,17 +76,23 @@ function follow(id: string, scope: number[], sink: { line(text: string): void, p
   })
 }
 
+/** What this module adds to boardd's state: the control slots and the latest scan (`lab.addState`). */
+interface Own { slots?: Slot[], scan?: Scan | null }
+
 export const ui: ModuleUi = {
   module: 'local',
-  views(state): View[] {
+  own: (state: unknown): Record<string, unknown> => ((state as { local?: Own }).local ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
+    const own = (context.own ?? {}) as Own
     const views: View[] = []
-    const scan = state.scan
+    const scan = own.scan ?? null
+    const slots = own.slots ?? []
     const running = scan?.status === 'running'
     const boardIn = (slot: number) => state.boards.find(board => board.slot === slot)
     // boardd refuses a scan while any board is held, whoever holds it and whichever slot it is in.
     const held = state.boards.filter(board => !!board.lease)
     const minor = state.firmware.find(item => item.soc === 'k3' && item.purpose === 'minor-board-info')
-    if (state.slots.length) {
+    if (slots.length) {
       views.push({
         id: 'scan', slot: 'scan', title: '扫描本机槽位',
         body: [
@@ -93,8 +101,8 @@ export const ui: ModuleUi = {
           ...(held.length ? [notice(`${held.map(board => `${board.name} 正被 ${who(board.lease!.holder)} 使用`).join('；')}。有板子被拿着锁时不能扫描。`)] : []),
           {
             kind: 'select-many', id: 'slots', label: '扫描范围', disabled: running,
-            initial: state.slots.map(slot => String(slot.slot)),
-            options: state.slots.map(slot => ({ value: String(slot.slot), label: `槽位 ${slot.slot}`, note: `${boardIn(slot.slot)?.name ?? '空'}${slot.canFastboot ? '' : ' · 只能复位'}` })),
+            initial: slots.map(slot => String(slot.slot)),
+            options: slots.map(slot => ({ value: String(slot.slot), label: `槽位 ${slot.slot}`, note: `${boardIn(slot.slot)?.name ?? '空'}${slot.canFastboot ? '' : ' · 只能复位'}` })),
           },
           {
             kind: 'actions', actions: running ? [

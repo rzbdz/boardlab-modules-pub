@@ -25,6 +25,7 @@ async function call(lab: BoardLab, method: 'GET' | 'POST', path: string, body: R
   return found.endpoint.handle({ query: url.searchParams, params: found.params, body, caller: { holder, local: true } } as never)
 }
 
+// A module's part is filed under its id (`lab.addState` in its setup): nothing of it sits beside the core's fields.
 const inbox = (lab: BoardLab, you = 'user:dana') => (lab.state(you) as unknown as { human: { open: number, items: HumanRequest[] } }).human
 
 describe('the human inbox', () => {
