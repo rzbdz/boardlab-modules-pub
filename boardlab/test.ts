@@ -97,6 +97,7 @@ describe('a hub over host boardds', () => {
 
       // Released through the hub: released on the host.
       await central.locks.unlock('lab1-boardctrl-k3-a', { holder: 'codex:uboot-net-fix', token })
+      await central.locks.settle('lab1-boardctrl-k3-a')
       await central.backends.sync('lab1')
       expect(one.lab.locks.held('boardctrl-k3-a')).toBeNull()
     } finally { await one.running.close(); await two.running.close() }
