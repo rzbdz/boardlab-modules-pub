@@ -403,6 +403,9 @@ export function module(settings: JtagSettings): Module {
         child.on('exit', code => {
           clearTimeout(alive); timers.delete(alive)
           if (shells.get(host.id) === made) shells.delete(host.id)
+          // What was watching this screen hears it ended: a page whose shell was killed from under it (a reset, a host
+          // reboot) is taken to a new screen, rather than left on the old one's last frame with a dead input.
+          for (const fn of made.ended) { try { fn('gdb 会话断了') } catch { /* a listener that throws must not hold up the rest */ } }
           // An attach that ended at once (the session was not there yet, tmux refused, the ssh could not land) is
           // retried a moment later instead of leaving the page on "reconnecting" for good. One that lived is not
           // put back from here: the page asks for its stream again, which is what may reopen it.
@@ -673,8 +676,11 @@ export function module(settings: JtagSettings): Module {
           handle: async ({ body, caller }) => {
             const host = find(String(body.debugger ?? ''))
             if (!attachmentOf(host.id)) throw new BoardError('conflict', `${host.id} 没有接在板子上：先标记接上`)
-            // The gdb holding OpenOCD's single RSP client must go first: a new session is a new gdb.
-            shells.get(host.id)?.child.kill(); shells.delete(host.id)
+            // The gdb holding OpenOCD's single RSP client must go first: a new session is a new gdb. Its pages hear
+            // it ended and are taken to the new screen (`startShell` below) rather than left on the old one.
+            const before = shells.get(host.id)
+            shells.delete(host.id)
+            before?.child.kill()
             const openocd = await restartOpenocd(host).catch((error: Error) => ({ restarted: true as const, why: `OpenOCD 重启失败：${error.message}` }))
             await startShell(host)
             await snapshots([host], true).catch(() => {})
