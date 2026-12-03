@@ -524,7 +524,7 @@ const asking = new Map<string, Promise<DebugPath | null>>()
 
 /** The board's debug path as its host reported it last, or null (no path, or not asked yet). */
 export function debugPath(board: string): DebugPath | null { return paths.get(board) ?? null }
-export function hasDebug(board: Board): boolean { return !!board.lab?.debug }
+export function hasDebug(board: Board): boolean { return !!(board.debug ?? board.lab?.debug) }
 
 export function readDebug(board: string, refresh = false): Promise<DebugPath | null> {
   if (!refresh && paths.has(board)) return Promise.resolve(paths.get(board) ?? null)
@@ -538,13 +538,16 @@ export function readDebug(board: string, refresh = false): Promise<DebugPath | n
   return ask
 }
 
+/** The words this module has for the kinds it knows (the backend decides which kinds exist, not this list). */
 const KINDS: Record<string, { label: string, intent?: 'default' | 'danger' }> = {
   halt: { label: '暂停' }, run: { label: '继续' }, reset: { label: '复位（调试口）' }, step: { label: '单步' },
   regs: { label: '寄存器' },
 }
+/** Every kind the path offers gets a button: a kind this module has no word for is shown under the backend's own name. */
+const labelOf = (kind: string) => KINDS[kind]?.label ?? kind
 
 function runAction(board: string, kind: string) {
-  return action(`debug-${kind}`, KINDS[kind]?.label ?? kind, async () => {
+  return action(`debug-${kind}`, labelOf(kind), async () => {
     const got = await call<{ debug: { message?: string, data?: Array<{ label: string, value: string }> } }>('POST', 'api/debug', { board, action: kind })
     paths.delete(board)
     const data = got.debug?.data ?? []
@@ -580,7 +583,8 @@ function trace(board: string): Element {
 export function debugView(board: Board): Element[] {
   const path = debugPath(board.name)
   if (!path) return []
-  const kinds = path.kinds.filter(kind => kind in KINDS)
+  // `trace` is shown as the stream below, not as a button; every other kind the backend lists is one.
+  const kinds = path.kinds.filter(kind => kind !== 'trace')
   return [
     {
       kind: 'group', title: `调试（${path.title ?? path.provider}）`, help: 'debug',
@@ -599,12 +603,12 @@ export function debugView(board: Board): Element[] {
                 }),
                 ...kinds.map(kind => runAction(board.name, kind)),
               ]
-            : [job('debug-start', '启动调试会话', async (_input, sink) => {
+            : [job('debug-start', '启动调试会话', async (_input, sink, signal) => {
                 sink.line('让主机把调试口交给这块板子…')
-                const got = await call<{ debug: DebugPath }>('POST', 'api/debug', { board: board.name, action: 'start' })
+                const got = await call<{ debug: DebugPath }>('POST', 'api/debug', { board: board.name, action: 'start' }, signal)
                 paths.delete(board.name)
                 return `调试会话起来了${got.debug?.endpoint ? `：${got.debug.endpoint}` : ''}（跟着板子的锁，板子一释放就停）`
-              }, { intent: 'primary' })],
+              }, { intent: 'primary', cancellable: true })],
         },
         ...(path.running && path.kinds.includes('trace') ? [trace(board.name)] : []),
       ],

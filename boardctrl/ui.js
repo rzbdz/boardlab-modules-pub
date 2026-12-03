@@ -555,7 +555,7 @@ function debugPath(board) {
   return paths.get(board) ?? null;
 }
 function hasDebug(board) {
-  return !!board.lab?.debug;
+  return !!(board.debug ?? board.lab?.debug);
 }
 function readDebug(board, refresh = false) {
   if (!refresh && paths.has(board)) return Promise.resolve(paths.get(board) ?? null);
@@ -581,8 +581,9 @@ var KINDS = {
   step: { label: "\u5355\u6B65" },
   regs: { label: "\u5BC4\u5B58\u5668" }
 };
+var labelOf = (kind) => KINDS[kind]?.label ?? kind;
 function runAction(board, kind) {
-  return action(`debug-${kind}`, KINDS[kind]?.label ?? kind, async () => {
+  return action(`debug-${kind}`, labelOf(kind), async () => {
     const got = await call("POST", "api/debug", { board, action: kind });
     paths.delete(board);
     const data = got.debug?.data ?? [];
@@ -621,7 +622,7 @@ function trace(board) {
 function debugView(board) {
   const path = debugPath(board.name);
   if (!path) return [];
-  const kinds = path.kinds.filter((kind) => kind in KINDS);
+  const kinds = path.kinds.filter((kind) => kind !== "trace");
   return [
     {
       kind: "group",
@@ -640,12 +641,12 @@ function debugView(board) {
               return got.debug.message;
             }),
             ...kinds.map((kind) => runAction(board.name, kind))
-          ] : [job("debug-start", "\u542F\u52A8\u8C03\u8BD5\u4F1A\u8BDD", async (_input, sink) => {
+          ] : [job("debug-start", "\u542F\u52A8\u8C03\u8BD5\u4F1A\u8BDD", async (_input, sink, signal) => {
             sink.line("\u8BA9\u4E3B\u673A\u628A\u8C03\u8BD5\u53E3\u4EA4\u7ED9\u8FD9\u5757\u677F\u5B50\u2026");
-            const got = await call("POST", "api/debug", { board: board.name, action: "start" });
+            const got = await call("POST", "api/debug", { board: board.name, action: "start" }, signal);
             paths.delete(board.name);
             return `\u8C03\u8BD5\u4F1A\u8BDD\u8D77\u6765\u4E86${got.debug?.endpoint ? `\uFF1A${got.debug.endpoint}` : ""}\uFF08\u8DDF\u7740\u677F\u5B50\u7684\u9501\uFF0C\u677F\u5B50\u4E00\u91CA\u653E\u5C31\u505C\uFF09`;
-          }, { intent: "primary" })]
+          }, { intent: "primary", cancellable: true })]
         },
         ...path.running && path.kinds.includes("trace") ? [trace(board.name)] : []
       ]
