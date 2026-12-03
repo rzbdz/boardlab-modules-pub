@@ -1,9 +1,17 @@
 /**
  * How a boardctrl host event becomes lab news: what a `boardctrl watch` line tells boardd to re-list, and -- the point
- * of this file -- what it must NOT (a lease change, which boardd renews itself, would feed its own renewal back).
+ * of this file -- what it must NOT (a lease change, which boardd renews itself, would feed its own renewal back). And
+ * the lease boardd keeps through the CLI: renewed while held, taken again when the host lost it, and said when the host
+ * says somebody else holds it.
  */
 import { describe, expect, it } from 'vitest'
-import { newsOf } from './driver.ts'
+import { join } from 'node:path'
+import { openDatabase } from 'boardlab-core/core/db.ts'
+import { BoardLab } from 'boardlab-core/core/lab.ts'
+import { boardctrlLab, newsOf, type BoardctrlRunner } from './driver.ts'
+import { dir, useTempDir } from '../bench.ts'
+
+useTempDir()
 
 describe('a host event, as lab news', () => {
   it('lists the boards again when a board is added, removed or renamed, or a slot came or went', () => {
@@ -35,5 +43,70 @@ describe('a host event, as lab news', () => {
   it('ignores everything else', () => {
     expect(newsOf({ topic: 'dut.booted', data: { host: 'h1' } })).toBeNull()
     expect(newsOf({ data: {} })).toBeNull()
+  })
+})
+
+/**
+ * One boardctrl host whose CLI is faked. `acquire` keeps the token it is given (a renewal) or makes a new one (a lease
+ * taken again), and refuses under another holder and for a token whose lease is gone; `release` lets go of the board
+ * and names what it stopped.
+ */
+function lane() {
+  const host = { token: 'old', owner: null as string | null, takes: [] as string[] }
+  let args: string[] = []
+  const value = (flag: string) => { const at = args.indexOf(flag); return at >= 0 ? args[at + 1] : undefined }
+  const run: BoardctrlRunner = async argv => {
+    args = argv
+    const words = argv.filter(arg => !arg.startsWith('-'))
+    if (words[0] === 'dut' && words[1] === 'list') return { code: 0, stdout: JSON.stringify({ ok: true, result: [{ id: 'k3-a', host: 'h1', slot: 's1', soc: 'k3', online: true, console: 'ttyUSB1', usb: 'usb:1-1' }] }), stderr: '' }
+    if (words[0] === 'slot') return { code: 0, stdout: JSON.stringify({ ok: true, result: [] }), stderr: '' }
+    if (words[0] === 'dut' && words[1] === 'acquire') {
+      const holder = value('--holder')
+      // Like the host: a lease under somebody else's name is refused (a conflict), and a token for a lease that is gone
+      // with its TTL is refused as well (not leased any more) — boardd then takes a new one.
+      if (host.owner && host.owner !== holder) return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'conflict', message: 'k3-a is leased by someone else' } }), stderr: '' }
+      if (!host.owner && value('--lease')) return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'forbidden', message: 'k3-a is not leased (any more)' } }), stderr: '' }
+      const token = value('--lease') ?? host.token
+      host.token = token
+      host.owner = holder ?? null
+      host.takes.push(`${holder} ${value('--lease') ?? 'new'}`)
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: { token } }), stderr: '' }
+    }
+    if (words[0] === 'dut' && words[1] === 'release') {
+      host.owner = null
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: { released: true, sessions_stopped: ['console'] } }), stderr: '' }
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+  }
+  const lab = new BoardLab({ db: openDatabase(join(dir, 'b.sqlite')) })
+  lab.backends.register('boardctrl', boardctrlLab({ run }))
+  return { lab, host }
+}
+
+describe('the lease boardd keeps on a host through the boardctrl CLI', () => {
+  it('renews the token it holds, takes a new one when the host lost it, and reports one somebody else holds', async () => {
+    const { lab, host } = lane()
+    await lab.backends.configure('user:alice', 'boardctrl', { enabled: true, url: 'http://lab.test:8080', username: '', password: 'tok', devices: '' })
+    await lab.backends.sync('boardctrl')
+    await lab.locks.lock('boardctrl-k3-a', 'user:alice', '调试')
+    await lab.locks.settle('boardctrl-k3-a')
+    expect(host.owner).toBe('boardlab:user:alice')
+    expect(host.token).toBe('old')
+    // Renewed with the token it holds, not with a new one.
+    await lab.locks.settle('boardctrl-k3-a')
+    expect(host.takes.at(-1)).toBe('boardlab:user:alice old')
+    // The host lost it (its TTL ran out while boardd was away): taken again, and boardd keeps what the host gave.
+    host.owner = null; host.token = 'fresh'
+    await lab.locks.settle('boardctrl-k3-a')
+    expect(host.takes.at(-1)).toBe('boardlab:user:alice new')
+    expect(lab.boards.get('boardctrl-k3-a').lab?.leaseError).toBeNull()
+    // Somebody took it on the host in the meantime: boardd says so on the board rather than silently topping them.
+    host.owner = 'user:bob'
+    await lab.locks.settle('boardctrl-k3-a')
+    expect(lab.boards.get('boardctrl-k3-a').lab?.leaseError).toMatch(/leased by someone else/)
+    // And letting go gives it back, saying what the host stopped with it.
+    host.owner = 'boardlab:user:alice'
+    expect(await lab.locks.release('boardctrl-k3-a', { holder: 'user:alice', token: null })).toMatchObject({ sessions: ['console'] })
+    expect(host.owner).toBeNull()
   })
 })
