@@ -92,7 +92,8 @@ describe('the feedback inbox', () => {
   it('shows a request whole on the page, its line breaks kept', async () => {
     const { ui } = await import('./ui.ts')
     const body = 'first line\nsecond line\n\nthird ' + 'x'.repeat(2000)
-    const views = ui.views!({ feedback: { open: 1, items: [{ id: 7, at: '2026-11-13T01:00:00Z', actor: 'claude:x', kind: 'bug', subject: 'paragraphs', body, status: 'open', resolution: null, resolvedAt: null }] } } as never, { history: undefined } as never)
+    // Its own part of the state reaches its views as `context.own` (a frontend hands it there).
+    const views = ui.views!({} as never, { history: undefined, own: { open: 1, items: [{ id: 7, at: '2026-11-13T01:00:00Z', actor: 'claude:x', kind: 'bug', subject: 'paragraphs', body, status: 'open', resolution: null, resolvedAt: null }] } } as never)
     const list = (views[0]!.body as Array<{ kind: string, items?: Array<{ description: string }> }>).find(element => element.kind === 'list')!
     expect(list.items![0]!.description).toContain('first line\nsecond line\n\nthird')
     expect(list.items![0]!.description).toContain('x'.repeat(2000))

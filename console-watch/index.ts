@@ -202,7 +202,8 @@ export function consoleWatch(options: { tickMs?: number } = {}): Module<{ watche
       timer.unref?.()
       lab.addService(() => () => { clearInterval(timer); for (const leave of sessions.values()) leave() })
 
-      lab.addState(() => ({ consoleWatch: list().map(watcher => ({ id: watcher.id, title: watcher.title, running: watcher.running, boards: watcher.boards, mode: watcher.mode, fired: watcher.fired.length })) }) as unknown as Record<string, unknown>)
+      // Its own part of boardd's state, under its id: the watchers and how each stands.
+      lab.addState(() => ({ watchers: list().map(watcher => ({ id: watcher.id, title: watcher.title, running: watcher.running, boards: watcher.boards, mode: watcher.mode, fired: watcher.fired.length })) }) as unknown as Record<string, unknown>)
 
       lab.api.add('console-watch', [
         {

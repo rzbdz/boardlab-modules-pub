@@ -11,8 +11,9 @@ var patternText = (pattern) => typeof pattern === "string" ? pattern : pattern.m
 var boardsText = (boards) => boards === "*" ? "\u6240\u6709\u677F\u5B50" : boards.join("\u3001");
 var ui = {
   module: "console-watch",
-  views(state) {
-    const watchers = known ?? (state.consoleWatch ?? []);
+  own: (state) => state["console-watch"] ?? {},
+  views(state, context) {
+    const watchers = known ?? (context.own?.watchers ?? []);
     return [{
       id: "console-watch",
       slot: "page",

@@ -3,7 +3,7 @@
  * up — which boards, which lines, and whether they are running. A match or a silence goes to the notification bus; this
  * view only sets the watchers up and says what fired.
  */
-import { action, call, notice, text, type ModuleUi, type PageState, type View } from 'boardlab/ui'
+import { action, call, notice, text, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 
 interface Pattern { match: string, label: string }
 interface Watcher { id: string, title: string, boards: string[] | '*', patterns: (string | Pattern)[], mode: string, silentMs: number, running: boolean, fired: Array<{ at: string, board: string, line: string }> }
@@ -16,8 +16,10 @@ const boardsText = (boards: string[] | '*') => boards === '*' ? '所有板子' :
 
 export const ui: ModuleUi = {
   module: 'console-watch',
-  views(state: PageState): View[] {
-    const watchers = known ?? ((state as PageState & { consoleWatch?: Watcher[] }).consoleWatch ?? [])
+  own: (state: unknown): Record<string, unknown> => ((state as { 'console-watch'?: { watchers?: Watcher[] } })['console-watch'] ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
+    // The watchers are this module's own part of boardd's state (its `lab.addState`), unless it has read them itself.
+    const watchers = known ?? ((context.own as { watchers?: Watcher[] } | undefined)?.watchers ?? [])
     return [{
       id: 'console-watch', slot: 'page', title: '串口监控', help: 'console-watch/console-watch',
       status: watchers.some(watcher => watcher.running) ? { tone: 'ok', text: `${watchers.filter(watcher => watcher.running).length} 个在盯` } : undefined,

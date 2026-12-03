@@ -3,18 +3,20 @@
  * button that makes it stop asking (or asks again). The page itself never types anything: the run goes to boardd,
  * which holds the board's lock, signs in and writes the getty drop-in.
  */
-import { job, notice, stream, text, type Element, type ModuleUi, type PageState, type View } from 'boardlab/ui'
+import { job, notice, stream, text, type Element, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 
 interface Entry { board: string, at: string, actor: string, os: string, device: string, unit: string, account: string, file: string, state: 'on' | 'off', endedAt: string | null }
 const when = (iso: string) => new Date(iso).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
 
 export const ui: ModuleUi = {
   module: 'login-disable',
-  views(state: PageState, context): View[] {
+  own: (state: unknown): Record<string, unknown> => ((state as { 'login-disable'?: { entries?: Entry[] } })['login-disable'] ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
     // A board's card: the console login as boardd last saw it, and the way to change it.
     const board = context.board ? state.boards.find(item => item.name === context.board) : undefined
     if (!board) return []
-    const entries = ((state as PageState & { loginDisable?: Entry[] }).loginDisable ?? []).filter(entry => entry.board === board.name)
+    // What this module last saw is its own part of boardd's state (its `lab.addState`); a page hands it here.
+    const entries = ((context.own as { entries?: Entry[] } | undefined)?.entries ?? []).filter(entry => entry.board === board.name)
     const last = entries[0]
     const run = (path: string, label: string) => job(`login-${path}`, label, async (_input, sink, signal) => {
       const answer = await stream(path, { board: board.name }, sink, signal)

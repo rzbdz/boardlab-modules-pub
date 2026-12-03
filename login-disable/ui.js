@@ -3,10 +3,11 @@ import { job, notice, stream, text } from "boardlab/ui";
 var when = (iso) => new Date(iso).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 var ui = {
   module: "login-disable",
+  own: (state) => state["login-disable"] ?? {},
   views(state, context) {
     const board = context.board ? state.boards.find((item) => item.name === context.board) : void 0;
     if (!board) return [];
-    const entries = (state.loginDisable ?? []).filter((entry) => entry.board === board.name);
+    const entries = (context.own?.entries ?? []).filter((entry) => entry.board === board.name);
     const last = entries[0];
     const run = (path, label) => job(`login-${path}`, label, async (_input, sink, signal) => {
       const answer = await stream(path, { board: board.name }, sink, signal);
