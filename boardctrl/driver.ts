@@ -7,7 +7,7 @@
 import { Duplex } from 'node:stream'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { CancelledError, CHANNEL_ACTIONS, askedIn, type FlashPlan, type LabConfig, type LabDevice, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
+import { CancelledError, CHANNEL_ACTIONS, type FlashPlan, type LabConfig, type LabDevice, type BuildMethod, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
 import { muxSession } from '../serial-mux/client.ts'
 import { cliEnv } from './cli-env.ts'
 import { boardctrlDebug } from './debug.ts'
@@ -217,6 +217,14 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
       if (message === told && (request ?? null) === toldRequest) return
       told = message; toldRequest = request ?? null; notice?.(message, request ?? null)
     }
+  }
+
+  /** The ask a boardctrl progress line carries, in boardctrl's own words: what it wants and its request id. */
+  const askedIn = (line: string): { message: string, request: string | null } | null => {
+    const asked = line.match(/ACTION NEEDED(?::| \(board \d+\):)\s*(.*)$/)
+    if (!asked) return null
+    const named = asked[1]!.match(/^(.*?)\s*\(request ([0-9a-f]{6,32})\)\s*$/)
+    return named ? { message: named[1]!, request: named[2]! } : { message: asked[1]!, request: null }
   }
 
   /** Progress lines of a reset: what a person is asked to do (with boardctrl's request id), and when it is done. */
@@ -692,23 +700,31 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
           ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(progress, report), undefined, signal, at)
         return (job.lines ?? []).join('\n')
       },
-      async breaks(config, sdk) {
+      async methods() {
+        // The ways boardctrl starts an SDK: two, load (RAM) and download (flash to media). A newer host reports each
+        // way's readiness; an older one's catalog is not read here, so both are offered and the host says if not.
+        return [{ id: 'load', title: '内存启动', ready: true }, { id: 'download', title: '刷机', ready: true, writes: true }] as BuildMethod[]
+      },
+      async breaks(config, sdk, method) {
         // The recipe's `breaker:` steps, from the CATALOG (not the host): boardctrl sdk show lists them. The page asks as
         // soon as the boot dialog opens and again on every change, and the catalog changes at most when it syncs:
         // a short cache keeps the dialog instant, and concurrent asks share one call.
         const key = `${config.url}\u0000${sdk}`
         const hit = breaksCache.get(key)
-        if (hit && Date.now() - hit.at < BREAKS_TTL_MS) return hit.value
+        if (hit && Date.now() - hit.at < BREAKS_TTL_MS) return method === 'download' ? hit.value.download : hit.value.load
         const asking = breaksAsking.get(key)
-        if (asking) return asking
-        const ask = (async () => {
-          const shown = await boardctrlCli<{ breakers?: { load?: string[], download?: string[] } }>(config, ['sdk', 'show', sdk], 60_000)
-          const value = { load: shown.breakers?.load ?? [], download: shown.breakers?.download ?? [] }
-          breaksCache.set(key, { at: Date.now(), value })
-          return value
-        })()
-        breaksAsking.set(key, ask)
-        try { return await ask } finally { breaksAsking.delete(key) }
+        if (!asking) {
+          const ask = (async () => {
+            const shown = await boardctrlCli<{ breakers?: { load?: string[], download?: string[] } }>(config, ['sdk', 'show', sdk], 60_000)
+            const value = { load: shown.breakers?.load ?? [], download: shown.breakers?.download ?? [] }
+            breaksCache.set(key, { at: Date.now(), value })
+            return value
+          })()
+          breaksAsking.set(key, ask)
+          try { await ask } finally { breaksAsking.delete(key) }
+        } else await asking
+        const value = breaksCache.get(key)?.value
+        return (method === 'download' ? value?.download : value?.load) ?? []
       },
       // What a board host unpacks and flashes: a package at a link, or one pulled from a build server over ssh.
       accepts: { schemes: ['http', 'https', 'ssh'], suffixes: ['.zip', '.tar.gz', '.tgz', '.tar'] },

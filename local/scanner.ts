@@ -148,7 +148,7 @@ export class Scanner {
           session.onOutput(data => onData(data.toString('utf8')))
           return () => session.close()
         },
-        fastboot: slot => relay.control(targetOf(slot), caller(targetOf(slot)), 'fastboot'),
+        fastboot: slot => relay.control(targetOf(slot), caller(targetOf(slot)), 'download'),
         reset: slot => relay.control(targetOf(slot), caller(targetOf(slot)), 'reset'),
         usb: () => hw.usb(),
         stage: usbPath => stageAndContinue(hw.fastboot, usbPath, minorPath!),
