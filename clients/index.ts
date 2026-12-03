@@ -111,6 +111,7 @@ export function clientsModule(fixed: Partial<ClientsOptions> = {}): Module {
       let checking: Promise<void> | null = null
       const checkAll = () => checking ??= (async () => { for (const machine of machines()) await check(machine) })().finally(() => { checking = null })
 
+      // Its own part of boardd's state, under its id: the machines and how they stand.
       lab.addState(() => view() as unknown as Record<string, unknown>)
       lab.addService(() => {
         const first = setTimeout(() => void checkAll(), 30_000)
