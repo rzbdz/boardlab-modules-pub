@@ -100,6 +100,9 @@ describe('the lease boardd keeps on a host through the boardctrl CLI', () => {
     await lab.locks.settle('boardctrl-k3-a')
     expect(host.takes.at(-1)).toBe('boardlab:user:alice new')
     expect(lab.boards.get('boardctrl-k3-a').lab?.leaseError).toBeNull()
+    // The token changed under a lock boardd still holds, and nobody renamed anything: the lease ran out while boardd was
+    // away, so the board says so until the holder lets go.
+    expect(lab.boards.get('boardctrl-k3-a').lab?.leaseLapsedAt).toMatch(/^\d{4}-/)
     // Somebody took it on the host in the meantime: boardd says so on the board rather than silently topping them.
     host.owner = 'user:bob'
     await lab.locks.settle('boardctrl-k3-a')
