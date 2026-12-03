@@ -384,6 +384,9 @@ function siteView(labs: LabSettings[]): View {
       produce: '要放进站点的 YAML（编译服务器、SDK 和它的启动、刷机步骤），以及把它们放进去的 boardlab site set 命令',
     },
     status: !s ? undefined : s.problems.length ? { tone: 'warn', text: `${s.problems.length} 个问题` } : { tone: behind.length ? 'warn' : 'ok', text: s.revision ?? '空' },
+    // The setup step is done once the site is read and has no problems: a site that is installed but warns is not a
+    // finished step for a person setting a lab up, and only this module knows that from its own state.
+    done: !!s && !s.problems.length,
     body: !s ? [siteError ? notice(`读不到站点：${siteError}`) : text('读取中…')] : [
       text('站点是每台 boardctrl 板卡主机都读的配置：SDK、编译服务器和 SoC 资料。在这里改，再同步到主机。'),
       {
@@ -454,6 +457,9 @@ export const ui: ModuleUi = {
       id: 'boardctrl-hosts', slot: 'settings', title: 'boardctrl 板卡主机', help: 'board-hosts', order: 10,
       summary: '接着板子的机器（也可以就是这台）：给地址和登录方式，boardd 过去装好。',
       status: labs.length ? { tone: labs.every(lab => lab.enabled && lab.verifyOk !== false) ? 'ok' : 'warn', text: `${labs.length} 台` } : undefined,
+      // Done once there is a host and every one of them is installed and reachable: a host added but not verifying is
+      // not a finished step. Only this module knows which warning means "not set up yet".
+      done: labs.length > 0 && labs.every(lab => lab.enabled && lab.verifyOk !== false),
       body: [
         text('接着板子的机器。每台装上 boardctrld，就是一个实验室：它的复位线、串口和下载口由 boardd 管，锁和排队在这里。'),
         ...(labs.length ? [{

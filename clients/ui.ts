@@ -114,6 +114,9 @@ export const ui: ModuleUi = {
         produce: '在那台机器上要跑的命令（装命令行、连到这台 boardd、给 agent 装 skill），或者在页面上「添加机器」要填的内容',
       },
       status: clients.machines.length ? { tone: behind.length ? 'warn' : 'ok', text: `${clients.machines.length} 台` } : undefined,
+      // Done once at least one machine is set up and none is behind: a step with machines still needing an update, or a
+      // boardd that cannot install one, is not a finished step for a person setting a lab up.
+      done: clients.machines.length > 0 && !behind.length,
       body: [
         text('用 boardlab 命令行的机器（编译服务器、笔记本）。boardd 用 ssh 过去装好命令行，让它经 ssh 隧道连到这台 boardd，人和 agent 就在那边拿板子。'),
         {
