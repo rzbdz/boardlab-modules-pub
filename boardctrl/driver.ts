@@ -5,9 +5,9 @@
  * hosts there are comes from boardctrl's own configuration (its site and host registry), so new hosts need nothing here.
  */
 import { Duplex } from 'node:stream'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { attentionIn, CancelledError, CHANNEL_ACTIONS, type FlashPlan, type LabConfig, type LabDevice, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
+import { CancelledError, CHANNEL_ACTIONS, noticing, type FlashPlan, type LabConfig, type LabDevice, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type Progress, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
 import { muxSession } from '../serial-mux/client.ts'
 import { cliEnv } from './cli-env.ts'
 import { boardctrlDebug } from './debug.ts'
@@ -161,9 +161,10 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
   }
 
   /** A `boardctrl probe` run (a discovery or a rebuild): boards boardctrl registered as it went, and the rest as findings. */
-  const probed = async (config: LabConfig, args: string[], progress: (line: string) => void,
+  const probed = async (config: LabConfig, args: string[], progress: Progress,
     registered: ((device: string) => void) | undefined, host?: string, signal?: AbortSignal): Promise<{ found: LabFinding[], message: string }> => {
     const onLine = (line: string) => {
+      asking(progress.notice)(line)
       progress(line)
       const done = line.match(/\bregistered (\S+)(?: in slot \S+)?$/)
       if (done) registered?.(done[1]!)
@@ -223,8 +224,26 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
     }
   }
 
-  /** Progress lines of a reset: what a person is asked to do (with boardctrl's request id), and when it is done. */
-  const attention = (notice?: Notice) => notice && ((line: string) => attentionIn(notice, line))
+  /**
+   * A progress line of a run that may wait for a person: boardctrl's own words (`ACTION NEEDED: … (request …)`, and
+   * the line that says the person did it) read HERE, in the backend that prints them, into the ask core shows
+   * (`Progress.notice`). Core never reads a backend's words.
+   */
+  const asking = (notice?: Progress['notice']) => (line: string) => {
+    if (!notice) return
+    const asked = line.match(/ACTION NEEDED(?: \(board \d+\))?:\s*(.*)$/)
+    if (asked) {
+      const named = asked[1]!.match(/^(.*?)\s*\(request ([0-9a-f]{6,32})\)\s*$/)
+      notice(named ? { message: named[1]!, request: named[2]! } : { message: asked[1]!, request: null })
+    } else if (/: (confirmed by a person|detected )/.test(line)) notice(null)
+  }
+  /** A reset's own output, read for the ask it carries, and given to the notice core passed in. */
+  const attention = (notice?: Notice) => asking(ask => notice?.(ask?.message ?? null, ask?.request ?? null))
+  /** A run's progress with the backend's words read on the way: lines go on to `progress`, asks to its notice. */
+  const askingProgress = (progress: Progress): Progress => {
+    const watched = (line: string) => { progress(line); asking(progress.notice)(line) }
+    return noticing(watched, progress.notice)
+  }
 
   /** The host each DUT is on, as last listed; a DUT not listed yet is looked up. */
   const hostOf = new Map<string, string>()
@@ -368,7 +387,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
       async refresh(config, target, options, progress, signal) {
         const args = ['dut', 'refresh', target.device, ...lease(target.lease), '--timeout', String(RESET_TIMEOUT_MS / 1000),
           ...(options.name ? ['--name', options.name] : options.rename ? ['--rename'] : [])]
-        const job = await boardctrlCli<{ status?: string, error?: { message?: string }, result?: { dut: string, changed?: string[], board?: string, usb?: string, identified?: boolean } }>(config, args, RESET_TIMEOUT_MS + 60_000, progress, undefined, signal, target)
+        const job = await boardctrlCli<{ status?: string, error?: { message?: string }, result?: { dut: string, changed?: string[], board?: string, usb?: string, identified?: boolean } }>(config, args, RESET_TIMEOUT_MS + 60_000, askingProgress(progress), undefined, signal, target)
         if (job.status === 'cancelled') throw new CancelledError(`已取消：${target.device} 的重新读取`)
         if (job.status && job.status !== 'succeeded') throw new Error(job.error?.message ?? `boardctrl dut refresh ${job.status}`)
         const r = job.result ?? { dut: target.device }
@@ -689,7 +708,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
           // One token with the value inline: a command line often starts with `-` (dyndbg="-p ..."), and argparse
           // reads a separate `--boot-args` followed by `-x` as a missing value.
           ...(sdk.bootArgs ? [`--boot-args=${sdk.bootArgs}`] : []),
-          ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(progress, report), undefined, signal, at)
+          ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(askingProgress(progress), report), undefined, signal, at)
         return (job.lines ?? []).join('\n')
       },
       async breaks(config, sdk) {
@@ -718,7 +737,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         const job = await boardctrlCli<{ job?: string, lines?: string[], flasher?: string, elapsed_s?: number }>(config, ['dut', 'flash', device,
           '--package', pkg.url ?? pkg.path!, ...(pkg.sha256 ? ['--sha256', pkg.sha256] : []), ...(pkg.flasher ? ['--flasher', pkg.flasher] : []), ...(pkg.refresh && pkg.url ? ['--refresh'] : []),
           ...(pkg.partitions?.length ? ['--partitions', pkg.partitions.join(',')] : []), ...(pkg.layout ? ['--layout', pkg.layout] : []),
-          ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(progress, report), undefined, signal, at)
+          ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(askingProgress(progress), report), undefined, signal, at)
         const lines = job.lines ?? []
         return [...lines, ...(job.flasher ? [`刷机工具：${job.flasher}${job.elapsed_s ? `，用时 ${Math.round(job.elapsed_s)} 秒` : ''}`] : [])].join('\n')
       },
@@ -727,7 +746,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         // The host fetches and unpacks the package and reads its partition tables, then says what flashing it would write: no board is touched.
         const answer = await boardctrlCli<{ plan?: FlashPlan }>(config, ['dut', 'flash', device,
           '--package', pkg.url ?? pkg.path!, ...(pkg.sha256 ? ['--sha256', pkg.sha256] : []), ...(pkg.refresh && pkg.url ? ['--refresh'] : []),
-          '--plan', ...lease(token), '--timeout', '900'], 900_000 + 60_000, progress, undefined, signal, at)
+          '--plan', ...lease(token), '--timeout', '900'], 900_000 + 60_000, askingProgress(progress), undefined, signal, at)
         if (!answer.plan) throw new Error('板卡主机没有给出刷机包的内容（它的 boardctrl 太旧，不认 --plan？）')
         return answer.plan
       },

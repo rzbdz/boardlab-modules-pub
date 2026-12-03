@@ -2,7 +2,7 @@
  * Following a board host's job again after boardd lost the command that started it (boardd restarted mid-flash): a
  * run reports the job its progress names as its handle, and `followJob` reads that job on its host until it ends.
  */
-import { CancelledError, type RunReport } from 'boardlab'
+import { CancelledError, noticing, type Progress, type RunReport } from 'boardlab'
 import { jobIn } from './process.ts'
 
 /** A job on a host, as a run's handle: opaque to boardd, read back only here. */
@@ -23,13 +23,13 @@ function verdict(error: unknown): boolean {
 }
 
 /** Progress lines that also report the first host job they name as the run's handle. */
-export function reportingJob(progress: (line: string) => void, report?: RunReport): (line: string) => void {
+export function reportingJob(progress: Progress, report?: RunReport): Progress {
   let reported = false
-  return line => {
+  return noticing(line => {
     const job = reported ? null : jobIn(line)
     if (job) { reported = true; report?.handle(JSON.stringify({ job: job.id, host: job.host } satisfies JobHandle)) }
     progress(line)
-  }
+  }, progress.notice)
 }
 
 /** A host job's state as `job get` reports it. */
@@ -38,8 +38,10 @@ interface JobView { status: 'running' | 'succeeded' | 'failed' | 'cancelled', li
 /**
  * Follow the job `handle` names to its end: its lines go to `progress`, and it ends as the job did (its lines when
  * it succeeded, an error when it failed, a CancelledError when it was cancelled). `get` runs `job get` on the job's host.
+ * Following starts after the job's first line (the run's `onLine`), so what that first line said about a person is
+ * told by `progress.notice`, as the run does it; the job's own lines here are output only.
  */
-export async function followJob(handle: string, progress: (line: string) => void,
+export async function followJob(handle: string, progress: Progress,
   get: (args: string[], timeoutMs: number, host: string | undefined) => Promise<JobView>,
   options: { retryMs?: readonly number[], awayMs?: number, signal?: AbortSignal } = {}): Promise<string> {
   let parsed: JobHandle
