@@ -72,6 +72,8 @@ function manager(boards: string[], here: string | undefined): any[] {
   // The first answer arrives with (or before) the view: say there is nothing only once a read has said so, and say a
   // failed read as one rather than as an empty list.
   if (!read) body.push(text(failed ? '读不到调试器：boardd 暂时没有回答（稍后自动重试）。' : '正在读调试器…', failed ? 'warn' : 'neutral'))
+  // A read that failed after one had succeeded: what is shown is the last answer, and it may be out of date.
+  else if (failed) body.push(text('读不到调试器：下面是上一次读到的，可能已经不是现在这样（稍后自动重试）。', 'warn'))
   else if (!debuggers.length) body.push(text('还没有调试器。在 boardd.json 里给 jtag-debugger 加上 hosts（id、ssh、tcl、gdb）。', 'warn'))
   // A target list that is empty because its first read has not come back says so, rather than "there are none".
   else if (snapshots.some(item => item.reading) && !snapshots.some(item => (item.targets?.length ?? 0) > 0)) body.push(text('正在读目标和寄存器…', 'neutral'))
@@ -110,7 +112,8 @@ function manager(boards: string[], here: string | undefined): any[] {
               kind: 'actions', actions: [
                 {
                   kind: 'action', id: `restart-${item.id}`, label: '重开调试', intent: 'neutral',
-                  confirm: { title: '重开 gdb？', body: '板子复位或 OpenOCD 重启之后，旧的 gdb 已经连不上了；重开一个新的、连上现在这个目标。OpenOCD 本身不动。', action: '重开' },
+                  confirm: { title: '重开调试？', body: '板子复位后，旧的 gdb 连不上、OpenOCD 也不再认目标：配置了启动命令时先停掉 OpenOCD 重新起，再开一个新的 gdb；没配置就只重开 gdb。', action: '重开' },
+                  extra: { panel: 'jtag-debugger.panel', veil: '正在重开调试（OpenOCD 与 gdb）…' },
                   run: async () => { const done = await call<{ note?: string }>('POST', 'api/jtag/shell/reset', { debugger: item.id }); refresh(); return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },
                 },
                 {
@@ -163,14 +166,15 @@ export const ui: ModuleUi = {
       kind: 'actions', actions: [{
         kind: 'action', id: 'restart-bar', label: attached.gdb === 'lost' ? '已断开 · 重开' : '重开调试', intent: attached.gdb === 'lost' ? 'primary' : 'neutral',
         confirm: { title: '重开调试？', body: '板子复位后，旧的 gdb 连不上、OpenOCD 也不再认目标：会先停掉 OpenOCD 重新起（配置了启动命令时），再开一个新的 gdb。', action: '重开' },
+        extra: { panel: 'jtag-debugger.panel', veil: '正在重开调试（OpenOCD 与 gdb）…' },
         run: async () => { const done = await call<{ note?: string }>('POST', 'api/jtag/shell/reset', { debugger: attached.id }); refresh(); return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },
       }],
     }] : []
     return [{
       id: 'jtag',
-      // A resource over the page, not a board's own panel: `floating` asks the frontend to draw it over the page (no
-      // tab of its own) — the debugger belongs to no board until it is attached. A frontend that does not draw the
-      // panel still shows the body as an ordinary page view.
+      // A resource over the page, not a tab: `floating` asks the frontend to draw it as a window over the page. It is
+      // drawn only while a board's own page is open (the debugger is carried to that bench's board), and a frontend
+      // that does not float views draws the body as an ordinary page view instead.
       slot: 'page',
       title: '调试器',
       help: 'jtag-debugger/jtag',
@@ -179,7 +183,7 @@ export const ui: ModuleUi = {
         title, icon: 'plug', board: here,
         tabTitle: '管理',
         toolbar,
-        // Attached: the window gains a Shell tab (a terminal at the module's own api) beside 管理 and 状态.
+        // Attached: the window gains a Shell tab (a terminal at the module's own api) beside 管理.
         ...(attached ? { terminal: { api: 'api/jtag/shell', id: attached.id } } : {}),
       }, body)],
     }]

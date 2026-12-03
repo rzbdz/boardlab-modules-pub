@@ -48,6 +48,7 @@ function summaryOf(targets) {
 function manager(boards, here) {
   const body = [];
   if (!read) body.push(text(failed ? "\u8BFB\u4E0D\u5230\u8C03\u8BD5\u5668\uFF1Aboardd \u6682\u65F6\u6CA1\u6709\u56DE\u7B54\uFF08\u7A0D\u540E\u81EA\u52A8\u91CD\u8BD5\uFF09\u3002" : "\u6B63\u5728\u8BFB\u8C03\u8BD5\u5668\u2026", failed ? "warn" : "neutral"));
+  else if (failed) body.push(text("\u8BFB\u4E0D\u5230\u8C03\u8BD5\u5668\uFF1A\u4E0B\u9762\u662F\u4E0A\u4E00\u6B21\u8BFB\u5230\u7684\uFF0C\u53EF\u80FD\u5DF2\u7ECF\u4E0D\u662F\u73B0\u5728\u8FD9\u6837\uFF08\u7A0D\u540E\u81EA\u52A8\u91CD\u8BD5\uFF09\u3002", "warn"));
   else if (!debuggers.length) body.push(text("\u8FD8\u6CA1\u6709\u8C03\u8BD5\u5668\u3002\u5728 boardd.json \u91CC\u7ED9 jtag-debugger \u52A0\u4E0A hosts\uFF08id\u3001ssh\u3001tcl\u3001gdb\uFF09\u3002", "warn"));
   else if (snapshots.some((item) => item.reading) && !snapshots.some((item) => (item.targets?.length ?? 0) > 0)) body.push(text("\u6B63\u5728\u8BFB\u76EE\u6807\u548C\u5BC4\u5B58\u5668\u2026", "neutral"));
   for (const item of debuggers) {
@@ -92,7 +93,8 @@ function manager(boards, here) {
               id: `restart-${item.id}`,
               label: "\u91CD\u5F00\u8C03\u8BD5",
               intent: "neutral",
-              confirm: { title: "\u91CD\u5F00 gdb\uFF1F", body: "\u677F\u5B50\u590D\u4F4D\u6216 OpenOCD \u91CD\u542F\u4E4B\u540E\uFF0C\u65E7\u7684 gdb \u5DF2\u7ECF\u8FDE\u4E0D\u4E0A\u4E86\uFF1B\u91CD\u5F00\u4E00\u4E2A\u65B0\u7684\u3001\u8FDE\u4E0A\u73B0\u5728\u8FD9\u4E2A\u76EE\u6807\u3002OpenOCD \u672C\u8EAB\u4E0D\u52A8\u3002", action: "\u91CD\u5F00" },
+              confirm: { title: "\u91CD\u5F00\u8C03\u8BD5\uFF1F", body: "\u677F\u5B50\u590D\u4F4D\u540E\uFF0C\u65E7\u7684 gdb \u8FDE\u4E0D\u4E0A\u3001OpenOCD \u4E5F\u4E0D\u518D\u8BA4\u76EE\u6807\uFF1A\u914D\u7F6E\u4E86\u542F\u52A8\u547D\u4EE4\u65F6\u5148\u505C\u6389 OpenOCD \u91CD\u65B0\u8D77\uFF0C\u518D\u5F00\u4E00\u4E2A\u65B0\u7684 gdb\uFF1B\u6CA1\u914D\u7F6E\u5C31\u53EA\u91CD\u5F00 gdb\u3002", action: "\u91CD\u5F00" },
+              extra: { panel: "jtag-debugger.panel", veil: "\u6B63\u5728\u91CD\u5F00\u8C03\u8BD5\uFF08OpenOCD \u4E0E gdb\uFF09\u2026" },
               run: async () => {
                 const done = await call("POST", "api/jtag/shell/reset", { debugger: item.id });
                 refresh();
@@ -163,6 +165,7 @@ var ui = {
         label: attached.gdb === "lost" ? "\u5DF2\u65AD\u5F00 \xB7 \u91CD\u5F00" : "\u91CD\u5F00\u8C03\u8BD5",
         intent: attached.gdb === "lost" ? "primary" : "neutral",
         confirm: { title: "\u91CD\u5F00\u8C03\u8BD5\uFF1F", body: "\u677F\u5B50\u590D\u4F4D\u540E\uFF0C\u65E7\u7684 gdb \u8FDE\u4E0D\u4E0A\u3001OpenOCD \u4E5F\u4E0D\u518D\u8BA4\u76EE\u6807\uFF1A\u4F1A\u5148\u505C\u6389 OpenOCD \u91CD\u65B0\u8D77\uFF08\u914D\u7F6E\u4E86\u542F\u52A8\u547D\u4EE4\u65F6\uFF09\uFF0C\u518D\u5F00\u4E00\u4E2A\u65B0\u7684 gdb\u3002", action: "\u91CD\u5F00" },
+        extra: { panel: "jtag-debugger.panel", veil: "\u6B63\u5728\u91CD\u5F00\u8C03\u8BD5\uFF08OpenOCD \u4E0E gdb\uFF09\u2026" },
         run: async () => {
           const done = await call("POST", "api/jtag/shell/reset", { debugger: attached.id });
           refresh();
@@ -172,9 +175,9 @@ var ui = {
     }] : [];
     return [{
       id: "jtag",
-      // A resource over the page, not a board's own panel: `floating` asks the frontend to draw it over the page (no
-      // tab of its own) — the debugger belongs to no board until it is attached. A frontend that does not draw the
-      // panel still shows the body as an ordinary page view.
+      // A resource over the page, not a tab: `floating` asks the frontend to draw it as a window over the page. It is
+      // drawn only while a board's own page is open (the debugger is carried to that bench's board), and a frontend
+      // that does not float views draws the body as an ordinary page view instead.
       slot: "page",
       title: "\u8C03\u8BD5\u5668",
       help: "jtag-debugger/jtag",
@@ -185,7 +188,7 @@ var ui = {
         board: here,
         tabTitle: "\u7BA1\u7406",
         toolbar,
-        // Attached: the window gains a Shell tab (a terminal at the module's own api) beside 管理 and 状态.
+        // Attached: the window gains a Shell tab (a terminal at the module's own api) beside 管理.
         ...attached ? { terminal: { api: "api/jtag/shell", id: attached.id } } : {}
       }, body)]
     }];
