@@ -56,7 +56,7 @@ function install(clients: Clients, machine: Machine | null): Element[] {
       kind: 'form', fields, submitLabel: machine ? '更新' : '添加并安装',
       submit: job('install', machine ? '更新' : '添加并安装', async (input, sink, signal) => (await stream('api/clients/install', {
         id: machine?.id ?? input.id, address: input.address, user: input.user, password: input.password, jump: input.jump ?? '', hub: input.hub,
-      }, sink, signal)).message, { intent: 'primary' }),
+      }, sink, signal)).message, { intent: 'primary', cancellable: true }),
     },
   ]
 }

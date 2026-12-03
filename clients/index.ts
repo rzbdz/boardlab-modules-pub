@@ -137,7 +137,7 @@ export function clientsModule(fixed: Partial<ClientsOptions> = {}): Module {
         },
         {
           method: 'POST', path: '/api/clients/install', about: '给一台机器装上命令行并连到这台 boardd（id、address、user、password、jump、sshPort；hub：它 ssh 到这台的地址）：已有的就更新，输出边装边推送',
-          handle: ({ body, caller }) => {
+          handle: ({ body, caller, signal }) => {
             if (!options.release) throw new BoardError('invalid', NO_RELEASE)
             const address = String(body.address ?? '').trim()
             const id = String(body.id ?? '').trim() || address
@@ -165,7 +165,7 @@ export function clientsModule(fixed: Partial<ClientsOptions> = {}): Module {
             return new EventStream(async (emit, end) => {
               const out = (text: string) => emit('out', { text })
               try {
-                const done = await installCli(hosts, hub, options.release!, { id, access: access(machine, password), tunnel: to, node: options.node, nodeFor }, out)
+                const done = await installCli(hosts, hub, options.release!, { id, access: access(machine, password), tunnel: to, node: options.node, nodeFor }, out, signal)
                 saveMachines(machines().map(item => item.id === id ? { ...item, key: done.key } : item))
                 setStatus(id, { reachable: true, version: done.version, revision: done.revision, remote: done.remote, checkedAt: lab.kernel.iso(), error: done.problem })
                 lab.kernel.record(caller.holder, null, 'client-install', `${id} ${done.target}`, done.checked, done.problem ?? done.version)

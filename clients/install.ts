@@ -13,7 +13,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFile
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { DEFAULT_PORT, type Access, type Executor, type Hosts } from 'boardlab'
+import { CancelledError, DEFAULT_PORT, type Access, type Executor, type Hosts } from 'boardlab'
 
 /** The release this boardd runs: its directory (VERSION, REVISION, dist/, install.sh). */
 export interface Release { root: string, version: string, revision: string }
@@ -202,6 +202,12 @@ async function normalUser(hosts: Hosts, access: Access, progress: (line: string)
   return { exec, facts: known }
 }
 
+/** A stop the person asked for between steps: nothing halfway is running, so it ends as a cancellation, not a failure. */
+function stopIfAsked(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return
+  throw signal.reason instanceof CancelledError ? signal.reason : new CancelledError('已取消')
+}
+
 const tar = (args: string[]) => new Promise<void>((resolve, reject) => execFile('tar', args, { maxBuffer: 1024 * 1024 }, error => error ? reject(error) : resolve()))
 
 export interface Installed extends Found {
@@ -218,14 +224,16 @@ export interface Installed extends Found {
  * Install (or update) the CLI there and point it at this boardd. `node`: a Node binary for machines of `nodeArch`
  * (`uname -m`) that have no Node 24, so they need no internet; others fetch theirs through install.sh.
  */
-export async function installCli(hosts: Hosts, hub: Hub, release: Release, setup: { id: string, access: Access, tunnel: Tunnel, node?: { path: string, arch: string } | null, nodeFor?: (arch: string) => string | null }, progress: (line: string) => void): Promise<Installed> {
+export async function installCli(hosts: Hosts, hub: Hub, release: Release, setup: { id: string, access: Access, tunnel: Tunnel, node?: { path: string, arch: string } | null, nodeFor?: (arch: string) => string | null }, progress: (line: string) => void, signal?: AbortSignal): Promise<Installed> {
   checkTunnel(setup.tunnel)
+  stopIfAsked(signal)
   const { exec, facts: known } = await normalUser(hosts, setup.access, progress)
   progress(`那台机器：${known.arch}，Node ${known.node || '没有'}`)
   const remote = `/tmp/boardlab-cli-${randomBytes(4).toString('hex')}`
   const dir = mkdtempSync(join(tmpdir(), 'boardlab-cli-'))
   try {
-    await exec.run(`mkdir -p ${remote}`)
+    await exec.run(`mkdir -p ${remote}`, { signal })
+    stopIfAsked(signal)
     if (Math.max(Number(known.node) || 0, Number(known.ownnode) || 0) < 24) {
       // boardd's own Node when the machine has its architecture, else one kept for that architecture (see nodeFor).
       const own = setup.node && setup.node.arch === known.arch ? setup.node.path : null
@@ -249,9 +257,12 @@ export async function installCli(hosts: Hosts, hub: Hub, release: Release, setup
     progress('传过去…')
     await exec.put(join(dir, 'boardlab.tar.gz'), `${remote}/boardlab.tar.gz`)
     await exec.put(join(release.root, 'install.sh'), `${remote}/install.sh`)
+    // The installer takes minutes and is not cut in the middle: a stop is taken up to here, and from here on the
+    // machine gets the CLI either way (a half-installed one would be worse than an old one).
+    stopIfAsked(signal)
     progress('在那台机器上装命令行…')
     const installed = await exec.run(`cd ${remote} && sh install.sh --cli --from ${remote}/boardlab.tar.gz --force; code=$?; cd /; rm -rf ${remote}; exit $code`,
-      { timeoutMs: 900_000, onLine: line => { if (line.trim()) progress(line) } })
+      { timeoutMs: 900_000, signal, onLine: line => { if (line.trim()) progress(line) } })
     if (installed.code !== 0) throw new Error(`装命令行失败：${tail(installed.stderr || installed.stdout)}`)
   } finally {
     rmSync(dir, { recursive: true, force: true })

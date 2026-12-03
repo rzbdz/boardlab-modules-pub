@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventStream } from 'boardlab-core/core/api.ts'
+import { CancelledError } from 'boardlab'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { Hosts } from 'boardlab-core/shared/ssh.ts'
@@ -119,10 +120,10 @@ function makeLab(options: { hub: Hub, release?: string | null, node?: { path: st
   return { lab, hosts }
 }
 
-async function call(lab: BoardLab, method: 'GET' | 'POST', path: string, body: Record<string, unknown> = {}): Promise<any> {
+async function call(lab: BoardLab, method: 'GET' | 'POST', path: string, body: Record<string, unknown> = {}, signal: AbortSignal = new AbortController().signal): Promise<any> {
   const found = lab.api.match(method, path)
   if (!found) throw new Error(`no ${method} ${path}`)
-  return found.endpoint.handle({ query: new URLSearchParams(), params: found.params, body, caller: { holder: 'user:alice', local: true }, signal: new AbortController().signal } as never)
+  return found.endpoint.handle({ query: new URLSearchParams(), params: found.params, body, caller: { holder: 'user:alice', local: true }, signal } as never)
 }
 
 /** An event-stream endpoint run to its end: its `out` lines and its `exit`. */
@@ -230,6 +231,21 @@ describe('installing the CLI on a compile machine', () => {
     try { expect((await install(lab, { address: 'a.example.test', user: 'admin', password: 'opensesame', hub: 'boardd.example.test' })).exit.message).toMatch(/是 root：命令行要装给普通用户/) } finally { restore() }
     restore = env({ FAKE_INSTALL_FAIL: '1' })
     try { expect((await install(lab, { address: 'a.example.test', user: 'dev', hub: 'boardd.example.test' })).exit).toEqual({ ok: false, message: '装命令行失败：!! could not fetch Node v24.13.0' }) } finally { restore() }
+  })
+
+  it('stops installing where the person stopped it, and says it was a cancellation', async () => {
+    fakeMachine()
+    const boardd = fakeHub()
+    const { lab } = makeLab({ hub: boardd.hub })
+    const stop = new AbortController()
+    const reply = await call(lab, 'POST', '/api/clients/install', { address: 'a.example.test', user: 'dev', hub: 'boardd.example.test' }, stop.signal) as EventStream
+    stop.abort(new CancelledError('已取消：装命令行'))
+    const exit = await new Promise<{ ok: boolean, message: string }>(resolve => {
+      void reply.start((event, data) => { if (event === 'exit') resolve(data as never) }, () => {}, stop.signal)
+    })
+    // What a stop says, in the cancellation's words; the machine got no CLI.
+    expect(exit.message).toBe('已取消：装命令行')
+    expect(existsSync(join(dir, 'machine/home/.local/bin/boardlab'))).toBe(false)
   })
 
   it('checks what each machine has, cheaply, and says when one is unreachable', async () => {

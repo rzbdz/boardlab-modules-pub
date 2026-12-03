@@ -115,7 +115,7 @@ export function boardctrl(options: { bin?: string, stateDir?: string, sdk?: SdkR
       }
       lab.api.add('boardctrl', [{
         method: 'POST', path: '/api/boardctrl/install', about: '给一个 boardctrl 实验室装好它的主机（id、address、user、password、jump、board；noToken 时主机不要 token；主机上有任务在跑时安装等它跑完，等不到就不装，force=true 时不等、直接重启，那些任务会中断）：ssh 过去装 boardctrld，接入实验室，输出边装边推送',
-        handle: ({ body, caller }) => {
+        handle: ({ body, caller, signal }) => {
           if (!hosts || !options.tree) throw new BoardError('invalid', '这个 boardd 没带 boardctrl，不能装主机')
           const id = String(body.id ?? '')
           const lab_ = lab.backends.get(id)
@@ -129,13 +129,14 @@ export function boardctrl(options: { bin?: string, stateDir?: string, sdk?: SdkR
               const inUse = lab.boards.list().find(item => item.lab?.id === id && lab.locks.held(item.name))
               if (inUse) throw new BoardError('locked', `${inUse.name} 正被 ${lab.locks.held(inUse.name)!.holder} 使用，重装会重启那台主机的 boardctrld；放锁以后再装`)
               // The lab shows it is being installed, with the latest line, to every page until it is done.
-              const { done, tested } = await lab.kernel.doing([`lab:${id}`], 'install', '安装中', caller.holder, async line => {
+              // Stoppable between its steps: what runs inside (ssh, scp, the installer) follows the run's signal.
+              const { done, tested } = await lab.kernel.doing([`lab:${id}`], 'install', '安装中', caller.holder, async (line, stop) => {
                 const say = (text: string) => { emit('out', { text }); line(text) }
                 const shipped = siteFor(say)
                 // The site may carry this host's config with its providers' own sections (the EC's pins, say): installed
                 // with the machine, they reach it as part of the same repository as the provider.
                 const hostFile = site && existsSync(join(site.dir, 'hosts', `${id}.yaml`)) ? join(site.dir, 'hosts', `${id}.yaml`) : null
-                const done = await installHost(hosts, options.tree!, { id, access: how, board: boardChoice(body.board), ca: lab.kernel.setting('ca.cert'), noToken: body.noToken === true, force: body.force === true }, null, say, shipped.bundle, undefined, hostFile ? { id, file: hostFile } : null)
+                const done = await installHost(hosts, options.tree!, { id, access: how, board: boardChoice(body.board), ca: lab.kernel.setting('ca.cert'), noToken: body.noToken === true, force: body.force === true }, null, say, shipped.bundle, undefined, hostFile ? { id, file: hostFile } : null, stop)
                 // The site that went with the install may have changed the boards' boot marks: they are read again.
                 if (shipped.bundle) forgetBootMarks()
                 const revision = shipped.revision()
@@ -146,7 +147,7 @@ export function boardctrl(options: { bin?: string, stateDir?: string, sdk?: SdkR
                 await lab.backends.configure(caller.holder, id, { enabled: true, url: done.url, username: '', password: done.token || null, clearPassword: !done.token, devices: '' })
                 const tested = await lab.backends.test(caller.holder, id).catch(error => ({ verifyMessage: (error as Error).message, verifyOk: false }))
                 return { done, tested }
-              })
+              }, { cancellable: true })
               lab.kernel.record(caller.holder, null, 'lab-install', `${id} ${done.target}`, true, done.version)
               emit('exit', { ok: true, message: `装好了：${(tested as { verifyMessage?: string | null }).verifyMessage ?? ''}`, target: done.target, version: done.version })
             } catch (error) {

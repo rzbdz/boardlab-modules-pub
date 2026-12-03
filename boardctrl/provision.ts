@@ -12,7 +12,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { type Access, type Executor, type Hosts } from 'boardlab'
+import { type Access, type Executor, type Hosts, CancelledError } from 'boardlab'
 import { shipHostTools } from './host-tools.ts'
 import { hostUrl } from './address.ts'
 
@@ -57,24 +57,43 @@ export class SiteSyncError extends Error {
   constructor(message: string, left: 'previous' | 'unknown' = 'previous') { super(message); this.left = left }
 }
 
+/**
+ * A job was stopped at a step boundary (its caller pressed 取消): nothing halfway is left running here, so it ends as a
+ * cancellation rather than as a failure.
+ */
+function throwIfStopped(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return
+  throw signal.reason instanceof CancelledError ? signal.reason : new CancelledError('已取消')
+}
+
 /** A shell script there, as root; its last lines when it does not get to its end, null when it does. */
-async function script(exec: Executor, sudo: string, lines: string[], timeoutMs = 120_000): Promise<string | null> {
-  const run = await exec.run(`${sudo}sh -s`, { stdin: `${lines.join('\n')}\necho SCRIPT-DONE\n`, timeoutMs })
+async function script(exec: Executor, sudo: string, lines: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<string | null> {
+  const run = await exec.run(`${sudo}sh -s`, { stdin: `${lines.join('\n')}\necho SCRIPT-DONE\n`, timeoutMs, signal })
   if (run.code === 0 && run.stdout.includes('SCRIPT-DONE')) return null
   return (run.stderr || run.stdout).trim().split('\n').slice(-3).join(' / ') || `退出码 ${run.code}`
 }
 
 /** Unpack a site bundle (a gzipped tar of `socs/ sdk/ hooks/ duts/ providers/ modules/ .blobs/`) beside the host's site, not in it. */
-async function stageSite(exec: Executor, sudo: string, bundle: string, progress: (line: string) => void): Promise<void> {
+async function stageSite(exec: Executor, sudo: string, bundle: string, progress: (line: string) => void, signal?: AbortSignal): Promise<void> {
   const remote = `/tmp/boardlab-site-${randomBytes(4).toString('hex')}`
+  throwIfStopped(signal)
   progress('传站点过去…')
-  await exec.run(`mkdir -p ${remote}`)
-  await exec.put(bundle, `${remote}/site.tgz`)
+  // A stop from here on leaves nothing behind: the site copy being unpacked is beside the host's site, not in it.
+  try {
+    await exec.run(`mkdir -p ${remote}`, { signal })
+    await exec.put(bundle, `${remote}/site.tgz`)
+  } catch (error) { await exec.run(`rm -rf ${remote}`).catch(() => {}); throw error }
+  throwIfStopped(signal)
   const failed = await script(exec, sudo, [
     'set -e', SITE, `mkdir -p "$S"`, `rm -rf "$I"`, `mkdir -p "$I"`,
     `tar -xzf ${remote}/site.tgz -C "$I" --no-same-owner`, `rm -rf ${remote}`,
-  ], 600_000)
-  if (failed) { await exec.run(`${sudo}sh -c '${SITE}; rm -rf "$I" ${remote}'`); throw new SiteSyncError(`放站点到 ${exec.target} 失败：${failed}`) }
+  ], 600_000, signal)
+  if (failed) {
+    await exec.run(`${sudo}sh -c '${SITE}; rm -rf "$I" ${remote}'`)
+    // Killed by the stop rather than failing: it is a cancellation, and the host has nothing of this sync.
+    throwIfStopped(signal)
+    throw new SiteSyncError(`放站点到 ${exec.target} 失败：${failed}`)
+  }
 }
 
 /**
@@ -83,7 +102,9 @@ async function stageSite(exec: Executor, sudo: string, bundle: string, progress:
  * `.blobs/` is added to (images are kept by sha256, and the host may have fetched more); `hosts/` and anything else
  * there is left alone.
  */
-async function swapSite(exec: Executor, sudo: string): Promise<void> {
+async function swapSite(exec: Executor, sudo: string, signal?: AbortSignal): Promise<void> {
+  // The swap itself is the step that must not be half done: a stop before it changes nothing on the host.
+  throwIfStopped(signal)
   const failed = await script(exec, sudo, [
     'set -e', SITE, `rm -rf "$P"`, `mkdir -p "$P"`,
     // A part is listed before it is touched, so a swap stopped at any point — the connection dropped, the process
@@ -91,9 +112,10 @@ async function swapSite(exec: Executor, sudo: string): Promise<void> {
     `for d in socs sdk hooks duts providers modules; do echo $d >> "$P/.swapped"; if [ -e "$S/$d" ]; then mv "$S/$d" "$P/$d"; fi; if [ -e "$I/$d" ]; then mv "$I/$d" "$S/$d"; fi; done`,
     `if [ -d "$I/.blobs" ]; then mkdir -p "$S/.blobs"; cp -R "$I/.blobs/." "$S/.blobs/"; fi`,
     `rm -rf "$I"`,
-  ], 600_000)
+  ], 600_000, signal)
   if (!failed) return
   const back = await restoreSite(exec, sudo)
+  if (!back) throwIfStopped(signal)
   throw new SiteSyncError(`换上新站点失败：${failed}${back ? `；放回原来的也失败了：${back}` : '；原来的站点放回去了'}`, back ? 'unknown' : 'previous')
 }
 
@@ -115,9 +137,9 @@ async function keepSite(exec: Executor, sudo: string): Promise<void> {
  * Put a site bundle into the host's site (see `swapSite`), the parts it replaced kept until `keepSite` (the host took
  * it) or `restoreSite` (it did not).
  */
-export async function shipSite(exec: Executor, sudo: string, bundle: string, progress: (line: string) => void): Promise<void> {
-  await stageSite(exec, sudo, bundle, progress)
-  await swapSite(exec, sudo)
+export async function shipSite(exec: Executor, sudo: string, bundle: string, progress: (line: string) => void, signal?: AbortSignal): Promise<void> {
+  await stageSite(exec, sudo, bundle, progress, signal)
+  await swapSite(exec, sudo, signal)
 }
 
 /** Ask the host's boardctrld, on its loopback port with the token in its env file: a tool's JSON envelope (or `health`, or the tool list). */
@@ -162,7 +184,8 @@ const said = (envelope: Envelope) => envelope.error?.message ?? '没有回答'
  * state directory, consoles and debug sessions as their own systemd units), so an upgrade keeps them. Only work the
  * daemon itself is doing — a job, a board in the middle of a step — cannot be handed over.
  */
-async function readyFor(exec: Executor, sudo: string, port: number): Promise<{ reloads: boolean }> {
+async function readyFor(exec: Executor, sudo: string, port: number, signal?: AbortSignal): Promise<{ reloads: boolean }> {
+  throwIfStopped(signal)
   const tools = await ask(exec, sudo, port, 'tools')
   if (!tools.ok || !Array.isArray(tools.tools)) throw new SiteSyncError(`问不到 boardctrld 会做什么：${said(tools)}`)
   const names = new Set(tools.tools.map(tool => tool.tool_name ?? String(tool.name ?? '').replace(/\./g, '_')))
@@ -172,6 +195,7 @@ async function readyFor(exec: Executor, sudo: string, port: number): Promise<{ r
   const rows = Array.isArray(duts.result) ? duts.result as Array<{ id?: string, busy?: string | null }> : []
   const busy = rows.filter(dut => dut.busy).map(dut => `${dut.id ?? '?'}：${dut.busy}`)
   if (names.has('job_list')) {
+    throwIfStopped(signal)
     const jobs = await ask(exec, sudo, port, 'job_list')
     if (!jobs.ok) throw new SiteSyncError(`问不到 boardctrld 有没有任务在跑：${said(jobs)}`)
     const running = (Array.isArray(jobs.result) ? jobs.result as Array<{ id?: string, title?: string, status?: string }> : []).filter(job => job.status === 'running')
@@ -187,10 +211,11 @@ async function readyFor(exec: Executor, sudo: string, port: number): Promise<{ r
  * Whether the staged site carries different provider code than the host runs (`providers/`, or its old `modules/`):
  * providers are loaded when the host starts, so new code is a restart, not a site reload. Their caches do not count.
  */
-async function providerCodeChanged(exec: Executor, sudo: string): Promise<boolean> {
+async function providerCodeChanged(exec: Executor, sudo: string, signal?: AbortSignal): Promise<boolean> {
+  throwIfStopped(signal)
   const probe = `digest() { if [ -d "$1" ]; then (cd "$1" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0 | sort -z | xargs -0 -r sha256sum | sha256sum); else echo none; fi; }
 [ "$(digest "$S/providers")" = "$(digest "$I/providers")" ] && [ "$(digest "$S/modules")" = "$(digest "$I/modules")" ] && echo SAME || echo CHANGED`
-  const run = await exec.run(`${sudo}sh -c '${SITE}; ${probe}'`, { timeoutMs: 300_000 })
+  const run = await exec.run(`${sudo}sh -c '${SITE}; ${probe}'`, { timeoutMs: 300_000, signal })
   if (run.code !== 0 || !/SAME|CHANGED/.test(run.stdout)) throw new SiteSyncError(`看不出站点的 provider 代码有没有变：${(run.stderr || run.stdout).trim().split('\n').slice(-2).join(' / ') || `退出码 ${run.code}`}`)
   return run.stdout.includes('CHANGED')
 }
@@ -220,7 +245,8 @@ async function restart(exec: Executor, sudo: string, port: number, waitSeconds: 
  * not take it, the site it had is put back (and read again, or boardctrld restarted on it), and what went wrong is the
  * error: a host never keeps a site its boardctrld refused. Says what it did.
  */
-async function takeSite(exec: Executor, sudo: string, port: number, reloads: boolean, newProviders: boolean, progress: (line: string) => void, waitSeconds: number): Promise<string> {
+async function takeSite(exec: Executor, sudo: string, port: number, reloads: boolean, newProviders: boolean, progress: (line: string) => void, waitSeconds: number, signal?: AbortSignal): Promise<string> {
+  throwIfStopped(signal)
   let why: string
   if (reloads) {
     const reloaded = await ask(exec, sudo, port, 'site_reload')
@@ -266,34 +292,36 @@ export function hostOf(url: string | null | undefined): { access: Access, port: 
  * free to take it, and put back when it does not (a `SiteSyncError` says what the host has then). `waitSeconds`: how
  * long a restarted boardctrld has to answer.
  */
-export async function syncHost(hosts: Hosts, url: string | null | undefined, bundle: string, progress: (line: string) => void, waitSeconds = 30): Promise<string> {
+export async function syncHost(hosts: Hosts, url: string | null | undefined, bundle: string, progress: (line: string) => void, waitSeconds = 30, signal?: AbortSignal): Promise<string> {
   const where = hostOf(url)
   if (!where) throw new SiteSyncError('这台主机还没装好（不知道怎么连它）')
+  throwIfStopped(signal)
   const exec = await hosts.reach(where.access, progress)
   const sudo = await root(exec)
-  await stageSite(exec, sudo, bundle, progress)
+  await stageSite(exec, sudo, bundle, progress, signal)
   let reloads: boolean
   let newProviders: boolean
   try {
-    ({ reloads } = await readyFor(exec, sudo, where.port))
+    ({ reloads } = await readyFor(exec, sudo, where.port, signal))
     // Before the swap: the staged copy is what the host does not run yet. A restart is safe now: readyFor refused
     // while anything was busy, and a leased board loses nothing to one (its lock and console live outside the daemon).
-    newProviders = await providerCodeChanged(exec, sudo)
+    newProviders = await providerCodeChanged(exec, sudo, signal)
   } catch (error) { await exec.run(`${sudo}sh -c '${SITE}; rm -rf "$I"'`); throw error }
-  await swapSite(exec, sudo)
-  return takeSite(exec, sudo, where.port, reloads, newProviders, progress, waitSeconds)
+  await swapSite(exec, sudo, signal)
+  return takeSite(exec, sudo, where.port, reloads, newProviders, progress, waitSeconds, signal)
 }
 
 /**
  * `site`: makes the site bundle in the directory given, or says there is none to ship; shipped before boardctrld starts.
  * `hostTools`: the host tools this distribution carries (host-tools.ts), beside the boardctrl tree; none when it is absent.
  */
-export async function installHost(hosts: Hosts, boardctrlTree: string, setup: HostSetup, token: string | null, progress: (line: string) => void, site?: (dir: string) => Promise<string | null>, hostTools = join(boardctrlTree, '../../host-tools'), siteHosts?: SiteHostConfig | null): Promise<Installed> {
+export async function installHost(hosts: Hosts, boardctrlTree: string, setup: HostSetup, token: string | null, progress: (line: string) => void, site?: (dir: string) => Promise<string | null>, hostTools = join(boardctrlTree, '../../host-tools'), siteHosts?: SiteHostConfig | null, signal?: AbortSignal): Promise<Installed> {
   if (!existsSync(join(boardctrlTree, 'deploy/install.sh'))) throw new Error(`这个 boardlab 没带 boardctrl（${boardctrlTree}/deploy/install.sh 不在）`)
   progress(`连 ${setup.access.address}…`)
+  throwIfStopped(signal)
   const exec = await hosts.reach(setup.access, progress)
   const sudo = await root(exec)
-  const facts = await exec.run('uname -m; tr -d "\\0" < /proc/device-tree/model 2>/dev/null; echo; python3 -V 2>&1')
+  const facts = await exec.run('uname -m; tr -d "\\0" < /proc/device-tree/model 2>/dev/null; echo; python3 -V 2>&1', { signal })
   progress(`那台机器：${facts.stdout.trim().replace(/\n+/g, '，')}`)
   const dir = mkdtempSync(join(tmpdir(), 'boardlab-boardctrl-'))
   try {
@@ -302,8 +330,9 @@ export async function installHost(hosts: Hosts, boardctrlTree: string, setup: Ho
     await tar(boardctrlTree, bundle)
     const remote = `/tmp/boardlab-boardctrl-${randomBytes(4).toString('hex')}`
     progress('传过去…')
-    await exec.run(`mkdir -p ${remote}`)
+    await exec.run(`mkdir -p ${remote}`, { signal })
     await exec.put(bundle, `${remote}/boardctrl.tgz`)
+    throwIfStopped(signal)
     await shipHostTools(exec, sudo, hostTools, facts.stdout.split('\n')[0] ?? '', remote, progress)
     // The network's certificate, if this distribution carries one: put beside the bundle, installed by deploy/install.sh.
     let ca = ''
@@ -313,18 +342,22 @@ export async function installHost(hosts: Hosts, boardctrlTree: string, setup: Ho
       progress('带上证书：那台机器装好后信任它')
     }
     const siteBundle = site ? await site(dir) : null
-    if (siteBundle) await shipSite(exec, sudo, siteBundle, progress)
+    if (siteBundle) await shipSite(exec, sudo, siteBundle, progress, signal)
     // The site's copy of this host's config carries its provider sections (an EC's pins and ports): beside the tree, for
     // the installer to merge into the host's own file.
     let siteHostsArg = ''
     if (siteHosts && existsSync(siteHosts.file)) {
-      await exec.run(`mkdir -p ${remote}/site-hosts`)
+      throwIfStopped(signal)
+      await exec.run(`mkdir -p ${remote}/site-hosts`, { signal })
       await exec.put(siteHosts.file, `${remote}/site-hosts/${siteHosts.id}.yaml`)
       siteHostsArg = `--site-hosts ${remote}/site-hosts`
       progress('带上站点里这台主机的插件配置')
     }
     const made = setup.noToken ? '' : token ?? randomBytes(24).toString('hex')
     const port = setup.port ?? 8765
+    // The stop is only seen between steps up to here: the installer itself takes minutes and must not be cut in the
+    // middle (a half-made venv would leave the host's boardctrld down), so it runs as it always does.
+    throwIfStopped(signal)
     progress('在那台机器上装 boardctrld（第一次要建 Python 环境，几分钟）…')
     // The installer starts each stage with `--> [n/N] <what>`: passed on as `[n/N] <what>` (the page shows step n of N
     // and a bar), and the lines under it carry the stage too, so the lab's busy line stays at the latest stage.
@@ -332,7 +365,7 @@ export async function installHost(hosts: Hosts, boardctrlTree: string, setup: Ho
     const run = await exec.run(
       `set -e; cd ${remote}; tar -xzf boardctrl.tgz; ${sudo}bash deploy/install.sh --id '${setup.id}' --port ${port} --bind 0.0.0.0 ${made ? `--token '${made}'` : '--no-token'} ${setup.board ? `--board '${setup.board}'` : ''} ${ca} ${siteHostsArg} ${setup.force === true ? '--force' : ''}; cd /; rm -rf ${remote}`,
       {
-        timeoutMs: 1_800_000, onLine: line => {
+        timeoutMs: 1_800_000, signal, onLine: line => {
           if (!line.trim()) return
           const step = /^--> (\[\d+\/\d+\] .+)$/.exec(line.trim())
           if (step) progress(stage = step[1]!)

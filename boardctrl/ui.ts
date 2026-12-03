@@ -48,7 +48,7 @@ function install(lab: LabSettings | null): Element[] {
           if (!lab && !signal.aborted) await call('POST', 'api/labs/remove', { id }).catch(() => {})
           throw error
         }
-      }, { intent: 'primary' }),
+      }, { intent: 'primary', cancellable: true }),
     },
   ]
 }

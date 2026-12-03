@@ -21,7 +21,7 @@ export function siteEndpoints(lab: BoardLab, site: Site, hosts: Hosts | null): E
   const text = (value: unknown) => typeof value === 'string' ? value : value === undefined || value === null ? '' : String(value)
 
   /** Bundle the site once, then ship it to each lab in turn; every host is tried, each result kept. */
-  const sync = async (holder: string, only: string | null, out: (line: string) => void) => {
+  const sync = async (holder: string, only: string | null, out: (line: string) => void, signal?: AbortSignal) => {
     if (!hosts) throw new BoardError('invalid', '这个 boardd 不能连主机')
     const labs = boardctrlLabs(lab).filter(item => !only || item.id === only)
     if (only && !labs.length) throw new BoardError('not-found', `没有 boardctrl 主机 ${only}`)
@@ -42,7 +42,7 @@ export function siteEndpoints(lab: BoardLab, site: Site, hosts: Hosts | null): E
         out(`— ${item.id}`)
         try {
           const message = await lab.kernel.doing([`lab:${item.id}`], 'site-sync', '同步站点中', holder, line =>
-            syncHost(hosts, item.url, bundle, text => { out(`  ${text}`); line(text) }))
+            syncHost(hosts, item.url, bundle, text => { out(`  ${text}`); line(text) }, undefined, signal), { cancellable: true })
           out(`  ${message}`)
           results.push({ lab: item.id, ok: true, message })
         } catch (error) {
@@ -118,9 +118,9 @@ export function siteEndpoints(lab: BoardLab, site: Site, hosts: Hosts | null): E
     handle: async ({ body, caller }) => ({ message: await done(caller.holder, `remove skill ${text(body.id)}`, () => site.removeSkill(caller.holder, text(body.id))) }),
   }, {
     method: 'POST', path: '/api/boardctrl/site/sync', about: '先取站点的镜像，再把站点（socs、sdk、hooks、.blobs）同步到每台 boardctrl 主机（或 lab 指定的一台）并让 boardctrld 重新读它，输出边做边推送',
-    handle: ({ body, caller }) => new EventStream(async (emit, end) => {
+    handle: ({ body, caller, signal }) => new EventStream(async (emit, end) => {
       try {
-        const { revision, results, images } = await sync(caller.holder, text(body.lab) || null, line => emit('out', { text: line }))
+        const { revision, results, images } = await sync(caller.holder, text(body.lab) || null, line => emit('out', { text: line }), signal)
         const failed = results.filter(result => !result.ok)
         const message = failed.length ? `${failed.length} 台没同步上：${failed.map(result => `${result.lab}（${result.message}）`).join('；')}` : `${results.length} 台主机都是站点 ${revision} 了`
         emit('exit', { ok: !failed.length, revision, results, images, message: images && !images.ok ? `${message}；${images.message}` : message })

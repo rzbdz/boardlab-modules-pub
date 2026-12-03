@@ -44,7 +44,7 @@ function install(clients, machine) {
         password: input.password,
         jump: input.jump ?? "",
         hub: input.hub
-      }, sink, signal)).message, { intent: "primary" })
+      }, sink, signal)).message, { intent: "primary", cancellable: true })
     }
   ];
 }

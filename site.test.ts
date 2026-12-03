@@ -16,6 +16,7 @@ import { openDatabase } from 'boardlab-core/core/db.ts'
 import type { Settings } from 'boardlab-core/core/kernel.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { Hosts } from 'boardlab-core/shared/ssh.ts'
+import { CancelledError } from 'boardlab'
 import { boardctrl } from './boardctrl/index.ts'
 import { installHost, syncHost } from './boardctrl/provision.ts'
 import { Site } from './boardctrl/site.ts'
@@ -666,6 +667,39 @@ describe('syncing the site to board hosts', () => {
     // An empty site bundles to nothing: a host synced with it has an empty site.
     await new Site(join(dir, 'empty'), memory()).status().then(() => new Site(join(dir, 'empty'), memory()).bundle(join(dir, 'x.tgz')))
     expect(execFileSync('tar', ['-tzf', join(dir, 'x.tgz')], { encoding: 'utf8' })).toBe('')
+  }, 30_000)
+
+  it('stops a sync where the person stopped it, before anything on the host is swapped', async () => {
+    // 取消 on the sync's job aborts its signal; the host is then left exactly as it was (the staged copy cleared) and
+    // the stop is a cancellation, not a failure.
+    const host = fakeHost(), boardctrld = await fakeBspd('reload')
+    try {
+      const site = await shippedSite(join(dir, 'site'))
+      const bundle = join(dir, 'site.tgz')
+      await site.bundle(bundle)
+      const stop = new AbortController()
+      stop.abort(new CancelledError('已取消：同步到所有主机'))
+      const before = existsSync(join(host.site, 'sdk/instances/gone.yaml'))
+      await expect(syncHost(new Hosts(join(dir, 'state')), `boardctrld+ssh://root@lab-1:${boardctrld.port}`, bundle, () => {}, 30, stop.signal)).rejects.toThrow(CancelledError)
+      expect(existsSync(join(host.site, 'sdk/instances/gone.yaml'))).toBe(before)
+      expect(existsSync(`${host.site}.incoming`)).toBe(false)
+      expect(boardctrld.calls).toEqual([])
+    } finally { await boardctrld.close() }
+  }, 30_000)
+
+  it('stops an install before the host is touched, and leaves what is running there alone', async () => {
+    const host = fakeHost()
+    const site = await shippedSite(join(dir, 'site'))
+    const bundle = join(dir, 'site.tgz')
+    await site.bundle(bundle)
+    const tree = join(dir, 'boardctrl'); mkdirSync(join(tree, 'deploy'), { recursive: true })
+    writeFileSync(join(tree, 'deploy/install.sh'), 'echo "BSPD-READY lab1 8765 f61b6f8"\n')
+    const stop = new AbortController()
+    const running = installHost(new Hosts(join(dir, 'state')), tree, { id: 'lab1', access: { address: 'lab-1', user: 'root' } }, 'token', () => {}, async () => bundle, undefined, null, stop.signal)
+    stop.abort(new CancelledError('已取消：安装中'))
+    await expect(running).rejects.toThrow(CancelledError)
+    expect(host.log()).not.toContain('deploy/install.sh')
+    expect(existsSync(`${host.site}.incoming`)).toBe(false)
   }, 30_000)
 
   it('ships the site before an install, and puts the old one back when boardctrld does not come up on it', async () => {
