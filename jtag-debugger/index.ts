@@ -640,10 +640,19 @@ export function module(settings: JtagSettings): Module {
         },
       ])
 
-      // A restart must not forget the wiring; a debugger whose board is gone goes back to idle.
+      // A restart must not forget the wiring; a debugger whose board is gone goes back to idle. Its gdb goes too: a
+      // session left behind holds OpenOCD's one RSP client, so the next attach would fail against a probe nobody is on.
       const reap = () => {
         const present = new Set(lab.boards.list().map(item => item.name))
-        for (const attachment of attachments()) if (!present.has(attachment.board)) lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(attachment.debuggerId)
+        for (const attachment of attachments()) {
+          if (present.has(attachment.board)) continue
+          const host = hosts.find(item => item.id === attachment.debuggerId)
+          lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(attachment.debuggerId)
+          if (!host) continue
+          shells.get(host.id)?.child.kill(); shells.delete(host.id)
+          shellRun(host, `tmux -L ${TMUX_DIR} kill-session -t ${SESSION(host)} 2>/dev/null || true`).catch(() => {})
+          ctx.log(`jtag-debugger：${host.id} 接的板子 ${attachment.board} 不在了，已拔下并结束它的 gdb`)
+        }
       }
       reap()
       ctx.log(hosts.length

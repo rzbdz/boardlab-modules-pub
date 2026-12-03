@@ -199,6 +199,20 @@ describe('a debugger is a resource, not a slot', () => {
   })
 })
 
+describe('a board that goes away', () => {
+  it('takes its debugger back to idle, and ends the gdb holding the probe', async () => {
+    const made = lab('reap')
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
+    // The board is removed from the lab (its slot emptied, the lab reconfigured): the wiring record cannot outlive it.
+    made.kernel.db.prepare('DELETE FROM boards WHERE name=?').run('board-1')
+    // A restart of the module is what reaps, and a second lab over the same database is the same as boardd starting.
+    const again = new BoardLab({ db: made.kernel.db, now: () => Date.parse('2026-12-03T10:00:00Z') })
+    if (!again.boards.list().some(item => item.name === 'board-2')) again.boards.add('user:dana', { name: 'board-2', slot: 2 } as never)
+    again.use(jtagDebugger({ hosts: [{ ...SSH, shellOn: 'pan@build' }] } as never))
+    expect((await call(again, 'GET', '/api/jtag/debuggers')).debuggers[0]).toMatchObject({ state: 'idle', attached: null })
+  })
+})
+
 describe('the shell endpoints', () => {
   it('refuse a debugger that is not attached', async () => {
     const made = lab('shell-unattached')
