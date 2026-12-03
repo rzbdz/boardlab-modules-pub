@@ -14,6 +14,8 @@
  * naming it in `market.json` is the whole deployment.
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { BoardError, EventStream, type Module } from 'boardlab'
 
 /** One host's OpenOCD, as the settings name it. */
@@ -108,10 +110,23 @@ function tclScript(address: string, command: string): string {
 
 const SSH = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=8']
 
+/**
+ * A connection reused across commands to the same machine, when the module was given a place for its sockets
+ * (`ctx.stateDir`): every page draw otherwise pays a fresh ssh handshake — a few hundred milliseconds each, and the
+ * debuggers endpoint runs several — while the poll runs every few seconds. `%C` is ssh's hash of the destination, so
+ * different hosts never share one. `ControlPersist` keeps it open between draws; ssh drops it by itself if it goes
+ * stale, and the next command makes a new one.
+ */
+let control: string[] = []
+export function useControl(dir: string) {
+  if (dir) { try { mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch { /* boardd will say so on the first command */ } }
+  control = dir ? ['-o', 'ControlMaster=auto', '-o', `ControlPath=${dir.replace(/%/g, '%%')}/%C`, '-o', 'ControlPersist=120'] : []
+}
+
 /** Run something on a machine over ssh, its stdout back. */
 function sshTo(where: string, command: string, timeoutMs = DEFAULT_TIMEOUT): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile('ssh', [...SSH, where, command], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile('ssh', [...SSH, ...control, where, command], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) return reject(new BoardError('hardware', `${where}：${stderr.trim() || (error as Error).message}`))
       resolve(stdout)
     })
@@ -239,6 +254,8 @@ export function module(settings: JtagSettings): Module {
     tags: ['debug', 'jtag'],
     setup(lab, ctx) {
       const hosts = readHosts(settings, ctx.config)
+      // One ssh connection per machine, reused: the page polls every few seconds and each draw runs several commands.
+      useControl(ctx.stateDir ? join(ctx.stateDir, 'jtag-ssh') : '')
       const find = (id: string) => {
         const host = hosts.find(item => item.id === id)
         if (!host) throw new BoardError('not-found', `没有调试器 ${id}（有：${hosts.map(item => item.id).join('、') || '无'}）`)

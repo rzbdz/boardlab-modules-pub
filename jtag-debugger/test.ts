@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
-import { module as jtagDebugger, parseTargets, sendKeys, shellCommand } from './index.ts'
+import { module as jtagDebugger, parseTargets, sendKeys, shellCommand, sshRun, useControl } from './index.ts'
 
 const dirs: string[] = []
 function dir(): string {
@@ -132,6 +132,24 @@ describe('sendKeys', () => {
 
   it('quotes a single quote in text', () => {
     expect(sendKeys('s', `it's`)).toContain(`-l 'it'\\''s'`)
+  })
+})
+
+describe('ssh connections', () => {
+  it('reuses one connection per machine when given a directory for its sockets', async () => {
+    useControl('/tmp/jtag-ssh-test')
+    await sshRun(SSH, 'true').catch(() => {})
+    useControl('')
+    const line = fake.log().filter(item => item.includes('true')).at(-1) ?? ''
+    expect(line).toContain('ControlMaster=auto')
+    expect(line).toContain('ControlPath=/tmp/jtag-ssh-test/%C')
+    expect(line).toContain('ControlPersist=120')
+  })
+
+  it('starts from a fresh handshake when it has no directory', async () => {
+    await sshRun(SSH, 'true').catch(() => {})
+    const line = fake.log().filter(item => item.includes('true')).at(-1) ?? ''
+    expect(line).not.toContain('ControlMaster')
   })
 })
 
