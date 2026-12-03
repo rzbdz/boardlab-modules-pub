@@ -38,7 +38,7 @@ function install(lab) {
           });
           throw error;
         }
-      }, { intent: "primary" })
+      }, { intent: "primary", cancellable: true })
     }
   ];
 }

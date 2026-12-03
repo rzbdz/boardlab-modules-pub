@@ -48,7 +48,8 @@ function install(lab: LabSettings | null): Element[] {
           if (!lab && !signal.aborted) await call('POST', 'api/labs/remove', { id }).catch(() => {})
           throw error
         }
-      }, { intent: 'primary' }),
+        // boardd stops an install between its steps (ssh, scp, the installer's stages), so the page offers 取消.
+      }, { intent: 'primary', cancellable: true }),
     },
   ]
 }
