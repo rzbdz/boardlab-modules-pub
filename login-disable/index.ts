@@ -423,7 +423,8 @@ export function loginDisable(options: { settings?: Record<string, unknown> } = {
         })
       }
 
-      lab.addState(() => ({ loginDisable: known() }) as unknown as Record<string, unknown>)
+      // Its own part of boardd's state, under its id: what it last saw on each board.
+      lab.addState(() => ({ entries: known() }) as unknown as Record<string, unknown>)
       lab.api.add('login-disable', [
         {
           method: 'GET', path: '/api/login-disable',

@@ -4,8 +4,9 @@ var KIND = { bug: "\u7F3A\u9677", api: "\u63A5\u53E3", design: "\u8BBE\u8BA1", f
 var resolve = (id, status) => call("POST", "api/feedback/resolve", { id, status });
 var ui = {
   module: "feedback",
-  views(state) {
-    const inbox = state.feedback;
+  own: (state) => state.feedback ?? {},
+  views(state, context) {
+    const inbox = context.own;
     const items = inbox?.items ?? [];
     return [{
       id: "feedback",

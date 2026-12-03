@@ -2,7 +2,7 @@
  * The feedback module's part of the page: the requests agents filed about boardlab itself, with what each one needs,
  * and buttons to close one (fixed or not taken). People can file one too; the CLI is how an agent does it.
  */
-import { action, call, text, type ModuleUi, type PageState, type View } from 'boardlab/ui'
+import { action, call, text, type ModuleUi, type PageState, type View, type ViewContext } from 'boardlab/ui'
 
 interface Feedback {
   id: number
@@ -23,8 +23,10 @@ const resolve = (id: number, status: 'fixed' | 'declined') => call<{ message: st
 
 export const ui: ModuleUi = {
   module: 'feedback',
-  views(state: PageState): View[] {
-    const inbox = (state as PageState & { feedback?: Inbox }).feedback
+  own: (state: unknown): Record<string, unknown> => ((state as { feedback?: Inbox }).feedback ?? {}) as Record<string, unknown>,
+  views(state: PageState, context: ViewContext): View[] {
+    // The open requests are this module's own part of boardd's state (its `lab.addState`); a page hands it here.
+    const inbox = context.own as Inbox | undefined
     const items = inbox?.items ?? []
     return [{
       id: 'feedback', slot: 'page', title: '反馈',
