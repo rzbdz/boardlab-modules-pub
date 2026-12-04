@@ -23,11 +23,11 @@ const jtag: RemoteCommand = {
     'jtag attach <debugger> <board>\t标记接上（不占板子的锁；board 可以是槽位）',
     'jtag detach <debugger>\t拔下',
     'jtag regs <debugger>\t目标与寄存器',
-    'jtag send <debugger> <gdb 命令…>\t发一句 gdb 命令，返回输出',
+    'jtag send <debugger> <gdb 命令…>\t发一句 gdb 命令，返回输出（先 boardlab lock 这块板子）',
     'jtag interrupt <debugger>\t按 Ctrl-C（打断正卡住的 continue）',
     'jtag reset <debugger>\t重开调试：板子复位后旧 gdb/OpenOCD 都连不上，这里一起重开',
   ],
-  async run({ args, client, out }) {
+  async run({ args, client, out, token }) {
     const [what] = args
     const call = <T>(method: 'GET' | 'POST', path: string, body?: unknown) => client.call<T>(method, path, body)
     const list = async () => (await call<{ debuggers: Debugger[] }>('GET', '/api/jtag/debuggers')).debuggers
@@ -35,6 +35,11 @@ const jtag: RemoteCommand = {
       const found = (await list()).find(item => item.id === id)
       if (!found) throw new Error(`没有调试器 ${id}：boardlab jtag list 看看有哪些`)
       return found
+    }
+    // The board a debugger is wired to, as this CLI's lock store knows it: what a command or a restart proves with.
+    const lockOf = async (id: string) => {
+      const found = await one(id)
+      return found.attached ? token(found.attached) : null
     }
 
     if (!what || what === 'list') {
@@ -83,7 +88,7 @@ const jtag: RemoteCommand = {
       const [, id] = args
       if (!id) throw new Error('用法：boardlab jtag interrupt <debugger>')
       // A lone Ctrl-C byte: the shell writes it to gdb as the key it is.
-      await call('POST', '/api/jtag/shell/input', { id, data: '\u0003' })
+      await call('POST', '/api/jtag/shell/input', { id, data: '\u0003', token: await lockOf(id) })
       console.log(`${id}：已发 Ctrl-C`)
       return
     }
@@ -91,7 +96,7 @@ const jtag: RemoteCommand = {
     if (what === 'reset') {
       const [, id] = args
       if (!id) throw new Error('用法：boardlab jtag reset <debugger>')
-      const done = await call<{ ok: boolean, openocd: boolean, note?: string }>('POST', '/api/jtag/shell/reset', { debugger: id })
+      const done = await call<{ ok: boolean, openocd: boolean, note?: string }>('POST', '/api/jtag/shell/reset', { debugger: id, token: await lockOf(id) })
       console.log(done.openocd ? `${id}：OpenOCD 与 gdb 都已重开` : `${id}：${done.note || 'gdb 已重开，OpenOCD 没动'}`)
       return
     }
@@ -100,7 +105,7 @@ const jtag: RemoteCommand = {
       const [, id, ...words] = args
       const command = words.join(' ')
       if (!id || !command) throw new Error('用法：boardlab jtag send <debugger> <gdb 命令…>')
-      const reply = await call<{ output: string }>('POST', '/api/jtag/shell/command', { debugger: id, command })
+      const reply = await call<{ output: string }>('POST', '/api/jtag/shell/command', { debugger: id, command, token: await lockOf(id) })
       console.log(reply.output.trim() || '（没有输出）')
       return
     }

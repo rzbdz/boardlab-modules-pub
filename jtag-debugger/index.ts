@@ -16,7 +16,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { join } from 'node:path'
-import { BoardError, EventStream, type Module } from 'boardlab'
+import { BoardError, EventStream, isHuman, type Module } from 'boardlab'
 import {
   LEGACY, SESSION, SSH, TMUX_DIR, quote, replyOf, sendKeys, shellCommand, shellHost, shellRun, snapshot, sshRun,
   stripAnsi, useControl, type Shell, type Snapshot,
@@ -136,6 +136,18 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       const attachments = (): Attachment[] => (lab.kernel.db.prepare('SELECT * FROM jtag_attachments ORDER BY since').all() as Array<Record<string, unknown>>)
         .map(row => ({ debuggerId: String(row.debugger), board: String(row.board), holder: String(row.holder), since: String(row.since) }))
       const attachmentOf = (id: string) => attachments().find(item => item.debuggerId === id) ?? null
+      /**
+       * The attachment an action on this debugger's shell runs under, and the caller's right to run it: the board's lock,
+       * held by them (a token proves it; a person is matched by name) or stepped into. Reading a shell needs no lock;
+       * a command, a keystroke and a restart do — they halt cores, change registers and stop OpenOCD.
+       */
+      const acting = (host: HostSetting, caller: { holder: string }, token?: unknown) => {
+        const attachment = attachmentOf(host.id)
+        if (!attachment) throw new BoardError('conflict', `${host.id} 没有接在板子上：先标记接上`)
+        lab.locks.authorize(attachment.board, { holder: caller.holder, token: typeof token === 'string' ? token : null })
+        return attachment
+      }
+
       // ---- the shell: one ssh running `tmux attach`, with the tmux session (gdb) staying on the host ----
       const shells = new Map<string, Shell>()
       /** Pending retries of an attach that ended at once: cleared when boardd stops, so nothing outlives it. */
@@ -348,6 +360,12 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         const host = find(debuggerId)
         const attachment = attachmentOf(debuggerId)
         if (!attachment) return null
+        // Killing someone's gdb is acting on their work: a person at the bench may, an agent only if it marked the
+        // wiring or holds the board's lock.
+        const held = lab.locks.held(attachment.board)
+        if (!isHuman(caller.holder) && caller.holder !== attachment.holder && caller.holder !== held?.holder) {
+          throw new BoardError('locked', `${debuggerId} 是 ${attachment.holder} 接上的（${attachment.board}）：要拔下，先拿到这块板子的锁`)
+        }
         // Dropped on purpose: a page watching it hears the session end and must not take it as a lost screen to
         // reopen (that would restart gdb on a probe nobody is attached to).
         const before = shells.get(host.id)
@@ -518,10 +536,10 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         },
         {
           method: 'POST', path: '/api/jtag/shell/command',
-          about: '发一句 gdb 命令并读回输出（body: {debugger, command}）',
-          handle: async ({ body }) => {
+          about: '发一句 gdb 命令并读回输出（body: {debugger, command, token?}）；命令会停核、改寄存器，要先拿板子锁',
+          handle: async ({ body, caller }) => {
             const host = find(String(body.debugger ?? ''))
-            if (!attachmentOf(host.id)) throw new BoardError('conflict', `${host.id} 没有接在板子上：先标记接上`)
+            acting(host, caller as unknown as { holder: string }, body.token)
             const text = String(body.command ?? '')
             if (!text.trim()) throw new BoardError('invalid', '要发一句命令')
             return { output: await command(host, text) }
@@ -539,12 +557,10 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         },
         {
           method: 'POST', path: '/api/jtag/shell/reset',
-          about: '重开调试（body: {debugger}）：板子复位后旧 gdb 连不上、OpenOCD 也不再认目标，这里都重开一次',
+          about: '重开调试（body: {debugger, token?}）：板子复位后旧 gdb 连不上、OpenOCD 也不再认目标，这里都重开一次（要板子锁）',
           handle: async ({ body, caller }) => {
             const host = find(String(body.debugger ?? ''))
-            const attached = attachmentOf(host.id)
-            if (!attached) throw new BoardError('conflict', `${host.id} 没有接在板子上：先标记接上`)
-            const attachment = attached
+            const attachment = acting(host, caller as unknown as { holder: string }, body.token)
             const run = (async () => {
               // The gdb holding OpenOCD's single RSP client goes first: a new session is a new gdb. Its pages hear
               // it ended and are taken to the new screen (the restart below is what they wait for) rather than left
@@ -566,10 +582,10 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         },
         {
           method: 'POST', path: '/api/jtag/shell/input',
-          about: '往 gdb shell 打字（body: {id, data}）',
-          handle: ({ body }) => {
+          about: '往 gdb shell 打字（body: {id, data, token?}）：会停核、改寄存器，要先拿板子锁',
+          handle: ({ body, caller }) => {
             const host = find(String(body.id ?? ''))
-            if (!attachmentOf(host.id)) throw new BoardError('conflict', `${host.id} 没有接在板子上：先标记接上`)
+            acting(host, caller as unknown as { holder: string }, body.token)
             const data = String(body.data ?? '')
             if (data.length > 64 * 1024) throw new BoardError('invalid', '一次输入太多')
             keys(host, data)

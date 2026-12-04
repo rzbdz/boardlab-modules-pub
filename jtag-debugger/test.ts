@@ -324,10 +324,23 @@ describe('the shell endpoints', () => {
     await expect(call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: 'p/x $pc' })).rejects.toThrow(/没有接在板子上/)
   })
 
-  it('refuse an empty command', async () => {
+  it('refuse an empty command, once the caller holds the board', async () => {
     const made = lab('shell-empty')
     await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
+    made.locks.grant('board-1', 'user:dana', 'debugging')
     await expect(call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: '' })).rejects.toThrow(/要发一句命令/)
+  })
+
+  it('drive the core only for the board\'s holder: no lock, no command, key or restart', async () => {
+    // Reading the screen is watching a board (no lock); a command, a keystroke and a restart halt cores and stop OpenOCD.
+    const made = lab('shell-lock')
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
+    await expect(call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: 'p/x $pc' })).rejects.toThrow(/请先拿 board-1 的锁/)
+    await expect(call(made, 'POST', '/api/jtag/shell/input', { id: 'k3-75', data: 'continue\n' })).rejects.toThrow(/请先拿 board-1 的锁/)
+    await expect(call(made, 'POST', '/api/jtag/shell/reset', { debugger: 'k3-75' })).rejects.toThrow(/请先拿 board-1 的锁/)
+    // Someone else's lock is not theirs either.
+    made.locks.grant('board-1', 'user:other', 'theirs')
+    await expect(call(made, 'POST', '/api/jtag/shell/input', { id: 'k3-75', data: 'c\n' })).rejects.toThrow(/正被 user:other 使用/)
   })
 
   it('treat a resize with no shell running as a no-op, and refuse a reset that is not attached', async () => {
@@ -406,6 +419,15 @@ describe('attaching', () => {
     const done = await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'slot:1', purpose: 't' })
     expect(done.attachment.board).toBe('board-1')
     expect((await call(made, 'GET', '/api/jtag/debuggers')).debuggers[0].attached).toBe('board-1')
+  })
+
+  it('does not let an agent pull a debugger someone else wired', async () => {
+    const made = lab('detach-owner')
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' }, 'user:dana')
+    await expect(call(made, 'POST', '/api/jtag/detach', { debugger: 'k3-75' }, 'claude:someone')).rejects.toThrow(/是 user:dana 接上的/)
+    // A person at the bench may, and so may the board's holder.
+    made.locks.grant('board-1', 'claude:holder', 'debugging')
+    expect((await call(made, 'POST', '/api/jtag/detach', { debugger: 'k3-75' }, 'claude:holder')).detached).toMatchObject({ board: 'board-1' })
   })
 
   it('says an attached debugger whose shell nobody opened is starting, not live', async () => {
