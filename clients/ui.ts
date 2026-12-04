@@ -16,6 +16,14 @@ interface Clients {
 }
 
 const here = () => typeof location === 'undefined' ? '' : location.hostname
+/**
+ * Whether a machine's boardlab is this boardd's release. The version has to be the same, and the revision too — but an
+ * install on another machine names its revision short (`git rev-parse --short`), while the release boardd runs names it
+ * whole: one commit in two spellings is one release, so a revision that is a prefix of the other is the same commit.
+ */
+const sameCommit = (a: string | null, b: string | null) => !a || !b || a === b || (a.length < b.length ? b.startsWith(a) : a.startsWith(b))
+const sameRelease = (s: Status, release: { version: string, revision: string } | null) =>
+  !!release && s.version === release.version && sameCommit(s.revision, release.revision)
 
 function badge(machine: Machine, clients: Clients): Badge {
   const s = machine.status
@@ -25,7 +33,7 @@ function badge(machine: Machine, clients: Clients): Badge {
   if (!s.version) return { tone: 'warn', text: '没装' }
   if (s.error) return { tone: 'warn', text: '没连上 boardd' }
   if (clients.hub.url && s.remote !== clients.hub.url) return { tone: 'warn', text: '连的不是这台' }
-  if (clients.release && s.revision !== clients.release.revision) return { tone: 'warn', text: `旧版 ${s.version}` }
+  if (clients.release && !sameRelease(s, clients.release)) return { tone: 'warn', text: `旧版 ${s.version}` }
   return { tone: 'ok', text: s.version }
 }
 

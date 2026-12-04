@@ -318,7 +318,8 @@ describe('the tunnel user\'s authorized_keys', () => {
 describe('the CLI machines on the page', () => {
   const clientsView = (machines: ClientsView['machines']): ClientsView => ({
     hub: { address: 'boardd.example.test', tunnel: 'boardlab', sshPort: null, port: 38127, url: 'ssh://boardlab@boardd.example.test' },
-    release: { version: '0.3.0', revision: 'abc1234' }, machines,
+    // boardd's release names its revision whole; an install on another machine names the same commit short.
+    release: { version: '0.3.0', revision: 'abc1234def5678' }, machines,
   })
   const status = (version: string | null, revision: string | null, extra = {}) => ({ reachable: true, version, revision, remote: 'ssh://boardlab@boardd.example.test', checkedAt: '2026-11-11T00:00:00Z', error: null, ...extra })
   const machine = (id: string, s: ReturnType<typeof status>) => ({ id, address: `${id}.example.test`, user: 'dev', addedAt: '', addedBy: '', status: s, busy: false })
@@ -331,5 +332,18 @@ describe('the CLI machines on the page', () => {
     const list = views[0]!.body.find(element => element.kind === 'list') as { items: Array<{ key: string, status: { text: string } }> }
     expect(list.items.map(item => [item.key, item.status.text])).toEqual([['a', '0.3.0'], ['b', '旧版 0.2.0'], ['c', '连不上']])
     expect(ui.views({} as never, {})).toEqual([])
+  })
+
+  it('reads an install\'s short revision and the release\'s whole one as the same release', () => {
+    // An install on another machine writes `git rev-parse --short`, boardd's release the whole id: a machine that is
+    // up to date must not be called old because of it.
+    const machines = [machine('short', status('0.3.0', 'abc1234')), machine('long', status('0.3.0', 'abc1234def5678'))]
+    const views = ui.views({} as never, { own: clientsView(machines) as never })
+    const list = views[0]!.body.find(element => element.kind === 'list') as { items: Array<{ key: string, status: { text: string } }> }
+    expect(list.items.map(item => [item.key, item.status.text])).toEqual([['short', '0.3.0'], ['long', '0.3.0']])
+    // A different commit of the same version still is another build.
+    const other = ui.views({} as never, { own: clientsView([machine('other', status('0.3.0', 'def5678'))]) as never })
+    const otherList = other[0]!.body.find(element => element.kind === 'list') as { items: Array<{ key: string, status: { text: string } }> }
+    expect(otherList.items[0]!.status.text).toBe('旧版 0.3.0')
   })
 })

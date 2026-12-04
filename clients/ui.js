@@ -2,6 +2,8 @@
 import { call, stream } from "boardlab/ui";
 import { action, job, notice, open, text } from "boardlab/ui";
 var here = () => typeof location === "undefined" ? "" : location.hostname;
+var sameCommit = (a, b) => !a || !b || a === b || (a.length < b.length ? b.startsWith(a) : a.startsWith(b));
+var sameRelease = (s, release) => !!release && s.version === release.version && sameCommit(s.revision, release.revision);
 function badge(machine, clients) {
   const s = machine.status;
   if (machine.busy) return { tone: "info", text: "\u6B63\u5728\u88C5" };
@@ -10,7 +12,7 @@ function badge(machine, clients) {
   if (!s.version) return { tone: "warn", text: "\u6CA1\u88C5" };
   if (s.error) return { tone: "warn", text: "\u6CA1\u8FDE\u4E0A boardd" };
   if (clients.hub.url && s.remote !== clients.hub.url) return { tone: "warn", text: "\u8FDE\u7684\u4E0D\u662F\u8FD9\u53F0" };
-  if (clients.release && s.revision !== clients.release.revision) return { tone: "warn", text: `\u65E7\u7248 ${s.version}` };
+  if (clients.release && !sameRelease(s, clients.release)) return { tone: "warn", text: `\u65E7\u7248 ${s.version}` };
   return { tone: "ok", text: s.version };
 }
 function describe(machine) {
