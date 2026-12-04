@@ -31,7 +31,7 @@ export interface HostSetting {
   id: string
   /** `user@host` for `ssh`. */
   ssh: string
-  /** A name the page shows (`10.0.0.75 上的 J-Link`). */
+  /** A name the page shows (`板卡主机上的 J-Link`). */
   title?: string
   /** The OpenOCD TCL port on that machine (`127.0.0.1:16663`), for the state snapshot. */
   tcl: string
@@ -47,7 +47,7 @@ export interface HostSetting {
   gdbBin?: string
   /**
    * The command gdb pipes the probe's RSP through on the shell's machine, `{port}` standing for the GDB port
-   * (`ssh -o BatchMode=yes -W 127.0.0.1:{port} root@10.0.0.75`). Unset: `ssh -o BatchMode=yes -W 127.0.0.1:{port} <ssh>`,
+   * (`ssh -o BatchMode=yes -W 127.0.0.1:{port} root@board-host`). Unset: `ssh -o BatchMode=yes -W 127.0.0.1:{port} <ssh>`,
    * which needs nothing installed on the board host.
    */
   relay?: string

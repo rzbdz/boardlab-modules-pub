@@ -35,7 +35,7 @@ const actionsOf = (group: any): any[] => group.body.find((element: any) => eleme
 const formOf = (group: any): any => group.body.find((element: any) => element.kind === 'form')
 
 const debuggerAnswer = (over: Record<string, unknown> = {}) => ({
-  debuggers: [{ id: 'k3-75', title: '10.0.0.75 上的 J-Link', ssh: 'root@10.0.0.75', shellOn: 'pan@build', state: 'idle', attached: null, holder: null, shell: false, gdb: 'idle', ...over }],
+  debuggers: [{ id: 'k3-75', title: '板卡主机上的 J-Link', ssh: 'root@board-host', shellOn: 'pan@build', state: 'idle', attached: null, holder: null, shell: false, gdb: 'idle', ...over }],
   snapshots: [{ host: 'k3-75', reachable: true, targets: [{ name: 'k3.x100.0', state: 'halted' }], registers: [{ label: 'pc', value: '0xffffffff80e56de8' }] }],
 })
 
@@ -60,7 +60,7 @@ describe('before the first answer', () => {
     // The view it draws next is built from the answer that arrived.
     for (let i = 0; i < 50 && !calls.length; i++) await new Promise(done => setTimeout(done, 10))
     const next = ui.views(state, {} as never)[0] as View
-    expect(() => groupOf(managerOf(next), '10.0.0.75 上的 J-Link')).not.toThrow()
+    expect(() => groupOf(managerOf(next), '板卡主机上的 J-Link')).not.toThrow()
   })
 })
 
@@ -68,7 +68,7 @@ describe('an idle debugger', () => {
   it('is offered the form that marks it attached, defaulting to the board the page is on', async () => {
     const { view } = await draw(debuggerAnswer(), 'board-1')
     const manager = managerOf(view)
-    const group = groupOf(manager, '10.0.0.75 上的 J-Link')
+    const group = groupOf(manager, '板卡主机上的 J-Link')
     const form = formOf(group)
     expect(form.submitLabel).toBe('标记接上')
     // The board whose page was open is the first option, and the initial value.
@@ -92,7 +92,7 @@ describe('an attached debugger', () => {
   it('offers 重开调试 and 拔下, and opens the window on its Shell tab', async () => {
     const { view } = await draw(debuggerAnswer({ state: 'attached', attached: 'board-2', holder: 'user:alice', shell: true, gdb: 'live' }))
     const manager = managerOf(view)
-    const group = groupOf(manager, '10.0.0.75 上的 J-Link')
+    const group = groupOf(manager, '板卡主机上的 J-Link')
     const labels = actionsOf(group).map((action: any) => action.label)
     expect(labels).toContain('重开调试')
     expect(labels).toContain('拔下')
@@ -140,7 +140,7 @@ describe('two debuggers, two boards', () => {
 describe('the snapshot', () => {
   it('shows the registers while halted, and the many targets behind one summary line', async () => {
     const { view } = await draw(debuggerAnswer())
-    const group = groupOf(managerOf(view), '10.0.0.75 上的 J-Link')
+    const group = groupOf(managerOf(view), '板卡主机上的 J-Link')
     const tables = group.body.filter((element: any) => element.kind === 'table')
     expect(tables.length).toBe(1)
     expect(tables[0].rows[0].cells.r).toBe('pc')
