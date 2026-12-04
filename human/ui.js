@@ -13,7 +13,7 @@ function history() {
   if (!reading && Date.now() - readAt > 1e4) {
     reading = true;
     void call("GET", "api/human/requests?status=all&limit=200").then((out) => {
-      past = out.items.filter((item) => item.status !== "open");
+      past = (out?.items ?? []).filter((item) => item.status !== "open");
     }, () => void 0).then(() => {
       reading = false;
       readAt = Date.now();

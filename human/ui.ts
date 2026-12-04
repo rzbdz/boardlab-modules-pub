@@ -43,7 +43,9 @@ function history(): HumanRequest[] | null {
   if (!reading && Date.now() - readAt > 10_000) {
     reading = true
     void call<Inbox>('GET', 'api/human/requests?status=all&limit=200')
-      .then(out => { past = out.items.filter(item => item.status !== 'open') }, () => undefined)
+      // A page whose boardd answered but without the list (an empty body, another boardd's answer) is a failed read,
+      // not a reason for the page to throw: what was read before stays, and there is nothing new to draw.
+      .then(out => { past = (out?.items ?? []).filter(item => item.status !== 'open') }, () => undefined)
       .then(() => { reading = false; readAt = Date.now() })
   }
   return past
