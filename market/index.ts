@@ -36,11 +36,15 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 /** Git's own environment for a market fetch: no prompt (a private market's key is in this machine's configuration), a C locale. */
 const GIT_ENV = { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' }
 
-/** The markets on disk, each with what its copy says now (the CLI's own read, so the page and the CLI agree). */
-function list(stateDir: string, configFile?: string | null, canReload = false): MarketState {
+/**
+ * The markets on disk, each with what its copy says now (the CLI's own read, so the page and the CLI agree), and which
+ * modules boardd's configuration selects. `available` is the distribution's own ids: a file naming no module selects
+ * all of them, so the page says "installed" for them as boardd loads them.
+ */
+function list(stateDir: string, configFile?: string | null, canReload = false, available: string[] = []): MarketState {
   const { markets, problems } = marketsOnDisk(stateDir)
   let chosen: string[] = []
-  try { chosen = selected(readModulesConfig(stateDir, configFile)) } catch { chosen = [] }
+  try { chosen = selected(readModulesConfig(stateDir, configFile, available)) } catch { chosen = [] }
   return { markets: markets.map(({ modules, problems: readProblems, ...record }): MarketView => ({ ...record, modules, problems: readProblems })), problems, selected: chosen, canReload }
 }
 
@@ -53,9 +57,11 @@ export const market: Module<{ list: typeof list }> = {
     const stateDir = ctx.stateDir
     // A module's API is offered under its own id, and `provide` adds names of its own: either answers a name an `inject`
     // asks for, so a market module that needs another market module is satisfied by one this configuration selected.
+    // The ids this distribution brings: a configuration that names no module selects these (boardd's own rule).
+    const available = ctx.catalog ?? []
     const providers = () => {
       const names = new Set<string>()
-      const config = readModulesConfig(stateDir, ctx.configFile)
+      const config = readModulesConfig(stateDir, ctx.configFile, available)
       for (const id of selected(config)) {
         if (lab.has(id)) names.add(id)
         const offered = marketsOnDisk(stateDir).markets.flatMap(market => market.modules).find(module => module.id === id)
@@ -67,7 +73,7 @@ export const market: Module<{ list: typeof list }> = {
       {
         method: 'GET', path: '/api/market',
         about: '装了哪些模块市场，各自提供什么模块（id、说明、标签、要什么给什么），以及复制品有什么问题',
-        handle: () => list(stateDir, ctx.configFile, !!lab.reloader),
+        handle: () => list(stateDir, ctx.configFile, !!lab.reloader, available),
       },
       {
         method: 'GET', path: '/api/market/search',
@@ -75,7 +81,7 @@ export const market: Module<{ list: typeof list }> = {
         handle: ({ query }) => {
           const text = (query.get('text') ?? '').trim().toLowerCase()
           const hits: SearchHit[] = []
-          if (text) for (const market of list(stateDir).markets) {
+          if (text) for (const market of list(stateDir, ctx.configFile, false, available).markets) {
             for (const module of market.modules) {
               if (`${module.id} ${module.title} ${module.about} ${module.tags.join(' ')}`.toLowerCase().includes(text)) hits.push({ ...module, ref: `${market.id}/${module.id}` })
             }
@@ -112,15 +118,21 @@ export const market: Module<{ list: typeof list }> = {
           const raw = (body ?? {}) as { id?: unknown, settings?: unknown }
           const id = typeof raw.id === 'string' ? raw.id.trim() : ''
           if (!ID.test(id)) throw new BoardError('invalid', `模块名 ${id || '（没写）'} 不对`)
-          const market = marketsOnDisk(stateDir).markets.find(item => item.modules.some(module => module.id === id))
-          if (!market) throw new BoardError('not-found', `没有模块市场提供 ${id}：boardlab module search ${id} 找找`)
+          // What boardd would refuse at its next start is refused here, before the file is written: a market's copy of
+          // an id the distribution brings (boardd cannot select it), and an id two markets offer (boardd cannot tell
+          // which copy to run).
+          if (available.includes(id)) throw new BoardError('invalid', `${id} 随 boardlab 提供，不是市场里的模块：装不了`)
+          const offering = marketsOnDisk(stateDir).markets.filter(item => item.modules.some(module => module.id === id))
+          if (!offering.length) throw new BoardError('not-found', `没有模块市场提供 ${id}：boardlab module search ${id} 找找`)
+          if (offering.length > 1) throw new BoardError('invalid', `${id} 有几个市场都提供：${offering.map(item => item.id).join('、')}（留一个市场再装）`)
+          const market = offering[0]!
           const offered = market.modules.find(module => module.id === id)!
           // What it needs has to be loaded too: the module says which services it takes, and whose ids those are is the
           // configuration's to answer — so this checks that something already selected provides each of them.
           const provided = providers()
           const missing = offered.inject.filter(name => !provided.has(name))
           const settings = raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings) ? raw.settings as Record<string, unknown> : {}
-          writeModuleConfig(stateDir, ctx.configFile, id, settings)
+          writeModuleConfig(stateDir, ctx.configFile, id, settings, available)
           const note = missing.length ? `；它要的 ${missing.join('、')} 还没有模块提供，加载时会等着或起不来` : ''
           return { installed: id, market: market.id, needs: offered.inject, missing, message: `装了 ${id}（来自 ${market.id}）${note}` }
         },
@@ -132,10 +144,17 @@ export const market: Module<{ list: typeof list }> = {
           if (!isHuman(caller.holder)) throw new BoardError('forbidden', '卸模块要人来做')
           const raw = (body ?? {}) as { id?: unknown }
           const id = typeof raw.id === 'string' ? raw.id.trim() : ''
-          const config = readModulesConfig(stateDir, ctx.configFile)
+          if (available.includes(id)) throw new BoardError('invalid', `${id} 随 boardlab 提供，不是市场里的模块：卸不掉（它要不要加载写在 boardlab 自己的配置里）`)
+          const config = readModulesConfig(stateDir, ctx.configFile, available)
           if (!(id in config.modules)) throw new BoardError('not-found', `${id} 没有装在 boardd 的配置里`)
-          writeModuleConfig(stateDir, ctx.configFile, id, null)
-          return { removed: id, message: `卸了 ${id}：它的设置和代码都还在，要再装回来就再装一次` }
+          // The settings go with it — they live in this file, and only this file — and what was taking a service it
+          // offered is said now, rather than at the next start when those modules wait for it.
+          const offered = new Map(marketsOnDisk(stateDir).markets.flatMap(item => item.modules).map(module => [module.id, module]))
+          const gone = new Set([id, ...(offered.get(id)?.provide ?? [])])
+          const waiting = Object.keys(config.modules).filter(other => other !== id && (offered.get(other)?.inject ?? []).some(name => gone.has(name)))
+          writeModuleConfig(stateDir, ctx.configFile, id, null, available)
+          const note = waiting.length ? `；${waiting.join('、')} 要它提供的服务，加载时会等着或起不来` : ''
+          return { removed: id, waiting, message: `卸了 ${id}：设置也一起删了，代码还在市场里，要装回来就再点一次${note}` }
         },
       },
       {
@@ -198,6 +217,6 @@ export const market: Module<{ list: typeof list }> = {
         },
       },
     ])
-    return { list: () => list(stateDir, ctx.configFile, !!lab.reloader) }
+    return { list: () => list(stateDir, ctx.configFile, !!lab.reloader, available) }
   },
 }

@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
@@ -44,10 +44,13 @@ async function call(lab: BoardLab, method: 'GET' | 'POST', path: string, body: R
   return found.endpoint.handle({ query: url.searchParams, params: found.params, body, caller: { holder, local: true } } as never)
 }
 
-/** A boardd with the market module, over a state directory of its own (the one every call in the test then uses). */
-const labAt = (sub: string) => {
+/**
+ * A boardd with the market module, over a state directory of its own (the one every call in the test then uses). Its
+ * `catalog` is the ids this distribution brings: what a configuration naming no module means, as boardd reads it.
+ */
+const labAt = (sub: string, catalog: string[] = []) => {
   state = dir()
-  return new BoardLab({ db: openDatabase(join(state, `${sub}.sqlite`)), stateDir: state, modules: [market] })
+  return new BoardLab({ db: openDatabase(join(state, `${sub}.sqlite`)), stateDir: state, modules: [market], catalog })
 }
 
 /** The state directory the test's lab uses, set by `labAt` and read by the clone and the config writes. */
@@ -132,19 +135,20 @@ describe('the module market on the page', () => {
   })
 
   it('installs and uninstalls a market module through the configuration, and says what it needs', async () => {
-    const lab = labAt('install')
+    const lab = labAt('install', ['system'])
     const repo = marketRepo('installed')
     await call(lab, 'POST', '/api/market/add', { id: 'pub', url: repo })
     await expect(call(lab, 'POST', '/api/market/install', { id: 'probe' }, 'claude:task-1')).rejects.toMatchObject({ code: 'forbidden' })
     await expect(call(lab, 'POST', '/api/market/install', { id: 'nope' })).rejects.toMatchObject({ code: 'not-found' })
     const installed = await call(lab, 'POST', '/api/market/install', { id: 'probe', settings: { key: 'value' } }) as { installed: string, market: string, needs: string[] }
     expect(installed).toMatchObject({ installed: 'probe', market: 'pub', needs: [] })
-    // The configuration boardd reads is the one that changed: the module, with what was given it, and nothing else.
+    // The configuration boardd reads is the one that changed: the module, with what was given it — and, because a
+    // machine with no file before had every module the distribution brings, the distribution's own stay.
     const config = JSON.parse(readFileSync(join(state, 'boardd.json'), 'utf8')) as { modules: Record<string, unknown> }
-    expect(config.modules).toEqual({ probe: { key: 'value' } })
-    expect((await call(lab, 'GET', '/api/market') as MarketState).selected).toEqual(['probe'])
+    expect(config.modules).toEqual({ system: {}, probe: { key: 'value' } })
+    expect((await call(lab, 'GET', '/api/market') as MarketState).selected).toEqual(['system', 'probe'])
     expect(await call(lab, 'POST', '/api/market/uninstall', { id: 'probe' })).toMatchObject({ removed: 'probe' })
-    expect(JSON.parse(readFileSync(join(state, 'boardd.json'), 'utf8')).modules).toEqual({})
+    expect(JSON.parse(readFileSync(join(state, 'boardd.json'), 'utf8')).modules).toEqual({ system: {} })
     await expect(call(lab, 'POST', '/api/market/uninstall', { id: 'probe' })).rejects.toMatchObject({ code: 'not-found' })
   })
 
@@ -161,6 +165,50 @@ describe('the module market on the page', () => {
     writeFileSync(join(state, 'boardd.json'), 'not json')
     await expect(call(lab, 'POST', '/api/market/install', { id: 'probe' })).rejects.toMatchObject({ code: 'invalid' })
     expect(readFileSync(join(state, 'boardd.json'), 'utf8')).toBe('not json')
+  })
+
+  it('reads a configuration that names no module as every module the distribution has, and keeps them on an install', async () => {
+    // boardd's own rule: no `modules` key is every module the distribution brings, and a list of ids is those with
+    // their defaults. Writing only the installed one over either would take the rest away at the next start.
+    const lab = labAt('all', ['system', 'local'])
+    const repo = marketRepo('all-modules')
+    await call(lab, 'POST', '/api/market/add', { id: 'pub', url: repo })
+    writeFileSync(join(state, 'boardd.json'), JSON.stringify({ timing: { syncMs: 5000 } }))
+    expect((await call(lab, 'GET', '/api/market') as MarketState).selected).toEqual(['system', 'local'])
+    await call(lab, 'POST', '/api/market/install', { id: 'probe' })
+    expect(JSON.parse(readFileSync(join(state, 'boardd.json'), 'utf8'))).toMatchObject({ timing: { syncMs: 5000 }, modules: { system: {}, local: {}, probe: {} } })
+    writeFileSync(join(state, 'boardd.json'), JSON.stringify({ modules: ['local'] }))
+    await call(lab, 'POST', '/api/market/install', { id: 'probe', settings: { a: 1 } })
+    expect(JSON.parse(readFileSync(join(state, 'boardd.json'), 'utf8')).modules).toEqual({ local: {}, probe: { a: 1 } })
+    // A file that is not one of the two forms boardd accepts is refused, never rewritten.
+    for (const body of ['[]', '{"modules": null}', '{"modules": ["local", 3]}', '{"modules": {"probe": 3}}']) {
+      writeFileSync(join(state, 'boardd.json'), body)
+      await expect(call(lab, 'POST', '/api/market/install', { id: 'probe' })).rejects.toMatchObject({ code: 'invalid' })
+      expect(readFileSync(join(state, 'boardd.json'), 'utf8')).toBe(body)
+    }
+  })
+
+  it('refuses what boardd would refuse at its next start: its own module, and an id two markets offer', async () => {
+    const lab = labAt('refuse', ['local'])
+    await call(lab, 'POST', '/api/market/add', { id: 'pub', url: marketRepo('refused-pub') })
+    // A market's copy of a distribution id: boardd cannot select it, so the file must not be written with it.
+    mkdirSync(join(state, 'markets', 'pub', 'local'), { recursive: true })
+    writeFileSync(join(state, 'markets', 'pub', 'local', 'module.js'), 'export default { id: "local", title: "l", setup: () => ({}) }')
+    const manifest = JSON.parse(readFileSync(join(state, 'markets', 'pub', 'market.json'), 'utf8')) as { modules: unknown[] }
+    writeFileSync(join(state, 'markets', 'pub', 'market.json'), JSON.stringify({ modules: [...manifest.modules, { id: 'local', title: '本机', tags: [], inject: [], provide: [], entry: 'local/module.js' }] }))
+    await expect(call(lab, 'POST', '/api/market/install', { id: 'local' })).rejects.toMatchObject({ code: 'invalid' })
+    expect(existsSync(join(state, 'boardd.json'))).toBe(false)
+    // Two markets offering one id: boardd cannot tell which copy to run, so neither copy may be written into the file.
+    for (const name of ['one', 'two']) {
+      await call(lab, 'POST', '/api/market/add', { id: name, url: marketRepo(`twice-${name}`) })
+      const copy = join(state, 'markets', name)
+      mkdirSync(join(copy, 'shared'), { recursive: true })
+      writeFileSync(join(copy, 'shared', 'module.js'), 'export default { id: "shared", title: "s", setup: () => ({}) }')
+      writeFileSync(join(copy, 'market.json'), JSON.stringify({ modules: [{ id: 'shared', title: '共享', tags: [], inject: [], provide: [], entry: 'shared/module.js' }] }))
+    }
+    await expect(call(lab, 'POST', '/api/market/install', { id: 'shared' })).rejects.toMatchObject({ code: 'invalid' })
+    await expect(call(lab, 'POST', '/api/market/install', { id: 'shared' })).rejects.toThrow(/有几个市场都提供/)
+    expect(existsSync(join(state, 'boardd.json'))).toBe(false)
   })
 
   it('applies an install and an uninstall itself, so the change is not only in the configuration', async () => {

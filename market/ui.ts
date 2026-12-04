@@ -77,7 +77,7 @@ export const ui: ModuleUi = {
                 actions: installed
                   ? [
                     action(`uninstall-${module.id}`, '卸载', async () => apply(async () => (await call<{ message: string }>('POST', 'api/market/uninstall', { id: module.id })).message, data?.canReload),
-                      { confirm: { title: `卸载 ${module.title}`, body: '从 boardd 的配置里拿掉它，然后让 boardd 按新的配置重新加载：它的页面、设置和命令随之下线。代码和设置都还在市场里，要装回来再点一次就行。', action: '卸载' } }),
+                      { confirm: { title: `卸载 ${module.title}`, body: '从 boardd 的配置里拿掉它，连同它的设置，然后让 boardd 按新的配置重新加载：它的页面和命令随之下线。代码还在市场里，要装回来再点一次就行，设置要重新填。', action: '卸载' } }),
                   ]
                   : [
                     action(`install-${module.id}`, '安装', async () => apply(async () => (await call<{ message: string, missing: string[] }>('POST', 'api/market/install', { id: module.id })).message, data?.canReload),
