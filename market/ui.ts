@@ -20,6 +20,24 @@ let known: Markets | null = null
 const load = async () => { known = await call<Markets>('GET', 'api/market'); return known }
 void load().catch(() => {})
 
+/**
+ * Make a change to which modules boardd loads take effect now: the running boardd keeps what it started with, so a
+ * module installed or taken out is in the configuration and in nothing else until a worker started after it loads. The
+ * page asks for that worker itself (where there is a supervisor); a page that did not would show a change that had not
+ * happened, which is what "I uninstalled it and nothing changed" was.
+ */
+async function apply(change: () => Promise<string>, canReload: boolean | undefined): Promise<string> {
+  const what = await change()
+  await load()
+  if (!canReload) return `${what}。重启 boardd 后生效（它不在 supervisor 下跑，页面不能让它换一个进程）。`
+  try {
+    const out = await call<{ message: string }>('POST', 'api/market/reload', {})
+    return `${what}。${out.message}。新的连接已经按新的配置加载；页面会自己刷新。`
+  } catch (error) {
+    return `${what}。重新加载没成功（${(error as Error).message}）：点下面的「让 boardd 按现在的配置重新加载」再试一次。`
+  }
+}
+
 /** What a module needs and offers, in one line, so a person can see why installing it may bring something else along. */
 const edges = (module: Offered) => [module.inject.length ? `要 ${module.inject.join('、')}` : '', module.provide.length ? `给 ${module.provide.join('、')}` : '', module.version ? module.version : ''].filter(Boolean).join(' · ')
 
@@ -33,7 +51,7 @@ export const ui: ModuleUi = {
     const chosen = new Set(data?.selected ?? [])
     const body: Element[] = [
       text('模块市场是放模块的地方：一个 git 仓库，里面每个目录是一个模块包。加了市场不等于装了它里面的模块；装了的模块写进 boardd 的配置，重启后由 boardd 加载。'),
-      ...(data ? [] : [text('读取中…')]),
+      ...(data ? [] : [text('读取中…'), { kind: 'actions' as const, actions: [action('reload-now', '重新读取', async () => { await load(); return '读了模块市场' })] }]),
       ...(data?.problems ?? []).map(problem => notice(problem)),
     ]
 
@@ -58,16 +76,12 @@ export const ui: ModuleUi = {
                   : { tone: 'neutral' as const, text: '没装' },
                 actions: installed
                   ? [
-                    action(`uninstall-${module.id}`, '卸载', async () => {
-                      const out = await call<{ message: string }>('POST', 'api/market/uninstall', { id: module.id })
-                      await load(); return out.message
-                    }, { confirm: { title: `卸载 ${module.title}`, body: '从 boardd 的配置里拿掉它：代码和设置都还在市场里，要装回来再点一次就行。', action: '卸载' } }),
+                    action(`uninstall-${module.id}`, '卸载', async () => apply(async () => (await call<{ message: string }>('POST', 'api/market/uninstall', { id: module.id })).message, data?.canReload),
+                      { confirm: { title: `卸载 ${module.title}`, body: '从 boardd 的配置里拿掉它，然后让 boardd 按新的配置重新加载：它的页面、设置和命令随之下线。代码和设置都还在市场里，要装回来再点一次就行。', action: '卸载' } }),
                   ]
                   : [
-                    action(`install-${module.id}`, '安装', async () => {
-                      const out = await call<{ message: string, missing: string[] }>('POST', 'api/market/install', { id: module.id })
-                      await load(); return out.message
-                    }, { intent: 'primary' }),
+                    action(`install-${module.id}`, '安装', async () => apply(async () => (await call<{ message: string, missing: string[] }>('POST', 'api/market/install', { id: module.id })).message, data?.canReload),
+                      { intent: 'primary' }),
                   ],
               }
             }),
@@ -76,13 +90,16 @@ export const ui: ModuleUi = {
             kind: 'actions',
             actions: [
               action(`update-${market.id}`, '拉取新版本', async () => {
-                const out = await call<{ message: string }>('POST', 'api/market/update', { id: market.id })
-                await load(); return out.message
+                const out = await call<{ message: string, restart: boolean }>('POST', 'api/market/update', { id: market.id })
+                await load()
+                // Nothing new: no worker to change (a reload of an unchanged market would only drop connections).
+                if (!out.restart) return out.message
+                return apply(async () => out.message, data?.canReload)
               }),
               action(`remove-${market.id}`, '删掉这个市场', async () => {
                 const out = await call<{ message: string }>('POST', 'api/market/remove', { id: market.id, yes: true })
-                await load(); return out.message
-              }, { intent: 'danger', confirm: { title: `删掉市场 ${market.id}`, body: '它在本机的复制品一起删掉；配置里从它装的模块下次启动就没了（现在正在跑的这次不受影响）。', action: '删掉' } }),
+                return apply(async () => out.message, data?.canReload)
+              }, { intent: 'danger', confirm: { title: `删掉市场 ${market.id}`, body: '它在本机的复制品一起删掉，然后让 boardd 按新的配置重新加载：配置里从它装的模块随之下线（正在刷的机不会被打断）。', action: '删掉' } }),
             ],
           },
         ],
@@ -100,7 +117,10 @@ export const ui: ModuleUi = {
       note: '市场里的代码在 boardd 进程里跑，权限和 boardd 一样：只加你信得过的市场。私有市场用 ssh 地址，靠这台机器自己的密钥。',
       submit: action('add-market', '加市场', async input => {
         const out = await call<{ message: string }>('POST', 'api/market/add', { id: String(input.id).trim(), url: String(input.url).trim(), branch: String(input.branch ?? '').trim() || undefined })
-        await load(); return out.message
+        await load()
+        // A market is a shop: its modules are only imported once the configuration selects them, so a new worker is not
+        // needed yet — installing one of them (which applies itself) is.
+        return `${out.message}。它的模块在下面，装一个就会生效。`
       }, { intent: 'primary' }),
     })
 

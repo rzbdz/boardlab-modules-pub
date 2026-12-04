@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { market, type MarketState } from './index.ts'
+import { ui } from './ui.ts'
 
 const dirs: string[] = []
 /** A directory this test owns, removed after it. */
@@ -160,6 +161,51 @@ describe('the module market on the page', () => {
     writeFileSync(join(state, 'boardd.json'), 'not json')
     await expect(call(lab, 'POST', '/api/market/install', { id: 'probe' })).rejects.toMatchObject({ code: 'invalid' })
     expect(readFileSync(join(state, 'boardd.json'), 'utf8')).toBe('not json')
+  })
+
+  it('applies an install and an uninstall itself, so the change is not only in the configuration', async () => {
+    const lab = labAt('apply')
+    const repo = marketRepo('applied')
+    await call(lab, 'POST', '/api/market/add', { id: 'pub', url: repo })
+    const asked: string[] = []
+    lab.reloader = why => { asked.push(why) }
+    // The page's own operation: the same endpoints a person's click reaches, then the worker that loads them.
+    // The view draws what its last read holds: that read is the page's own `call` (through fetch), so the test answers
+    // it here from the lab — the same shape a browser gets.
+    const answer = async (method: 'GET' | 'POST', path: string, body?: unknown) => {
+      const url = new URL(path, 'http://boardd')
+      const found = lab.api.match(method, url.pathname)
+      if (!found) throw new Error(`no ${method} ${url.pathname}`)
+      return found.endpoint.handle({ query: url.searchParams, params: found.params, body: body ?? {}, caller: { holder: 'user:dana', local: true } } as never)
+    }
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const method = (init?.method ?? 'GET') as 'GET' | 'POST'
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      return new Response(JSON.stringify(await answer(method, new URL(url, 'http://boardd').pathname, body)), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    const offered = (running: string[]) => (ui.views({ modules: running.map(id => ({ id, title: id })), boards: [] } as never, {})[0]!.body.flatMap(element => element.kind === 'group' ? element.body : [element]).find(element => element.kind === 'list') as { items: Array<{ actions?: Array<{ id: string, run?: (input: Record<string, unknown>) => Promise<{ message: string }> }> }> }).items[0]!.actions!
+    // The page's `call` reads the acting user from storage: a browser has it, a Node test has to be given one.
+    Object.assign(globalThis, { localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} } })
+    // The module's first read is the page's own (a module-level `load`); here it starts before this test's fetch is in
+    // place, so the tab's own 重新读取 reads it now.
+    const first = ui.views({ modules: [], boards: [] } as never, {})[0]!.body
+    const reread = (first.find(element => element.kind === 'actions') as unknown as { actions: Array<{ id: string, run: () => Promise<unknown> }> }).actions.find(op => op.id === 'reload-now')!
+    await reread.run()
+    const install = offered([]).find(op => op.id === 'install-probe')!
+    const installed = await install.run!({})
+    expect(installed.message).toContain('装了 probe')
+    expect(installed.message).toContain('boardd')
+    expect(JSON.parse(readFileSync(join(state, 'boardd.json'), 'utf8')).modules).toEqual({ probe: {} })
+    // The page asked for a new worker, which is what makes the install real; without it boardd keeps what it started with.
+    expect(asked).toHaveLength(1)
+    await call(lab, 'GET', '/api/market')
+    const uninstall = offered(['probe']).find(op => op.id === 'uninstall-probe')!
+    expect((await uninstall.run!({})).message).toContain('卸了 probe')
+    expect(JSON.parse(readFileSync(join(state, 'boardd.json'), 'utf8')).modules).toEqual({})
+    expect(asked).toHaveLength(2)
+    globalThis.fetch = realFetch
   })
 
   it('reloads only where boardd has a supervisor, and only for a person', async () => {
