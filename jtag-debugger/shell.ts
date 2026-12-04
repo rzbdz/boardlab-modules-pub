@@ -1,0 +1,224 @@
+/**
+ * The debugger's gdb shell: the ssh, the tmux session on the machine the shell runs on, the OpenOCD TCL client, and the
+ * small pieces those are built from (the shell command gdb is started with, keys for `tmux send-keys`, the targets
+ * table). The module's entry (`index.ts`) sets it up; nothing here holds module state.
+ */
+import { execFile, type ChildProcess } from 'node:child_process'
+import { chmodSync, mkdirSync } from 'node:fs'
+import { BoardError } from 'boardlab'
+import type { HostSetting } from './index.ts'
+
+export const DEFAULT_TIMEOUT = 12_000
+export const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`
+/** gdb's own words, without the terminal's escape sequences. */
+export const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '')
+
+/** One host's gdb: the ssh running `tmux attach`, its screen, and everyone watching or typing. */
+export interface Shell {
+  host: HostSetting
+  child: ChildProcess
+  /** What the screen printed, decoded (a chunk boundary never splits a character in two). */
+  outputs: Set<(text: string) => void>
+  ended: Set<(why: string) => void>
+  rows: number
+  cols: number
+  /** How many times an attach that ended at once has been retried, and whether it ever stayed up. */
+  retries: number
+  lived: boolean
+  /** Set when this attach is dropped on purpose (a new one for the same debugger replaces it). */
+  detaching?: boolean
+  /** gdb has lost its target (`Remote communication error` …) and has not come back since: offer 「重开 gdb」. */
+  lost?: boolean
+  /**
+   * How many streams are watching this screen. The ssh is shared by every page: while one is still open it is not
+   * killed and replaced (that closes the other page's view of the session), and when the last one closes it is.
+   */
+  viewers: number
+}
+
+/** A small python client for OpenOCD's TCL port: `\x1a` ends a command and each reply. */
+function tclScript(address: string, command: string): string {
+  // `[addr]:port` (an IPv6 literal) and `host:port`; a value without a colon is a bare port on loopback.
+  const found = /^(\[[0-9A-Fa-f:.]+\]|[^\s:[\]/]*):(\d+)$/.exec(address)
+  const host = found ? (found[1]!.replace(/^\[(.*)\]$/, '$1')) : '127.0.0.1'
+  const port = found ? Number(found[2]) : Number(address)
+  return [
+    'import socket,sys',
+    `s=socket.create_connection((${JSON.stringify(host)}, ${port}),timeout=6)`,
+    `s.sendall(${JSON.stringify(command)}.encode()+b'\\x1a')`,
+    'buf=b""',
+    'while True:',
+    '    d=s.recv(65536)',
+    '    if not d: break',
+    '    buf+=d',
+    '    if b"\\x1a" in buf: break',
+    's.close()',
+    'sys.stdout.write(buf.decode("utf-8","replace").replace("\\x1a",""))',
+  ].join('\n')
+}
+
+export const SSH = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=8']
+
+/**
+ * A connection reused across commands to the same machine, when the module was given a place for its sockets
+ * (`ctx.stateDir`): every page draw otherwise pays a fresh ssh handshake — a few hundred milliseconds each, and the
+ * debuggers endpoint runs several — while the poll runs every few seconds. `%C` is ssh's hash of the destination, so
+ * different hosts never share one. `ControlPersist` keeps it open between draws; ssh drops it by itself if it goes
+ * stale, and the next command makes a new one.
+ */
+let control: string[] = []
+export function useControl(dir: string) {
+  // The directory is this user's own (0700, under boardd's state): an ssh master's socket must not sit where others
+  // can reach it, and it must not be a path `/tmp`-style sharing refuses.
+  if (dir) { try { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700) } catch { /* boardd will say so on the first command */ } }
+  control = dir ? ['-o', 'ControlMaster=auto', '-o', `ControlPath=${dir.replace(/%/g, '%%')}/%C`, '-o', 'ControlPersist=120'] : []
+}
+
+/** Run something on a machine over ssh, its stdout back. */
+function sshTo(where: string, command: string, timeoutMs = DEFAULT_TIMEOUT): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('ssh', [...SSH, ...control, where, command], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) return reject(new BoardError('hardware', `${where}：${stderr.trim() || (error as Error).message}`))
+      resolve(stdout)
+    })
+  })
+}
+
+/** Run something on the board host over ssh. */
+export function sshRun(host: HostSetting, command: string, timeoutMs = DEFAULT_TIMEOUT): Promise<string> {
+  return sshTo(host.ssh, command, timeoutMs)
+}
+
+/**
+ * The machine a debugger's gdb shell runs on: the board host unless the settings name another (`shellOn`), the one
+ * that has the kernel's symbols and source.
+ */
+export const shellHost = (host: HostSetting) => host.shellOn ?? host.ssh
+
+/** Run something on the machine the shell runs on. */
+export const shellRun = (host: HostSetting, command: string, timeoutMs = DEFAULT_TIMEOUT) => sshTo(shellHost(host), command, timeoutMs)
+
+/** One TCL command on the host's OpenOCD, its reply with the framing removed. */
+export const tcl = (host: HostSetting, command: string, timeoutMs = DEFAULT_TIMEOUT) =>
+  sshRun(host, `python3 -c ${quote(tclScript(host.tcl, command))}`, timeoutMs + 4000)
+
+export interface Target { name: string, state: string }
+
+/** `targets`' table as names and states. */
+export function parseTargets(text: string): Target[] {
+  return text.split('\n').flatMap(line => {
+    const found = line.match(/^\s*\d+\*?\s+(\S+)\s+\S+\s+\S+\s+\S+\s+(\S+)/)
+    return found ? [{ name: found[1]!, state: found[2]! }] : []
+  })
+}
+
+export interface Snapshot {
+  host: string
+  /** The first read for this host has not come back yet: the lists are empty because they are not known, not because
+   *  the target has none. */
+  reading?: boolean
+  reachable: boolean
+  reason?: string | null
+  targets: Target[]
+  registers: Array<{ label: string, value: string }>
+  at: string
+}
+
+/**
+ * What a host's debugger is doing now: its targets and, while one is stopped, that target's registers. The first
+ * *halted* target is the one read — on a board with sixteen harts the lowest-numbered one is often running while another
+ * is stopped, and a stopped hart is what a person asked to look at.
+ */
+export async function snapshot(host: HostSetting): Promise<Snapshot> {
+  const at = new Date().toISOString()
+  try {
+    const targets = parseTargets(await tcl(host, 'targets'))
+    if (!targets.length) return { host: host.id, reachable: true, targets, registers: [], at }
+    const stopped = targets.find(target => target.state === 'halted')
+    const registers: Array<{ label: string, value: string }> = []
+    if (stopped) {
+      for (const line of (await tcl(host, `targets ${stopped.name}\nreg pc\nreg sp\nreg ra\nmcause\nmstatus`)).split('\n')) {
+        const found = line.match(/^(\S+(?: \(\/\d+\))?):\s+(0x[0-9a-f]+|\d+)/)
+        if (found) registers.push({ label: found[1]!, value: found[2]! })
+      }
+    }
+    return { host: host.id, reachable: true, targets, registers, at }
+  } catch (error) {
+    return { host: host.id, reachable: false, reason: (error as Error).message, targets: [], registers: [], at }
+  }
+}
+
+/**
+ * The gdb the shell's tmux session runs: attach to OpenOCD, pick the target, hand over the terminal.
+ *
+ * When the shell is on another machine than the probe, gdb reaches the probe's GDB server through a **remote pipe**
+ * (`target remote | ssh -W 127.0.0.1 <port> <board host>`): RSP travels inside ssh, nothing listens beyond loopback,
+ * and OpenOCD still sees one GDB client. `set width 0` (unlimited) keeps a long command's echo on one line, which is
+ * what lets a reply be read back from the pane.
+ */
+export function shellCommand(host: HostSetting): string {
+  const port = host.gdb.slice(host.gdb.lastIndexOf(':') + 1)
+  const gdb = host.gdbBin ?? 'gdb-multiarch'
+  const select = host.target ? ` -ex ${quote(`thread ${host.target}`)}` : ''
+  const remote = host.shellOn
+    ? `target remote | ${(host.relay ?? `ssh -o BatchMode=yes -o ConnectTimeout=8 -W 127.0.0.1:{port} ${host.ssh}`).replaceAll('{port}', port)}`
+    : `target remote 127.0.0.1:${port}`
+  return `${gdb} -q -nx -ex ${quote('set pagination off')} -ex ${quote('set confirm off')} -ex ${quote('set width 0')} ` +
+    `-ex ${quote(`set architecture ${host.arch ?? 'riscv:rv64'}`)} -ex ${quote(remote)}${select}`
+}
+
+/**
+ * A burst of keys for `tmux send-keys`: plain text goes literally, a control byte goes as the key name tmux knows
+ * (`\x03` -> `C-c`). Without this, Ctrl-C is written as a raw byte and tmux does not treat it as the interrupt key.
+ */
+export function sendKeys(session: string, data: string): string {
+  const names: Record<number, string> = { 3: 'C-c', 4: 'C-d', 26: 'C-z', 27: 'Escape', 9: 'Tab', 13: 'Enter', 10: 'Enter', 127: 'BSpace' }
+  const out = `tmux -L ${TMUX_DIR} send-keys -t ${session}`
+  let literal = ''
+  const parts: string[] = []
+  const flush = () => { if (literal) { parts.push(`-l ${quote(literal)}`); literal = '' } }
+  for (const char of data) {
+    const code = char.charCodeAt(0)
+    if (code < 32 || code === 127) { flush(); parts.push(names[code] ?? `-l ${quote(char)}`) }
+    else literal += char
+  }
+  flush()
+  return `${out} ${parts.join(' ')}`
+}
+
+/**
+ * The tmux server this module uses, on the machine the shell runs on: a directory of its own (`-L`), never the default
+ * server a person's own sessions live on. Killing or listing this module's sessions must not touch anyone else's.
+ */
+export const TMUX_DIR = 'boardlab-jtag'
+
+/**
+ * The tmux session that holds a debugger's gdb: named for the debugger **and the machine its gdb runs on**, because two
+ * machines' tmux servers are different worlds — moving `shellOn` from the board host to a build server must not make the
+ * page attach to an empty session of the same name left on the other one. No `.` in a name: tmux reads `a.b` as window
+ * `.` pane, and an address in the name made every `-t` fail with "can't find window".
+ */
+export const SESSION = (host: HostSetting) =>
+  `boardlab-jtag-${host.id.replace(/[^A-Za-z0-9_-]/g, '-')}-${shellHost(host).replace(/[^A-Za-z0-9_-]/g, '-')}`
+
+/** The name the sessions had before `shellOn`: killed on both machines so its gdb stops holding the probe. */
+export const LEGACY = (host: HostSetting) => `boardlab-jtag-${host.id.replace(/[^A-Za-z0-9_-]/g, '-')}`
+
+/**
+ * What gdb's line for one command in the pane says: the reply is between the echoed command and the prompt after it. The
+ * last line that carries the echo is the one to read after; every line after it up to a bare `(gdb)` is the answer.
+ * gdb is started with `set width 0`, so its echo is never wrapped.
+ */
+export function replyOf(screen: string, command: string): string {
+  const lines = screen.split('\n')
+  const wanted = command.split('\n')[0]!.trim()
+  let first = -1
+  for (let at = 0; at < lines.length; at++) if (lines[at]!.trimEnd().endsWith(wanted)) first = at
+  if (first < 0) return lines.slice(-6).join('\n').trim()
+  const reply: string[] = []
+  for (let at = first + 1; at < lines.length; at++) {
+    if (/^\(gdb\)\s*$/.test(lines[at]!.trim())) break
+    reply.push(lines[at]!)
+  }
+  return reply.join('\n').trim()
+}

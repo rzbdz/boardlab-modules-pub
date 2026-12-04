@@ -9,7 +9,7 @@
  */
 import { call, custom, text, type ModuleUi, type PageState, type Values, type ViewContext, type View } from 'boardlab/ui'
 
-interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'idle' }
+interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'starting' | 'idle' }
 interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
 
 let debuggers: Debugger[] = []
@@ -156,7 +156,10 @@ export const ui: ModuleUi = {
     begin()
     const boards = (state?.boards ?? []).map(board => board.name)
     const here = context?.board
-    const attached = debuggers.find(item => item.attached)
+    // The debugger this page's board is wired to is the one its window carries — a second debugger attached elsewhere
+    // must not put its Shell (and its 重开, which stops OpenOCD) in front of this board. With no board page, or none
+    // wired here, the first attached one is still offered.
+    const attached = debuggers.find(item => item.attached && here && item.attached === here) ?? debuggers.find(item => item.attached)
     // The manager always lists every debugger (what it is attached to, by whom); when one is attached, the window
     // additionally carries its shared GDB shell below.
     const body = manager(boards, here)

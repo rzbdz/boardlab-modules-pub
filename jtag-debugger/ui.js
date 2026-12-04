@@ -154,7 +154,7 @@ var ui = {
     begin();
     const boards = (state?.boards ?? []).map((board) => board.name);
     const here = context?.board;
-    const attached = debuggers.find((item) => item.attached);
+    const attached = debuggers.find((item) => item.attached && here && item.attached === here) ?? debuggers.find((item) => item.attached);
     const body = manager(boards, here);
     const title = "\u8C03\u8BD5\u5668";
     const toolbar = attached ? [{

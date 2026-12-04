@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { module as jtagDebugger, parseTargets, readHosts, sendKeys, shellCommand, sshRun, useControl } from './index.ts'
+import { replyOf } from './shell.ts'
 import * as jtagModule from './index.ts'
 
 const dirs: string[] = []
@@ -182,6 +183,20 @@ describe('the settings', () => {
     expect(said.join('\n')).toContain('第 2 个 hosts 项没有 id')
     expect(said.join('\n')).toContain('第 3 个 hosts 项没有 id、ssh')
   })
+
+  it('leaves out a duplicate id, and a port that is not host:port', () => {
+    const said: string[] = []
+    const hosts = readHosts({ hosts: [] }, { hosts: [
+      { id: 'k3-75', ssh: 'root@a', tcl: '127.0.0.1:16663', gdb: '127.0.0.1:3340' },
+      { id: 'k3-75', ssh: 'root@b' },
+      { id: 'k3-76', ssh: 'root@c', tcl: 'nonsense', gdb: '127.0.0.1:3341' },
+      { id: 'k3-77', ssh: 'root@d', tcl: '[::1]:16663', gdb: '127.0.0.1:3342' },
+    ] }, line => said.push(line))
+    // One id is one debugger; a port nothing can connect to is not a debugger either; an IPv6 literal is one.
+    expect(hosts.map(host => host.id)).toEqual(['k3-75', 'k3-77'])
+    expect(said.join('\n')).toContain('第 2 个 hosts 项的 id k3-75 和前面重复')
+    expect(said.join('\n')).toContain('第 3 个 hosts 项的 tcl 不是 host:port')
+  })
 })
 
 describe('a debugger is a resource, not a slot', () => {
@@ -341,5 +356,63 @@ describe('which machine the shell runs on', () => {
     expect(tmuxLines.filter(line => line.includes('new-session')).every(line => destination(line) === 'pan@build')).toBe(true)
     // The board host is still the one asked for the target state (`targets` over its TCL port): the split is real.
     expect(lines.some(line => destination(line) === 'root@board-host' && line.includes('python3'))).toBe(true)
+  })
+})
+
+describe('reading back what gdb printed', () => {
+  it('takes the lines between the echo of the command and the prompt after it', () => {
+    const screen = ['(gdb) p/x $pc', '$1 = 0xffffffff80e56de8', '(gdb) ', ''].join('\n')
+    expect(replyOf(screen, 'p/x $pc')).toBe('$1 = 0xffffffff80e56de8')
+    // Old commands stay in the pane's scrollback: the last echo is the one this command wrote.
+    const twice = ['(gdb) p/x $pc', '$1 = 0x1', '(gdb) p/x $pc', '$2 = 0x2', '(gdb) '].join('\n')
+    expect(replyOf(twice, 'p/x $pc')).toBe('$2 = 0x2')
+  })
+
+  it('falls back to the tail of the pane when the command is not on it at all', () => {
+    expect(replyOf('first\nsecond\nthird', 'something else')).toBe('first\nsecond\nthird')
+  })
+})
+
+describe('the snapshot', () => {
+  it('reads the first *halted* hart, not the lowest-numbered one', async () => {
+    // On a K3 the lowest-numbered hart is often running while another is stopped: the stopped one is what a person asked
+    // to see, and reporting no registers because hart 0 runs hides it.
+    const script = join(fake.dir, 'ssh')
+    const original = readFileSync(script, 'utf8')
+    writeFileSync(script, [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> '${fake.dir}/calls.log'`,
+      'case "$*" in',
+      '  *python3*${STOPPED}*) printf "pc: 0x80001234\\n" ;;',
+      '  *python3*) printf "    TargetName         Type       Endian TapName            State       \\n--  ------------------ ---------- ------ ---------------- ------------\\n 0  k3.x100.0          riscv      little k3.cpu             running\\n 5  k3.a100.1          riscv      little k3.cpu             halted\\n" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n').replace('${STOPPED}', 'k3.a100.1'))
+    try {
+      const made = lab('snapshot-halted', [SSH])
+      const snap = await call(made, 'GET', '/api/jtag/snapshot?debugger=k3-75')
+      expect(snap.targets).toHaveLength(2)
+      expect(snap.registers.map((entry: { label: string }) => entry.label)).toContain('pc')
+      // The TCL command asked for the stopped hart's registers, not hart 0's.
+      expect(fake.log().some(line => line.includes('k3.a100.1') && line.includes('reg pc'))).toBe(true)
+    } finally { writeFileSync(script, original) }
+  })
+})
+
+describe('attaching', () => {
+  it('takes a board by a slot reference, as lock and console do, and stores its name', async () => {
+    const made = lab('attach-slot')
+    // Slot 1 is board-1 in this lab.
+    const done = await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'slot:1', purpose: 't' })
+    expect(done.attachment.board).toBe('board-1')
+    expect((await call(made, 'GET', '/api/jtag/debuggers')).debuggers[0].attached).toBe('board-1')
+  })
+
+  it('says an attached debugger whose shell nobody opened is starting, not live', async () => {
+    const made = lab('gdb-status', [SSH])
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
+    const debuggerOf = (await call(made, 'GET', '/api/jtag/debuggers')).debuggers[0]
+    // No page has opened the Shell tab: no screen is there to be `lost`, and none to be `live` either.
+    expect(debuggerOf.gdb).toBe('starting')
   })
 })

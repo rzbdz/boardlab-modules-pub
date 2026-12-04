@@ -110,6 +110,33 @@ describe('an attached debugger', () => {
   })
 })
 
+describe('two debuggers, two boards', () => {
+  it('opens the one wired to *this* board, so its 重开 does not reset the other board', async () => {
+    const { view } = await draw({
+      debuggers: [
+        { id: 'k3-75', title: 'A', ssh: 'root@a', state: 'attached', attached: 'board-1', holder: 'u', shell: true, gdb: 'live' },
+        { id: 'k3-76', title: 'B', ssh: 'root@b', state: 'attached', attached: 'board-2', holder: 'u', shell: true, gdb: 'live' },
+      ],
+      snapshots: [],
+    }, 'board-2')
+    // The Shell tab and the 重开 in the title bar are board-2's debugger.
+    expect(panelOf(view).data.terminal).toMatchObject({ api: 'api/jtag/shell', id: 'k3-76' })
+    const toolbar = panelOf(view).data.toolbar as Element[]
+    expect((toolbar[0] as any).actions[0].id).toBe('restart-bar')
+  })
+
+  it('falls back to the first attached one with no board page in hand', async () => {
+    const { view } = await draw({
+      debuggers: [
+        { id: 'k3-75', title: 'A', ssh: 'root@a', state: 'attached', attached: 'board-1', holder: 'u', shell: true, gdb: 'live' },
+        { id: 'k3-76', title: 'B', ssh: 'root@b', state: 'idle', attached: null, holder: null, shell: false, gdb: 'idle' },
+      ],
+      snapshots: [],
+    })
+    expect(panelOf(view).data.terminal).toMatchObject({ id: 'k3-75' })
+  })
+})
+
 describe('the snapshot', () => {
   it('shows the registers while halted, and the many targets behind one summary line', async () => {
     const { view } = await draw(debuggerAnswer())

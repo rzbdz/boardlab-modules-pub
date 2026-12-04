@@ -20,7 +20,7 @@ const jtag: RemoteCommand = {
   name: 'jtag', noBoard: true,
   usage: [
     'jtag list\t调试器、接在哪块板、有没有在跑的 gdb',
-    'jtag attach <debugger> <board>\t标记接上（不占板子的锁）',
+    'jtag attach <debugger> <board>\t标记接上（不占板子的锁；board 可以是槽位）',
     'jtag detach <debugger>\t拔下',
     'jtag regs <debugger>\t目标与寄存器',
     'jtag send <debugger> <gdb 命令…>\t发一句 gdb 命令，返回输出',
@@ -42,7 +42,8 @@ const jtag: RemoteCommand = {
       out(debuggers, () => {
         if (!debuggers.length) return console.log('还没有调试器：在 boardd.json 里给 jtag-debugger 配 hosts')
         for (const item of debuggers) {
-          console.log(`${item.id}  ${item.attached ? `接在 ${item.attached}` : '未接'}${item.holder ? `（${item.holder} 标的）` : ''}${item.shell ? '  gdb 在跑' : ''}  ${item.title}`)
+          const gdb = item.attached ? (item.shell ? '  gdb 在跑' : '') : ''
+          console.log(`${item.id}  ${item.attached ? `接在 ${item.attached}` : '未接'}${item.holder ? `（${item.holder} 标的）` : ''}${gdb}  ${item.title}`)
         }
       })
       return
@@ -59,8 +60,8 @@ const jtag: RemoteCommand = {
     if (what === 'detach') {
       const [, id] = args
       if (!id) throw new Error('用法：boardlab jtag detach <debugger>')
-      await call('POST', '/api/jtag/detach', { debugger: id })
-      console.log(`${id} 已拔下`)
+      const done = await call<{ detached: Debugger | null }>('POST', '/api/jtag/detach', { debugger: id })
+      console.log(done.detached ? `${id} 已拔下` : `${id} 本来就没接在板子上`)
       return
     }
 
@@ -91,7 +92,7 @@ const jtag: RemoteCommand = {
       const [, id] = args
       if (!id) throw new Error('用法：boardlab jtag reset <debugger>')
       const done = await call<{ ok: boolean, openocd: boolean, note?: string }>('POST', '/api/jtag/shell/reset', { debugger: id })
-      console.log(`${id}：${done.openocd ? 'OpenOCD 与 gdb 都已重开' : 'gdb 已重开（没配 OpenOCD 启动命令，OpenOCD 没动）'}${done.note ? `；${done.note}` : ''}`)
+      console.log(done.openocd ? `${id}：OpenOCD 与 gdb 都已重开` : `${id}：${done.note || 'gdb 已重开，OpenOCD 没动'}`)
       return
     }
 
