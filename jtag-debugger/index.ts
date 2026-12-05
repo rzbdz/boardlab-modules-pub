@@ -137,14 +137,20 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         .map(row => ({ debuggerId: String(row.debugger), board: String(row.board), holder: String(row.holder), since: String(row.since) }))
       const attachmentOf = (id: string) => attachments().find(item => item.debuggerId === id) ?? null
       /**
-       * The attachment an action on this debugger's shell runs under, and the caller's right to run it: the board's lock,
-       * held by them (a token proves it; a person is matched by name) or stepped into. Reading a shell needs no lock;
-       * a command, a keystroke and a restart do — they halt cores, change registers and stop OpenOCD.
+       * The attachment an action on this debugger's shell runs under, and the caller's right to run it. A person at the
+       * bench drives the debugger directly — a probe is a fixture, like a scope's probe, and whoever is standing at it
+       * is the person looking at the board (typing into gdb can halt cores, which is exactly what they came for). An
+       * agent shares the bench with everyone else and proves the board's lock: a token, or its holder stepped in.
+       * Reading a shell needs no lock either way.
        */
-      const acting = (host: HostSetting, caller: { holder: string }, token?: unknown) => {
+      const attachedTo = (host: HostSetting) => {
         const attachment = attachmentOf(host.id)
         if (!attachment) throw new BoardError('conflict', `${host.id} 没有接在板子上：先标记接上`)
-        lab.locks.authorize(attachment.board, { holder: caller.holder, token: typeof token === 'string' ? token : null })
+        return attachment
+      }
+      const acting = (host: HostSetting, caller: { holder: string }, token?: unknown) => {
+        const attachment = attachedTo(host)
+        if (!isHuman(caller.holder)) lab.locks.authorize(attachment.board, { holder: caller.holder, token: typeof token === 'string' ? token : null })
         return attachment
       }
 
@@ -189,11 +195,17 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         }
         try { await sshRun(host, `nohup ${host.openocd} > ${quote(log)} 2>&1 &`) }
         catch (error) { return { restarted: false, why: `OpenOCD 没有起来：${(error as Error).message}（看 ${log}）` } }
-        // Starting OpenOCD examines the whole tap chain, which takes seconds.
+        // Starting OpenOCD examines the whole tap chain, which takes seconds. A process that dies while starting (a probe
+        // that is not there, a config error) is said so, with the tail of its own log, instead of being waited out.
         const deadline = Date.now() + 40_000
         while (Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 1000))
           if (await listening()) return { restarted: true, why: '' }
+          const alive = (await sshRun(host, `ss -ltnp 2>/dev/null | grep -q ':${port} ' && echo yes; pgrep -f ${quote(host.openocd)} >/dev/null && echo run`, 8000).catch(() => '')).trim()
+          if (!alive.includes('run')) {
+            const tail = (await sshRun(host, `tail -n 12 ${quote(log)} 2>/dev/null || true`, 8000).catch(() => '')).trim()
+            return { restarted: false, why: `OpenOCD 起来后立刻退出了：${tail.split('\n').slice(-3).join(' / ') || '日志里没有原因'}（看 ${log}）` }
+          }
         }
         return { restarted: false, why: `OpenOCD 起了，但 ${port} 端口 40 秒内没有开始监听（看 ${log}）` }
       }
@@ -338,7 +350,22 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       }
       const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-      // ---- attach / detach: a wiring record, no lock ----
+      /**
+       * OpenOCD's own log, as lines for the page: read from the file OpenOCD's output is redirected to on the board host
+       * (the configured `openocdLog`, or the same default a restart uses). Read-only — nothing is typed into it, so no
+       * pty or tmux is involved. A page gets the tail it has not seen yet, then polls the file's growth; a restart of
+       * OpenOCD (a shorter file, or one starting over) replays it from the top.
+       */
+      const logFile = (host: HostSetting) => host.openocdLog ?? '/tmp/boardlab-openocd.log'
+      const logTail = async (host: HostSetting, last: number) => {
+        const file = quote(logFile(host))
+        const size = Number((await sshRun(host, `stat -c %s ${file} 2>/dev/null || echo 0`, 8000).catch(() => '0')).trim()) || 0
+        // Started over (a restart truncates it): read from the beginning again, and say so rather than dropping the gap.
+        const from = size < last ? 0 : last
+        const text = size > from ? await sshRun(host, `tail -c +${from + 1} ${file} 2>/dev/null || true`, 15_000).catch(() => '') : ''
+        return { size, text, reset: from === 0 && last > 0 }
+      }
+
       const attach = async (debuggerId: string, boardRef: string, purpose: string, caller: { holder: string }) => {
         const host = find(debuggerId)
         // A slot (`slot:3`, `host/s3`, `lab/host/s3`) names a board as it does for lock, console and flash: resolved
@@ -360,8 +387,8 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         const host = find(debuggerId)
         const attachment = attachmentOf(debuggerId)
         if (!attachment) return null
-        // Killing someone's gdb is acting on their work: a person at the bench may, an agent only if it marked the
-        // wiring or holds the board's lock.
+        // A person at the bench may pull it (the probe is theirs to move); an agent only if it marked the wiring or
+        // holds the board's lock.
         const held = lab.locks.held(attachment.board)
         if (!isHuman(caller.holder) && caller.holder !== attachment.holder && caller.holder !== held?.holder) {
           throw new BoardError('locked', `${debuggerId} 是 ${attachment.holder} 接上的（${attachment.board}）：要拔下，先拿到这块板子的锁`)
@@ -535,6 +562,44 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
           },
         },
         {
+          method: 'GET', path: '/api/jtag/openocd/log',
+          about: 'OpenOCD 自己的日志（?debugger=，事件流）：只读，按行推给页面（OpenOCD 报的错只有它有）',
+          handle: ({ query }) => {
+            const host = find(String(query.get('debugger') ?? ''))
+            return new EventStream(async (emit, end, signal) => {
+              let seen = 0
+              let pending = ''
+              const file = logFile(host)
+              const say = (text: string) => {
+                pending += text.replace(/\r\n/g, '\n')
+                const lines = pending.split('\n')
+                pending = lines.pop() ?? ''
+                for (const line of lines) emit('line', line)
+              }
+              // The last few hundred lines say where OpenOCD stands; then only what is new.
+              const head = await sshRun(host, `tail -n 300 ${quote(file)} 2>/dev/null || true`, 15_000).catch(() => '')
+              if (signal.aborted) return
+              seen = head ? (Number((await sshRun(host, `stat -c %s ${quote(file)} 2>/dev/null || echo 0`, 8000).catch(() => '0')).trim()) || 0) : 0
+              if (head) say(head.endsWith('\n') ? head : `${head}\n`)
+              emit('where', { file })
+              if (!head) emit('line', `（${file} 还是空的：OpenOCD 没有起，或者它的输出没有重定向到这个文件）`)
+              let missing = !head
+              while (!signal.aborted) {
+                await new Promise(resolve => setTimeout(resolve, 2500))
+                if (signal.aborted) break
+                const next = await logTail(host, seen).catch(() => null)
+                if (!next) continue
+                if (next.reset) { emit('line', `—— ${file} 被重写了（OpenOCD 重开过），从头读 ——`); pending = '' }
+                seen = next.size
+                if (next.text) { missing = false; say(next.text) }
+                else if (!next.size && !missing) { missing = true; emit('line', `（读不到 ${file}：OpenOCD 没有起，或者日志不在这个文件）`) }
+              }
+              if (pending) emit('line', pending)
+              end()
+            })
+          },
+        },
+        {
           method: 'POST', path: '/api/jtag/shell/command',
           about: '发一句 gdb 命令并读回输出（body: {debugger, command, token?}）；命令会停核、改寄存器，要先拿板子锁',
           handle: async ({ body, caller }) => {
@@ -557,10 +622,10 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         },
         {
           method: 'POST', path: '/api/jtag/shell/reset',
-          about: '重开调试（body: {debugger, token?}）：板子复位后旧 gdb 连不上、OpenOCD 也不再认目标，这里都重开一次（要板子锁）',
+          about: '重开调试（body: {debugger}）：板子复位后旧 gdb 连不上、OpenOCD 也不再认目标，这里都重开一次（探针是夹具，不占板子锁）',
           handle: async ({ body, caller }) => {
             const host = find(String(body.debugger ?? ''))
-            const attachment = acting(host, caller as unknown as { holder: string }, body.token)
+            const attachment = attachedTo(host)
             const run = (async () => {
               // The gdb holding OpenOCD's single RSP client goes first: a new session is a new gdb. Its pages hear
               // it ended and are taken to the new screen (the restart below is what they wait for) rather than left

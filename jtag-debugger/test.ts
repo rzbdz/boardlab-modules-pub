@@ -331,16 +331,21 @@ describe('the shell endpoints', () => {
     await expect(call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: '' })).rejects.toThrow(/要发一句命令/)
   })
 
-  it('drive the core only for the board\'s holder: no lock, no command, key or restart', async () => {
-    // Reading the screen is watching a board (no lock); a command, a keystroke and a restart halt cores and stop OpenOCD.
+  it('drive the core for the board\'s holder on an agent, and for a person at the bench directly', async () => {
+    // Reading the screen is watching a board (no lock); a command, a keystroke and a restart halt cores and stop
+    // OpenOCD. An agent shares the bench, so it proves the board's lock; a person standing at the probe drives it as
+    // they like — the probe is a fixture, and they came to look at the board.
     const made = lab('shell-lock')
     await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
-    await expect(call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: 'p/x $pc' })).rejects.toThrow(/请先拿 board-1 的锁/)
-    await expect(call(made, 'POST', '/api/jtag/shell/input', { id: 'k3-75', data: 'continue\n' })).rejects.toThrow(/请先拿 board-1 的锁/)
-    await expect(call(made, 'POST', '/api/jtag/shell/reset', { debugger: 'k3-75' })).rejects.toThrow(/请先拿 board-1 的锁/)
+    await expect(call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: 'p/x $pc' }, 'claude:someone')).rejects.toThrow(/请先拿 board-1 的锁/)
+    await expect(call(made, 'POST', '/api/jtag/shell/input', { id: 'k3-75', data: 'continue\n' }, 'claude:someone')).rejects.toThrow(/请先拿 board-1 的锁/)
     // Someone else's lock is not theirs either.
-    made.locks.grant('board-1', 'user:other', 'theirs')
-    await expect(call(made, 'POST', '/api/jtag/shell/input', { id: 'k3-75', data: 'c\n' })).rejects.toThrow(/正被 user:other 使用/)
+    made.locks.grant('board-1', 'claude:other', 'theirs')
+    await expect(call(made, 'POST', '/api/jtag/shell/input', { id: 'k3-75', data: 'c\n' }, 'claude:someone')).rejects.toThrow(/正被 claude:other 使用/)
+    // A person (no `claude:`/`codex:` prefix) is not held behind the lock: the page's own click is theirs.
+    expect((await call(made, 'POST', '/api/jtag/shell/command', { debugger: 'k3-75', command: 'p/x $pc' }, 'user:dana')).output).toContain('0xffffffff80e56de8')
+    // Restarting OpenOCD takes no lock at all: it is the probe being re-plugged, not the board being driven.
+    await expect(call(made, 'POST', '/api/jtag/shell/reset', { debugger: 'k3-75' })).resolves.toMatchObject({ ok: true })
   })
 
   it('treat a resize with no shell running as a no-op, and refuse a reset that is not attached', async () => {
@@ -348,6 +353,42 @@ describe('the shell endpoints', () => {
     expect(await call(made, 'POST', '/api/jtag/shell/resize', { id: 'k3-75', rows: 20, cols: 80 })).toEqual({ ok: true })
     await expect(call(made, 'POST', '/api/jtag/shell/reset', { debugger: 'k3-75' })).rejects.toThrow(/没有接在板子上/)
   })
+
+  it('read OpenOCD\'s log from its file, as lines, without a pty', async () => {
+    // The page shows what OpenOCD itself said (the tap chain errors): a read of the file its output is redirected to.
+    const made = lab('openocd-log', [{ ...SSH, openocdLog: '/tmp/jtag-oc.log' }])
+    await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
+    const script = join(fake.dir, 'ssh')
+    const original = readFileSync(script, 'utf8')
+    let tailCalls = 0
+    writeFileSync(script, [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> '${fake.dir}/calls.log'`,
+      'case "$*" in',
+      '  *tail\\ -n\\ 300*) printf "Error: JTAG scan chain interrogation failed: all ones\\nInfo : clock speed 2000 kHz\\n" ;;',
+      '  *stat*) printf "67\\n" ;;',
+      '  *tail\\ -c*) tailCalls=$(cat /tmp/jtag-oc-tail 2>/dev/null || echo 0); echo $((tailCalls+1)) > /tmp/jtag-oc-tail; if [ "$tailCalls" -lt 1 ]; then printf "Error: post.unknown: IR capture error\\n"; fi ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    rmSync('/tmp/jtag-oc-tail', { force: true })
+    try {
+      const found = made.api.match('GET', '/api/jtag/openocd/log')!
+      const stream = found.endpoint.handle({ query: new URLSearchParams({ debugger: 'k3-75' }), params: found.params, body: {}, caller: { holder: 'user:dana', local: true } } as never) as { start: (emit: any, end: any, signal: AbortSignal) => void }
+      const lines: string[] = [], stop = new AbortController()
+      const running = stream.start((name: string, data: unknown) => { if (name === 'line') lines.push(String(data)) }, () => {}, stop.signal)
+      await new Promise(resolve => setTimeout(resolve, 3200))
+      stop.abort()
+      await running
+      // The file it reads is the configured one, over ssh, and the lines are OpenOCD's own.
+      expect(fake.log().some(line => line.includes('tail -n 300') && line.includes('/tmp/jtag-oc.log'))).toBe(true)
+      expect(lines.join('\n')).toContain('JTAG scan chain interrogation failed: all ones')
+      expect(lines.join('\n')).toContain('clock speed 2000 kHz')
+    } finally {
+      writeFileSync(script, original)
+      rmSync('/tmp/jtag-oc-tail', { force: true })
+    }
+  }, 15_000)
 })
 
 describe('which machine the shell runs on', () => {

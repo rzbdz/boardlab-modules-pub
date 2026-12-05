@@ -12,18 +12,24 @@ boardlab jtag attach k3-75 Desktop-C-MID  # 标记接上：探针此刻在这个
 boardlab jtag send k3-75 'p/x $pc'        # 发一句 gdb 命令，返回它打印的内容
 boardlab jtag interrupt k3-75             # 等于在 gdb 里按 Ctrl-C，打断卡住的 continue
 boardlab jtag regs k3-75                  # 目标和寄存器（走 OpenOCD 的 TCL，不占用 gdb）
-boardlab jtag reset k3-75                 # 重开调试：板子复位后旧的 gdb/OpenOCD 都连不上，这里一起重开
+boardlab jtag reset k3-75                 # 重开调试：板子复位后旧的 gdb/OpenOCD 都连不上，这里一起重开（不用拿锁）
 boardlab jtag detach k3-75                # 拔下，结束它的 gdb 会话
 ```
 
-在任意一块板子的详情页（Modern 前端）上，串口的左下角有一个插头的悬浮按钮，点开就是这个调试器的管理窗口：「管理」里标记接上/拔下，接上后多一个「Shell」标签，就是一个完整的 gdb。窗口可以拖动、拉大、收起，位置记在这个浏览器里；第一次打开后窗口一直留着，关掉再打开不会重连。离开板子详情页，插头和窗口一起收起。重开调试时窗口会被一层进度遮罩盖住，期间不能往里打字。
+在任意一块板子的详情页（Modern 前端）上，串口的左下角有一个插头的悬浮按钮，点开就是这个调试器的管理窗口：「管理」里标记接上/拔下，接上后多一个「Shell」标签，就是一个完整的 gdb；「管理」里还有一个折叠着的 **OpenOCD 日志**。窗口可以拖动、拉大、最小化到标题条，位置记在这个浏览器里；第一次打开后窗口一直留着，收起再展开不会重连。离开板子详情页，插头和窗口一起收起。重开调试时窗口会被一层进度遮罩盖住，期间不能往里打字。
 
 ## 锁与安全
 
 - attach/detach 只是记下物理接线，**不拿锁**。当你点 attach 的时候，探针在物理上已经接好了，这是个事实。
-- 但任何**会停核、改 PC、下断点、继续跑**的 gdb 命令都动到板子的运行状态：先 `boardlab lock <板子>`，用完 `unlock`，别在别人用这块板子时动它。boardd 会**检查这把锁**：`send`、`interrupt`（按 Ctrl-C）、Shell 里打字、`重开调试`都要是这块板子的持有人，否则直接拒绝并说是谁在用。只看 Shell 输出不用锁。
+- **人**在页面上操作调试器直接生效，不检查板子锁：探针是夹具，接上一块板本来就要把这块板停下来看（attach 时通常会打断当前系统），站在台子前的人就是要做这件事。
+- **agent** 用 `boardlab jtag send/interrupt` 驱动时会停核、改 PC、下断点、继续跑，动到板子的运行状态：先 `boardlab lock <板子>`，用完 `unlock`，别在别人用这块板子时动它。boardd 检查这把锁，不是持有人就拒绝并说是谁在用。只看 Shell 输出不用锁。
+- `jtag reset`（重开调试、重启 OpenOCD）**不需要锁**：那是重新插一次探针，不是驱动板子。
 - `detach` 会结束那个 gdb：人可以直接拔；agent 只有在自己标的、或拿着这块板子的锁时才能拔别人的。
 - 测试只用假硬件；别在真板子上跑会复位所有槽位的扫描。
+
+## OpenOCD 日志
+
+调试窗口「管理」标签下有一个折叠着的 OpenOCD 日志，展开后就是 OpenOCD 自己的输出：`JTAG scan chain interrogation failed`、`tap-disabled` 这类只有它才说得清的错误都在这里。它读的是板卡主机上 OpenOCD 输出重定向到的文件（`openocdLog`，默认 `/tmp/boardlab-openocd.log`），**只读**——不占用 gdb，也不用 tmux；OpenOCD 重开（文件被重写）时会从头再读一遍并标出来。
 
 ## 符号表和源码放在哪
 

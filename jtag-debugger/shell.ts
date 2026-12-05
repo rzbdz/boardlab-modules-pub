@@ -128,6 +128,10 @@ export interface Snapshot {
  * What a host's debugger is doing now: its targets and, while one is stopped, that target's registers. The first
  * *halted* target is the one read — on a board with sixteen harts the lowest-numbered one is often running while another
  * is stopped, and a stopped hart is what a person asked to look at.
+ *
+ * Every register is asked for as `reg <name>`: OpenOCD runs a TCL script line by line, and a bare word (`mcause`) is
+ * read as a command name — one that does not exist, which fails the whole reply and left the page with no registers at
+ * all. Each is caught on its own, so a target that does not know one CSR still answers for the others.
  */
 export async function snapshot(host: HostSetting): Promise<Snapshot> {
   const at = new Date().toISOString()
@@ -137,7 +141,8 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
     const stopped = targets.find(target => target.state === 'halted')
     const registers: Array<{ label: string, value: string }> = []
     if (stopped) {
-      for (const line of (await tcl(host, `targets ${stopped.name}\nreg pc\nreg sp\nreg ra\nmcause\nmstatus`)).split('\n')) {
+      const script = [`targets ${stopped.name}`, ...REGISTERS.map(name => `if {[catch {reg ${name}} v]} { set v "" }; set v`)]
+      for (const line of (await tcl(host, script.join('\n'))).split('\n')) {
         const found = line.match(/^(\S+(?: \(\/\d+\))?):\s+(0x[0-9a-f]+|\d+)/)
         if (found) registers.push({ label: found[1]!, value: found[2]! })
       }
@@ -147,6 +152,9 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
     return { host: host.id, reachable: false, reason: (error as Error).message, targets: [], registers: [], at }
   }
 }
+
+/** The registers a stopped hart is shown with: where it is, and the trap it is in. */
+const REGISTERS = ['pc', 'sp', 'ra', 'mcause', 'mstatus']
 
 /**
  * The gdb the shell's tmux session runs: attach to OpenOCD, pick the target, hand over the terminal.

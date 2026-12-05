@@ -67,8 +67,27 @@ function summaryOf(targets: Snapshot['targets']): string {
 }
 
 
-function manager(boards: string[], here: string | undefined): any[] {
-  const body = []
+/**
+ * OpenOCD's own log, as it grows: a `live` element the frontends render as it arrives. It is read from the file
+ * OpenOCD's output is redirected to on the board host — nothing is typed into it, so it is the same everywhere.
+ */
+function logView(debuggerId: string): any {
+  return {
+    kind: 'live', height: 'large',
+    stream: {
+      id: `jtag-openocd-log-${debuggerId}`,
+      open(sink: { line(text: string): void }) {
+        const source = new EventSource(`api/jtag/openocd/log?debugger=${encodeURIComponent(debuggerId)}`)
+        source.addEventListener('line', event => sink.line(String((event as MessageEvent).data)))
+        // A stream that dropped (a boardd restart) is opened again by the browser; the tail is replayed from the file,
+        // so no line is lost and a few are seen twice.
+        return () => source.close()
+      },
+    },
+  }
+}
+
+function manager(boards: string[], here: string | undefined): any[] {  const body = []
   // The first answer arrives with (or before) the view: say there is nothing only once a read has said so, and say a
   // failed read as one rather than as an empty list.
   if (!read) body.push(text(failed ? '读不到调试器：boardd 暂时没有回答（稍后自动重试）。' : '正在读调试器…', failed ? 'warn' : 'neutral'))
@@ -107,6 +126,9 @@ function manager(boards: string[], here: string | undefined): any[] {
               .map(target => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === 'halted' ? 'warn' : 'neutral' })),
           }],
         }] : []),
+        // OpenOCD's own log: the errors a page needs to explain "tap-disabled", "scan chain all ones" are only in it.
+        // Collapsed, so the window stays readable; it is read only while it is open.
+        ...(attached ? [{ kind: 'details', summary: 'OpenOCD 日志（开着的调试器自己打印的）', load: async () => [logView(item.id)] }] : []),
         attached
           ? {
               kind: 'actions', actions: [
@@ -118,7 +140,7 @@ function manager(boards: string[], here: string | undefined): any[] {
                 },
                 {
                   kind: 'action', id: `detach-${item.id}`, label: '拔下', intent: 'danger',
-                  confirm: { title: `拔下调试器 ${item.title || item.id}？`, body: '它的 gdb shell 会结束，板子锁仍然是你的。', action: '拔下' },
+                  confirm: { title: `拔下调试器 ${item.title || item.id}？`, body: '它的 gdb shell 会结束。', action: '拔下' },
                   run: async () => { await call('POST', 'api/jtag/detach', { debugger: item.id }); refresh(); return { message: '已拔下' } },
                 },
               ],
