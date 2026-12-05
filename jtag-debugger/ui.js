@@ -45,6 +45,20 @@ function summaryOf(targets) {
   for (const target of targets) counts.set(target.state, (counts.get(target.state) ?? 0) + 1);
   return `\u76EE\u6807 ${targets.length} \u4E2A\uFF08${[...counts].map(([state, n]) => `${state} ${n}`).join(" \xB7 ")}\uFF09`;
 }
+function logView(debuggerId) {
+  return {
+    kind: "live",
+    height: "large",
+    stream: {
+      id: `jtag-openocd-log-${debuggerId}`,
+      open(sink) {
+        const source = new EventSource(`api/jtag/openocd/log?debugger=${encodeURIComponent(debuggerId)}`);
+        source.addEventListener("line", (event) => sink.line(String(event.data)));
+        return () => source.close();
+      }
+    }
+  };
+}
 function manager(boards, here) {
   const body = [];
   if (!read) body.push(text(failed ? "\u8BFB\u4E0D\u5230\u8C03\u8BD5\u5668\uFF1Aboardd \u6682\u65F6\u6CA1\u6709\u56DE\u7B54\uFF08\u7A0D\u540E\u81EA\u52A8\u91CD\u8BD5\uFF09\u3002" : "\u6B63\u5728\u8BFB\u8C03\u8BD5\u5668\u2026", failed ? "warn" : "neutral"));
@@ -85,6 +99,9 @@ function manager(boards, here) {
             rows: [...snap.targets].sort((a, b) => badness(a.state) - badness(b.state) || a.name.localeCompare(b.name)).map((target) => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === "halted" ? "warn" : "neutral" }))
           }]
         }] : [],
+        // OpenOCD's own log: the errors a page needs to explain "tap-disabled", "scan chain all ones" are only in it.
+        // Collapsed, so the window stays readable; it is read only while it is open.
+        ...attached ? [{ kind: "details", summary: "OpenOCD \u65E5\u5FD7\uFF08\u5F00\u7740\u7684\u8C03\u8BD5\u5668\u81EA\u5DF1\u6253\u5370\u7684\uFF09", load: async () => [logView(item.id)] }] : [],
         attached ? {
           kind: "actions",
           actions: [
@@ -106,7 +123,7 @@ function manager(boards, here) {
               id: `detach-${item.id}`,
               label: "\u62D4\u4E0B",
               intent: "danger",
-              confirm: { title: `\u62D4\u4E0B\u8C03\u8BD5\u5668 ${item.title || item.id}\uFF1F`, body: "\u5B83\u7684 gdb shell \u4F1A\u7ED3\u675F\uFF0C\u677F\u5B50\u9501\u4ECD\u7136\u662F\u4F60\u7684\u3002", action: "\u62D4\u4E0B" },
+              confirm: { title: `\u62D4\u4E0B\u8C03\u8BD5\u5668 ${item.title || item.id}\uFF1F`, body: "\u5B83\u7684 gdb shell \u4F1A\u7ED3\u675F\u3002", action: "\u62D4\u4E0B" },
               run: async () => {
                 await call("POST", "api/jtag/detach", { debugger: item.id });
                 refresh();
