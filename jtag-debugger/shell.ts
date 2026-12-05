@@ -129,9 +129,10 @@ export interface Snapshot {
  * *halted* target is the one read — on a board with sixteen harts the lowest-numbered one is often running while another
  * is stopped, and a stopped hart is what a person asked to look at.
  *
- * Every register is asked for as `reg <name>`: OpenOCD runs a TCL script line by line, and a bare word (`mcause`) is
- * read as a command name — one that does not exist, which fails the whole reply and left the page with no registers at
- * all. Each is caught on its own, so a target that does not know one CSR still answers for the others.
+ * Every register is read as `reg <name>` and collected into one string. Two things about OpenOCD's TCL server shaped
+ * this: it answers a script with the **last** line's value (so a plain run of `reg` lines returns only the final
+ * register), and it reads a bare word (`mcause`) as a command that does not exist, failing the whole reply. Each
+ * register is caught on its own, so a target that does not know one CSR still answers for the others.
  */
 export async function snapshot(host: HostSetting): Promise<Snapshot> {
   const at = new Date().toISOString()
@@ -141,7 +142,12 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
     const stopped = targets.find(target => target.state === 'halted')
     const registers: Array<{ label: string, value: string }> = []
     if (stopped) {
-      const script = [`targets ${stopped.name}`, ...REGISTERS.map(name => `if {[catch {reg ${name}} v]} { set v "" }; set v`)]
+      const script = [
+        `targets ${stopped.name}`,
+        'set out ""',
+        ...REGISTERS.map(name => `if {[catch {reg ${name}} v]} { set v "" }; append out $v "\n"`),
+        'set out',
+      ]
       for (const line of (await tcl(host, script.join('\n'))).split('\n')) {
         const found = line.match(/^(\S+(?: \(\/\d+\))?):\s+(0x[0-9a-f]+|\d+)/)
         if (found) registers.push({ label: found[1]!, value: found[2]! })

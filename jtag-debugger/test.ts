@@ -451,6 +451,29 @@ describe('the snapshot', () => {
       expect(fake.log().some(line => line.includes('k3.a100.1') && line.includes('reg pc'))).toBe(true)
     } finally { writeFileSync(script, original) }
   })
+
+  it('collects every register into one TCL reply, because only the last line of a script comes back', async () => {
+    // OpenOCD's TCL server answers a script with the last line's value; a plain run of `reg` lines returned one register.
+    const script = join(fake.dir, 'ssh')
+    const original = readFileSync(script, 'utf8')
+    writeFileSync(script, [
+      '#!/bin/sh',
+      `printf '%s\n' "$*" >> '${fake.dir}/calls.log'`,
+      'case "$*" in',
+      '  *python3*set\\ out*) printf "pc (/64): 0xffffffff80e56da0\\nsp (/64): 0xffffffc60017be20\\nra (/64): 0xffffffff80e58750\\nmcause (/64): 0x9\\nmstatus (/64): 0x0a000000a0\\n" ;;',
+      '  *python3*) printf "    TargetName         Type       Endian TapName            State       \\n--  ------------------ ---------- ------ ---------------- ------------\\n 0  k3.x100.0          riscv      little k3.cpu             halted\\n" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    try {
+      const made = lab('snapshot-collected', [SSH])
+      const snap = await call(made, 'GET', '/api/jtag/snapshot?debugger=k3-75')
+      expect(snap.registers.map((entry: { label: string }) => entry.label.split(' ')[0])).toEqual(['pc', 'sp', 'ra', 'mcause', 'mstatus'])
+      // The script appends each answer and returns the whole string, so one reply carries all of them.
+      expect(fake.log().some(line => line.includes('append out'))).toBe(true)
+      expect(fake.log().some(line => line.includes('set out'))).toBe(true)
+    } finally { writeFileSync(script, original) }
+  })
 })
 
 describe('attaching', () => {
