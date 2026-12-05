@@ -17,6 +17,8 @@
 
 boardd 会 ssh 过去，传一份 boardctrl，装好 boardctrld 服务，再把站点同步过去。主机上要有 Python 3 和 `fastboot`。装好以后点「发现」，boardd 会按复位线、看串口，认出接着的板子；扫描会复位它触及的板子，只在明确要发现时才运行。
 
+这份 boardctrl 不在发行版里：`boardctrl/vendor.json` 固定它的 commit 和 GitHub tarball 的 sha256，boardd 第一次装主机时取一次、校验后放在 `<state>/boardctrl/vendor/`，以后都用这一份。这台机器已经检出 boardctrl（或想用某个改过的版本）时，在模块设置里填 `tree` 指向它。安装时一起放到主机上的工具（vendor 市场的 goflash 之类）用 `hostTools` 指向 `<市场目录>/host-tools`，不填则用模块旁边或发行版自带的 `host-tools/`（有的话）。boardd 自己调用主机用的也是这份树里的 `bin/boardctrl`，所以 boardd 所在的机器不必另装一个。
+
 装好以后，boardd 通过 boardctrl CLI 使用这台主机的 boardctrld HTTP API。实验室地址可以填 `boardctrld+http://<主机>:8765`，让 boardd 直连主机；直连不可达时才需要 `boardctrld+ssh://<用户>@<主机>:8765` 的 SSH 隧道，或 boardctrl registry 的主机 rendezvous。安装用 SSH 不代表每次普通读请求都要走 SSH。实验室的 token 保存在 boardd 的设置里，主机只监听回环地址时仍需 SSH 隧道。
 
 「重新安装」用于升级或修复；「删除」会卸掉主机上的 boardctrld（板子记录留在主机上），并从 boardlab 删掉这个实验室。有人拿着锁时不能删除。
