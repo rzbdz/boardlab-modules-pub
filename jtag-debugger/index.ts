@@ -128,7 +128,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         // Nothing yet (the first draw after a start, or just after an attach): read once, so the window is not empty.
         if (!known) {
           requery(host)
-          return { host: host.id, reachable: true, targets: [], registers: [], at: new Date().toISOString(), reading: true } as Snapshot
+          return { host: host.id, reachable: true, halts: 0, targets: [], registers: [], at: new Date().toISOString(), reading: true } as Snapshot
         }
         if (Date.now() - known.at >= SNAP_TTL) requery(host)
         return known.snap

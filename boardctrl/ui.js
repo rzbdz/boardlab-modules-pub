@@ -320,7 +320,7 @@ function serverGroup(server, sdks, sdkText) {
     kind: "group",
     title: server.id,
     status: { tone: "neutral", text: `${mine.length} \u4E2A SDK` },
-    help: "sdk-instances",
+    help: "boardctrl/sdk-instances",
     body: [
       text([{ code: `${server.fields.user ?? "?"}@${server.fields.host ?? "?"}` }, ...server.fields.description ? [` \xB7 ${server.fields.description}`] : [], ...fromPack(server) ? [{ muted: ` \xB7 boardctrl \u81EA\u5E26\uFF08${server.layer}\uFF09` }] : []]),
       docList("instances", mine, (doc) => sdkText(doc, false), (doc) => sdkForm(doc), "\u8FD9\u53F0\u670D\u52A1\u5668\u4E0A\u8FD8\u6CA1\u6709 SDK"),
@@ -337,15 +337,15 @@ function advanced(s) {
     kind: "group",
     title: "\u9AD8\u7EA7",
     body: [
-      { kind: "group", title: "\u7F16\u8BD1\u65B9\u5F0F", help: "sdk-families", body: [
+      { kind: "group", title: "\u7F16\u8BD1\u65B9\u5F0F", help: "boardctrl/sdk-families", body: [
         docList("families", docs("families"), (doc) => [doc.fields.runner ? `\u7528 ${doc.fields.runner}` : "", doc.fields.description ?? ""].filter(Boolean).join(" \xB7 ")),
         { kind: "actions", actions: [open("add-family", "\u6DFB\u52A0\u7F16\u8BD1\u65B9\u5F0F", "\u6DFB\u52A0\u7F16\u8BD1\u65B9\u5F0F", () => yamlForm("families", null))] }
       ] },
-      { kind: "group", title: "\u6E90\u7801\u6811", help: "sdk-families", body: [
+      { kind: "group", title: "\u6E90\u7801\u6811", help: "boardctrl/sdk-families", body: [
         docList("workspaces", docs("workspaces"), (doc) => `${doc.fields.server ?? "?"}:${doc.fields.path ?? "?"}`),
         { kind: "actions", actions: [open("add-workspace", "\u6DFB\u52A0\u6E90\u7801\u6811", "\u6DFB\u52A0\u6E90\u7801\u6811", () => yamlForm("workspaces", null))] }
       ] },
-      { kind: "group", title: "SoC \u8D44\u6599", help: "soc-profiles", body: [
+      { kind: "group", title: "SoC \u8D44\u6599", help: "boardctrl/soc-profiles", body: [
         text("\u5728\u7AD9\u70B9\u7684 socs/<soc>/ \u91CC\u6539\uFF1A\u7AD9\u70B9\u653E\u5728 git \u4ED3\u5E93\u91CC\u65F6\uFF0C\u5728\u4ED3\u5E93\u91CC\u6539\u3001\u63D0\u4EA4\uFF0C\u518D\u62C9\u53D6\u3002"),
         { kind: "list", empty: "\u6CA1\u6709 SoC \u8D44\u6599", items: s.socs.map((item) => ({ key: `${item.layer}/${item.soc}`, title: item.soc, description: item.layer === "site" ? `\u7AD9\u70B9\u7684 socs/${item.soc}` : `boardctrl \u81EA\u5E26\uFF08${item.layer}\uFF09` })) }
       ] },
@@ -389,7 +389,7 @@ function siteView(labs) {
     id: "boardctrl-site",
     slot: "settings",
     title: "SDK \u4E0E\u7AD9\u70B9",
-    help: "site",
+    help: "boardctrl/site",
     order: 20,
     summary: "SDK \u5728\u54EA\u3001\u600E\u4E48\u5237\uFF0C\u540C\u6B65\u5230\u6BCF\u53F0\u677F\u5361\u4E3B\u673A\u3002",
     // The guidance levels are read from this site; the help says how an agent asks for them.
@@ -448,11 +448,11 @@ function siteView(labs) {
       {
         kind: "group",
         title: "\u7F16\u8BD1\u670D\u52A1\u5668",
-        help: "sdk-servers",
+        help: "boardctrl/sdk-servers",
         body: [
           ...servers.length ? [] : [text("\u8FD8\u6CA1\u6709\u7F16\u8BD1\u670D\u52A1\u5668\u3002\u5148\u6DFB\u52A0\u4E00\u53F0\uFF0C\u518D\u5728\u5B83\u4E0B\u9762\u6DFB\u52A0 SDK\u3002")],
           ...servers.map((server) => serverGroup(server, sdks, sdkText)),
-          ...loose.length ? [{ kind: "group", title: "\u7528\u6E90\u7801\u6811\u6216\u522B\u7684\u670D\u52A1\u5668\u7684 SDK", help: "sdk-instances", body: [docList("instances", loose, (doc) => sdkText(doc), (doc) => sdkForm(doc))] }] : [],
+          ...loose.length ? [{ kind: "group", title: "\u7528\u6E90\u7801\u6811\u6216\u522B\u7684\u670D\u52A1\u5668\u7684 SDK", help: "boardctrl/sdk-instances", body: [docList("instances", loose, (doc) => sdkText(doc), (doc) => sdkForm(doc))] }] : [],
           { kind: "actions", actions: [open("add-server", "\u6DFB\u52A0\u7F16\u8BD1\u670D\u52A1\u5668", "\u6DFB\u52A0\u7F16\u8BD1\u670D\u52A1\u5668", () => serverForm(null)), open("add-sdk", "\u6DFB\u52A0 SDK", "\u6DFB\u52A0 SDK", () => sdkForm(null))] }
         ]
       },
@@ -487,7 +487,7 @@ var ui = {
       id: "boardctrl-hosts",
       slot: "settings",
       title: "boardctrl \u677F\u5361\u4E3B\u673A",
-      help: "board-hosts",
+      help: "boardctrl/board-hosts",
       order: 10,
       summary: "\u63A5\u7740\u677F\u5B50\u7684\u673A\u5668\uFF08\u4E5F\u53EF\u4EE5\u5C31\u662F\u8FD9\u53F0\uFF09\uFF1A\u7ED9\u5730\u5740\u548C\u767B\u5F55\u65B9\u5F0F\uFF0Cboardd \u8FC7\u53BB\u88C5\u597D\u3002",
       status: labs.length ? { tone: labs.every((lab) => lab.enabled && lab.verifyOk !== false) ? "ok" : "warn", text: `${labs.length} \u53F0` } : void 0,
@@ -628,7 +628,7 @@ function debugView(board) {
     {
       kind: "group",
       title: `\u8C03\u8BD5\uFF08${path.title ?? path.provider}\uFF09`,
-      help: "debug",
+      help: "boardctrl/debug",
       status: path.running ? { tone: "ok", text: "\u4F1A\u8BDD\u5728\u8DD1" } : { tone: "neutral", text: "\u672A\u542F\u52A8" },
       body: [
         ...path.about ? [text(path.about, "neutral")] : [],

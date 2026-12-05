@@ -14,7 +14,7 @@
 import type { RemoteCommand, RemoteCommandGroup } from 'boardlab'
 
 interface Debugger { id: string, title: string, ssh: string, state: string, attached: string | null, holder: string | null, shell: boolean }
-interface Snapshot { host: string, reachable: boolean, reason?: string | null, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
+interface Snapshot { host: string, reachable: boolean, reason?: string | null, targets: Array<{ name: string, state: string }>, halts: number, registers: Array<{ label: string, value: string }> }
 
 const jtag: RemoteCommand = {
   name: 'jtag', noBoard: true,
@@ -79,6 +79,8 @@ const jtag: RemoteCommand = {
         const counts = new Map<string, number>()
         for (const target of snap.targets) counts.set(target.state, (counts.get(target.state) ?? 0) + 1)
         console.log(`目标 ${snap.targets.length} 个：${[...counts].map(([state, n]) => `${state} ${n}`).join(' · ')}`)
+        // A board that was running when it was asked: the snapshot stopped it to read, and started it again.
+        if (snap.halts) console.log('  目标在跑，读之前先停下，读完又跑起来了')
         for (const entry of snap.registers) console.log(`  ${entry.label} = ${entry.value}`)
       })
       return

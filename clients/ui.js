@@ -101,7 +101,7 @@ var ui = {
       id: "cli-machines",
       slot: "settings",
       title: "\u5BA2\u6237\u7AEF\u914D\u7F6E",
-      help: "clients",
+      help: "clients/clients",
       order: 15,
       summary: "\u7F16\u8BD1\u670D\u52A1\u5668\u548C\u7B14\u8BB0\u672C\u88C5\u4E0A boardlab \u547D\u4EE4\u884C\uFF0C\u8FDE\u5230\u8FD9\u91CC\u3002",
       hint: {

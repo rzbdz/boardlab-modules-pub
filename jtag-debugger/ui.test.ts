@@ -36,7 +36,7 @@ const formOf = (group: any): any => group.body.find((element: any) => element.ki
 
 const debuggerAnswer = (over: Record<string, unknown> = {}) => ({
   debuggers: [{ id: 'k3-75', title: '板卡主机上的 J-Link', ssh: 'root@board-host', shellOn: 'pan@build', state: 'idle', attached: null, holder: null, shell: false, gdb: 'idle', ...over }],
-  snapshots: [{ host: 'k3-75', reachable: true, targets: [{ name: 'k3.x100.0', state: 'halted' }], registers: [{ label: 'pc', value: '0xffffffff80e56de8' }] }],
+  snapshots: [{ host: 'k3-75', reachable: true, halts: 0, targets: [{ name: 'k3.x100.0', state: 'halted' }], registers: [{ label: 'pc', value: '0xffffffff80e56de8' }] }],
 })
 
 afterEach(() => { vi.doUnmock('boardlab/ui'); vi.unstubAllGlobals() })
@@ -170,7 +170,7 @@ describe('the snapshot', () => {
   it('puts a halted hart above a running one, so what is stuck is what is read first', async () => {
     const { view } = await draw({
       debuggers: [{ id: 'k3-75', title: 'J-Link', ssh: 'root@h', state: 'attached', attached: 'b', holder: 'u', shell: true, gdb: 'live' }],
-      snapshots: [{ host: 'k3-75', reachable: true, targets: [{ name: 'k3.x100.0', state: 'running' }, { name: 'k3.x100.1', state: 'halted' }], registers: [] }],
+      snapshots: [{ host: 'k3-75', reachable: true, halts: 0, targets: [{ name: 'k3.x100.0', state: 'running' }, { name: 'k3.x100.1', state: 'halted' }], registers: [] }],
     })
     const details = groupOf(managerOf(view), 'J-Link').body.find((element: any) => element.kind === 'details')
     const rows = (await details.load())[0].rows

@@ -328,7 +328,7 @@ describe('the CLI machines on the page', () => {
     // Its own part of the state reaches its views as `context.own` (a frontend hands it there).
     const views = ui.views({} as never, { own: clientsView([machine('a', status('0.3.0', 'abc1234')), machine('b', status('0.2.0', 'old0000')), machine('c', status(null, null, { reachable: false }))]) as never })
     expect(views).toHaveLength(1)
-    expect(views[0]).toMatchObject({ id: 'cli-machines', slot: 'settings', title: '客户端配置', help: 'clients', status: { tone: 'warn', text: '3 台' } })
+    expect(views[0]).toMatchObject({ id: 'cli-machines', slot: 'settings', title: '客户端配置', help: 'clients/clients', status: { tone: 'warn', text: '3 台' } })
     const list = views[0]!.body.find(element => element.kind === 'list') as { items: Array<{ key: string, status: { text: string } }> }
     expect(list.items.map(item => [item.key, item.status.text])).toEqual([['a', '0.3.0'], ['b', '旧版 0.2.0'], ['c', '连不上']])
     expect(ui.views({} as never, {})).toEqual([])

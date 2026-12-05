@@ -318,7 +318,7 @@ function siteContext(s: SiteStatus): string {
 function serverGroup(server: SiteDoc, sdks: SiteDoc[], sdkText: (doc: SiteDoc, server?: boolean) => string): Element {
   const mine = sdks.filter(doc => !doc.fields.workspace && doc.fields.server === server.id)
   return {
-    kind: 'group', title: server.id, status: { tone: 'neutral', text: `${mine.length} 个 SDK` }, help: 'sdk-instances', body: [
+    kind: 'group', title: server.id, status: { tone: 'neutral', text: `${mine.length} 个 SDK` }, help: 'boardctrl/sdk-instances', body: [
       text([{ code: `${server.fields.user ?? '?'}@${server.fields.host ?? '?'}` }, ...(server.fields.description ? [` · ${server.fields.description}`] : []), ...(fromPack(server) ? [{ muted: ` · boardctrl 自带（${server.layer}）` }] : [])]),
       docList('instances', mine, doc => sdkText(doc, false), doc => sdkForm(doc), '这台服务器上还没有 SDK'),
       { kind: 'actions', actions: [
@@ -333,15 +333,15 @@ function advanced(s: SiteStatus): Element {
   const own = s.docs.filter(doc => !fromPack(doc))
   return {
     kind: 'group', title: '高级', body: [
-      { kind: 'group', title: '编译方式', help: 'sdk-families', body: [
+      { kind: 'group', title: '编译方式', help: 'boardctrl/sdk-families', body: [
         docList('families', docs('families'), doc => [doc.fields.runner ? `用 ${doc.fields.runner}` : '', doc.fields.description ?? ''].filter(Boolean).join(' · ')),
         { kind: 'actions', actions: [open('add-family', '添加编译方式', '添加编译方式', () => yamlForm('families', null))] },
       ] },
-      { kind: 'group', title: '源码树', help: 'sdk-families', body: [
+      { kind: 'group', title: '源码树', help: 'boardctrl/sdk-families', body: [
         docList('workspaces', docs('workspaces'), doc => `${doc.fields.server ?? '?'}:${doc.fields.path ?? '?'}`),
         { kind: 'actions', actions: [open('add-workspace', '添加源码树', '添加源码树', () => yamlForm('workspaces', null))] },
       ] },
-      { kind: 'group', title: 'SoC 资料', help: 'soc-profiles', body: [
+      { kind: 'group', title: 'SoC 资料', help: 'boardctrl/soc-profiles', body: [
         text('在站点的 socs/<soc>/ 里改：站点放在 git 仓库里时，在仓库里改、提交，再拉取。'),
         { kind: 'list', empty: '没有 SoC 资料', items: s.socs.map(item => ({ key: `${item.layer}/${item.soc}`, title: item.soc, description: item.layer === 'site' ? `站点的 socs/${item.soc}` : `boardctrl 自带（${item.layer}）` })) },
       ] },
@@ -375,7 +375,7 @@ function siteView(labs: LabSettings[]): View {
   const loose = sdks.filter(doc => doc.fields.workspace || !servers.some(server => server.id === doc.fields.server))
   const optional = s?.images?.optional ?? []
   return {
-    id: 'boardctrl-site', slot: 'settings', title: 'SDK 与站点', help: 'site', order: 20,
+    id: 'boardctrl-site', slot: 'settings', title: 'SDK 与站点', help: 'boardctrl/site', order: 20,
     summary: 'SDK 在哪、怎么刷，同步到每台板卡主机。',
     // The guidance levels are read from this site; the help says how an agent asks for them.
     extra: { 'boardctrl.guidanceHelp': 'guidance' },
@@ -421,10 +421,10 @@ function siteView(labs: LabSettings[]): View {
         ],
       },
       {
-        kind: 'group', title: '编译服务器', help: 'sdk-servers', body: [
+        kind: 'group', title: '编译服务器', help: 'boardctrl/sdk-servers', body: [
           ...(servers.length ? [] : [text('还没有编译服务器。先添加一台，再在它下面添加 SDK。')]),
           ...servers.map(server => serverGroup(server, sdks, sdkText)),
-          ...(loose.length ? [{ kind: 'group' as const, title: '用源码树或别的服务器的 SDK', help: 'sdk-instances', body: [docList('instances', loose, doc => sdkText(doc), doc => sdkForm(doc))] }] : []),
+          ...(loose.length ? [{ kind: 'group' as const, title: '用源码树或别的服务器的 SDK', help: 'boardctrl/sdk-instances', body: [docList('instances', loose, doc => sdkText(doc), doc => sdkForm(doc))] }] : []),
           { kind: 'actions', actions: [open('add-server', '添加编译服务器', '添加编译服务器', () => serverForm(null)), open('add-sdk', '添加 SDK', '添加 SDK', () => sdkForm(null))] },
         ],
       },
@@ -458,7 +458,7 @@ export const ui: ModuleUi = {
       }]
     }
     return [{
-      id: 'boardctrl-hosts', slot: 'settings', title: 'boardctrl 板卡主机', help: 'board-hosts', order: 10,
+      id: 'boardctrl-hosts', slot: 'settings', title: 'boardctrl 板卡主机', help: 'boardctrl/board-hosts', order: 10,
       summary: '接着板子的机器（也可以就是这台）：给地址和登录方式，boardd 过去装好。',
       status: labs.length ? { tone: labs.every(lab => lab.enabled && lab.verifyOk !== false) ? 'ok' : 'warn', text: `${labs.length} 台` } : undefined,
       // Done once there is a host and every one of them is installed and reachable: a host added but not verifying is
@@ -591,7 +591,7 @@ export function debugView(board: Board): Element[] {
   const kinds = path.kinds.filter(kind => kind !== 'trace')
   return [
     {
-      kind: 'group', title: `调试（${path.title ?? path.provider}）`, help: 'debug',
+      kind: 'group', title: `调试（${path.title ?? path.provider}）`, help: 'boardctrl/debug',
       status: path.running ? { tone: 'ok', text: '会话在跑' } : { tone: 'neutral', text: '未启动' },
       body: [
         ...(path.about ? [text(path.about, 'neutral')] : []),

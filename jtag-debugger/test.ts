@@ -20,7 +20,7 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { module as jtagDebugger, parseTargets, readHosts, sendKeys, shellCommand, sshRun, useControl } from './index.ts'
-import { replyOf } from './shell.ts'
+import { replyOf, snapshot } from './shell.ts'
 import * as jtagModule from './index.ts'
 
 const dirs: string[] = []
@@ -135,6 +135,45 @@ describe('sendKeys', () => {
   it('quotes a single quote in text', () => {
     expect(sendKeys('s', `it's`)).toContain(`-l 'it'\\''s'`)
   })
+})
+
+describe('a snapshot of a running board', () => {
+  // A fake ssh that answers the TCL script as OpenOCD's TCL server does: the host's own output is whatever this prints.
+  // `targets` says what the harts are doing; a `halt` turns them stopped, a `resume` running again.
+  function tclHost(): { log: () => string[], restore: () => void } {
+    const made = mkdtempSync(join(tmpdir(), 'boardlab-jtag-tcl-'))
+    dirs.push(made)
+    const log = join(made, 'calls.log'), ssh = join(made, 'ssh')
+    writeFileSync(ssh, [
+      '#!/bin/sh',
+      `printf '%s\n' "$*" >> '${log}'`,
+      `case "$*" in`,
+      // The script travels in one argv: what it asks is read from it.
+      '  *halt*) echo "halted" ;;',
+      '  *resume*) echo "resumed" ;;',
+      '  *targets*) case "$*" in *halt*|*resume*) echo "ok";; *) printf "    0  k3.x100.0  riscv   64  #0  running\n";; esac ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    chmodSync(ssh, 0o755)
+    const previous = process.env.PATH
+    process.env.PATH = `${made}:${previous ?? ''}`
+    return { log: () => { try { return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) } catch { return [] } }, restore: () => { process.env.PATH = previous ?? '' } }
+  }
+
+  it('halts a running target for the read, and starts it again afterwards', async () => {
+    const host = tclHost()
+    try {
+      const snap = await snapshot({ ...SSH })
+      expect(snap.reachable).toBe(true)
+      expect(snap.halts).toBe(1)
+      const said = host.log().join('\n')
+      expect(said).toContain('halt')
+      expect(said).toContain('resume')
+      // The resume comes after the registers were read, so a board is never left stopped by a snapshot.
+      expect(said.lastIndexOf('halt')).toBeLessThan(said.lastIndexOf('resume'))
+    } finally { host.restore() }
+  }, 20_000)
 })
 
 describe('ssh connections', () => {

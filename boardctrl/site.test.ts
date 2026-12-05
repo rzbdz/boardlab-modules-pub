@@ -25,10 +25,11 @@ import { dir, useTempDir } from '../test/bench.ts'
 useTempDir()
 
 /**
- * boardctrl's own example site, which ships in the distribution's `externals/boardctrl`: beside this market's checkout
- * by default (both are siblings under the workspace), or wherever BOARDLAB_BOARDCTRL points.
+ * boardctrl's own example site: a checkout of the boardctrl repository beside this market's (both are siblings under the
+ * workspace), or wherever BOARDLAB_BOARDCTRL points. The distribution no longer carries one; the tree a host is set up
+ * from is fetched (see vendor.ts).
  */
-const EXAMPLE = process.env.BOARDLAB_BOARDCTRL ?? join(import.meta.dirname, '..', '..', 'better-boardlab', 'externals', 'boardctrl')
+const EXAMPLE = process.env.BOARDLAB_BOARDCTRL ?? join(import.meta.dirname, '..', '..', 'boardctrl')
 const SITE = join(EXAMPLE, 'tests', 'fixtures', 'site')
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=tester', '-c', 'user.email=t@example.test', ...args], { cwd, encoding: 'utf8' }).trim()
 

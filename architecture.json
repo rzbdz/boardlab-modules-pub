@@ -1,0 +1,108 @@
+{
+  "$comment": "This market's layering: one directory per module, each its entry, its page part and its own commands. Checked by scripts/check.mjs with boardlab-core's own checker (a market is written against the SDK a release carries, so the core's shapes are the core's). Modify a rule here, never around it.",
+  "roots": [
+    "."
+  ],
+  "ignore": [
+    "node_modules",
+    "scripts",
+    "build.mjs",
+    "vitest.config.ts",
+    "examples"
+  ],
+  "aliases": {
+    "boardlab-core/": "core/src/",
+    "../better-boardlab/core/src/": "core/src/"
+  },
+  "layers": {
+    "core": {
+      "path": "core/src",
+      "$comment": "boardlab-core's own layers live in boardlab-core: a module imports its shapes, never another module's code"
+    },
+    "test": {
+      "paths": [
+        "test/*.ts",
+        "*/test.ts",
+        "*/ui.test.ts",
+        "*/*.test.ts",
+        "*/*/*.test.ts"
+      ],
+      "may": [
+        "module",
+        "module-ui",
+        "module-cli",
+        "core"
+      ],
+      "packages": [
+        "vitest",
+        "boardlab",
+        "yaml",
+        "esbuild"
+      ],
+      "$comment": "a module's tests may read the module it tests, and the core's shapes it is written against"
+    },
+    "module-ui": {
+      "paths": [
+        "*/ui.ts",
+        "*/ui.js",
+        "*/ui.tsx"
+      ],
+      "may": [
+        "module",
+        "core"
+      ],
+      "typeOnly": [
+        "core"
+      ],
+      "packages": [
+        "boardlab",
+        "react"
+      ],
+      "node": false,
+      "$comment": "a module's part of the page: views and nothing drawn; it imports the SDK's page side and the core's types"
+    },
+    "module-cli": {
+      "paths": [
+        "*/cli.ts"
+      ],
+      "may": [
+        "module",
+        "core"
+      ],
+      "typeOnly": [
+        "core"
+      ],
+      "packages": [
+        "boardlab"
+      ],
+      "$comment": "a module's own boardlab commands: client code"
+    },
+    "module": {
+      "paths": [
+        "*/index.ts",
+        "*/*.ts",
+        "*/*/*.ts"
+      ],
+      "may": [
+        "core"
+      ],
+      "typeOnly": [
+        "core"
+      ],
+      "packages": [
+        "boardlab",
+        "yaml"
+      ],
+      "$comment": "a module's entry and its server side: what it registers on the core, through the SDK a release carries"
+    }
+  },
+  "maxLines": 800,
+  "debts": {
+    "boardctrl/driver.ts": "the backend and its records: split when the API settles (it is the largest module by far)",
+    "boardctrl/site.test.ts": "one site, read, changed, pushed, bundled: a scenario file; split at 1.0 only if it keeps growing"
+  },
+  "modules": {
+    "libraries": {},
+    "dependencies": {}
+  }
+}

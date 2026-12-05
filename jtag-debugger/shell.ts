@@ -120,6 +120,8 @@ export interface Snapshot {
   reachable: boolean
   reason?: string | null
   targets: Target[]
+  /** How many targets this snapshot halted to read (and restarted after it): a board that was running when it was asked. */
+  halts: number
   registers: Array<{ label: string, value: string }>
   at: string
 }
@@ -127,7 +129,9 @@ export interface Snapshot {
 /**
  * What a host's debugger is doing now: its targets and, while one is stopped, that target's registers. The first
  * *halted* target is the one read — on a board with sixteen harts the lowest-numbered one is often running while another
- * is stopped, and a stopped hart is what a person asked to look at.
+ * is stopped, and a stopped hart is what a person asked to look at. When every target is running, the first is halted
+ * for the read and started again afterwards (`halts` counts what the snapshot itself stopped): a snapshot of a running
+ * board is a register set, not an empty answer.
  *
  * Every register is read as `reg <name>` and collected into one string. Two things about OpenOCD's TCL server shaped
  * this: it answers a script with the **last** line's value (so a plain run of `reg` lines returns only the final
@@ -138,8 +142,15 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
   const at = new Date().toISOString()
   try {
     const targets = parseTargets(await tcl(host, 'targets'))
-    if (!targets.length) return { host: host.id, reachable: true, targets, registers: [], at }
-    const stopped = targets.find(target => target.state === 'halted')
+    if (!targets.length) return { host: host.id, reachable: true, targets, halts: 0, registers: [], at }
+    // A board that is running is halted for the read: an empty register set reads as a debugger that found nothing, and
+    // what a person asking for a snapshot wants to see is where the board is. It is started again afterwards, so the
+    // snapshot leaves a running board running.
+    let halts = 0
+    let stopped = targets.find(target => target.state === 'halted')
+    if (!stopped && targets[0]) {
+      try { await tcl(host, `targets ${targets[0].name}\nhalt`); halts = 1; stopped = { ...targets[0], state: 'halted' } } catch { stopped = undefined }
+    }
     const registers: Array<{ label: string, value: string }> = []
     if (stopped) {
       const script = [
@@ -153,9 +164,10 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
         if (found) registers.push({ label: found[1]!, value: found[2]! })
       }
     }
-    return { host: host.id, reachable: true, targets, registers, at }
+    if (halts && stopped) { try { await tcl(host, `targets ${stopped.name}\nresume`) } catch {} }
+    return { host: host.id, reachable: true, targets, halts, registers, at }
   } catch (error) {
-    return { host: host.id, reachable: false, reason: (error as Error).message, targets: [], registers: [], at }
+    return { host: host.id, reachable: false, reason: (error as Error).message, targets: [], halts: 0, registers: [], at }
   }
 }
 

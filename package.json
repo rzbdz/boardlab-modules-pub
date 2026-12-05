@@ -5,6 +5,7 @@
   "description": "boardlab 的公共模块市场：随 boardlab 发布的模块之外，可以从这里装模块",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "check": "node scripts/check.mjs",
     "test": "vitest run",
     "build": "node build.mjs"
   },

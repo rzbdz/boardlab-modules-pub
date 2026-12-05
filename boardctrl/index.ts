@@ -6,8 +6,10 @@
  */
 import { createReadStream, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { EventStream, BoardError, instances, sha256File, hostsFor, text, type BoardLab as Lab, type Module, type PluginContext } from 'boardlab'
 import { boardctrlLab, FDL_STRATEGIES, type BoardctrlBackend, type BoardctrlBoardChange } from './driver.ts'
+import { boardctrlTree, cachedTree, type VendorOptions } from './vendor.ts'
 import { hostUrl, statePath } from './address.ts'
 import { installHost, uninstallHost } from './provision.ts'
 import { forgetBootMarks } from './logs.ts'
@@ -26,8 +28,21 @@ export interface BoardctrlApi {
   sdk(holder: string, args: string[], options: { json: boolean, group?: SdkGroup, onOutput: (stream: SdkStream, text: string) => void, signal?: AbortSignal }): Promise<{ code: number, download: string | null }>
 }
 
-/** `tree`: the boardctrl source this distribution carries (externals/boardctrl), shipped to the hosts it sets up. */
-export function boardctrl(options: { bin?: string, stateDir?: string, sdk?: SdkRunner, instances?: string[], tree?: string | null } = {}): Module<BoardctrlApi> {
+/** The boardctrl tree a host is set up from: see vendor.ts (a checkout, or the pinned one fetched on first use). */
+export interface BoardctrlOptions {
+  bin?: string
+  stateDir?: string
+  sdk?: SdkRunner
+  instances?: string[]
+  /** A boardctrl checkout used as it is; absent, the pinned tree is fetched (vendor.ts). */
+  tree?: string | null
+  /** Where a fetched tree is kept; absent, no fetch (a checkout must be given). */
+  vendor?: VendorOptions
+  /** Host tools to put beside boardctrld (`host-tools.json` and `<arch>/<name>`): a vendor market's own, when this one
+   *  carries none. */
+  hostTools?: string | null
+}
+export function boardctrl(options: BoardctrlOptions = {}): Module<BoardctrlApi> {
   return {
     id: 'boardctrl',
     title: 'boardctrl 板卡主机',
@@ -45,7 +60,7 @@ export function boardctrl(options: { bin?: string, stateDir?: string, sdk?: SdkR
       // The site every host gets (SoC facts, the SDK catalog, hooks, images), kept here: see site.ts.
       // Its images are fetched with the same boardctrl CLI as everything else.
       const site = options.stateDir ? new Site(statePath(options.stateDir, 'boardctrl/site'), lab.kernel.settings('boardctrl.site', ['bsp.site']), {
-        tree: options.tree, sshCommands: hosts ? () => hosts.sshCommands() : undefined, bin: options.bin ?? process.env.BOARDS_BOARDCTRL ?? 'boardctrl',
+        tree: cachedTree(options.vendor ?? {}), sshCommands: hosts ? () => hosts.sshCommands() : undefined, bin: options.bin ?? process.env.BOARDS_BOARDCTRL ?? 'boardctrl',
       }) : null
       // The image markets the site sets up (markets/<id>.yaml): read now and again after every change to the site's files.
       // A file that is not a market, or a market its driver refuses, is listed with what is wrong; the rest still load.
@@ -116,7 +131,7 @@ export function boardctrl(options: { bin?: string, stateDir?: string, sdk?: SdkR
       lab.api.add('boardctrl', [{
         method: 'POST', path: '/api/boardctrl/install', about: '给一个 boardctrl 实验室装好它的主机（id、address、user、password、jump、board；noToken 时主机不要 token；主机上有任务在跑时安装等它跑完，等不到就不装，force=true 时不等、直接重启，那些任务会中断）：ssh 过去装 boardctrld，接入实验室，输出边装边推送',
         handle: ({ body, caller, signal }) => {
-          if (!hosts || !options.tree) throw new BoardError('invalid', '这个 boardd 没带 boardctrl，不能装主机')
+          if (!hosts || !(options.tree || options.vendor?.stateDir)) throw new BoardError('invalid', '这个 boardd 没有 boardctrl 的安装树，也没有地方存一份（stateDir），不能装主机')
           const id = String(body.id ?? '')
           const lab_ = lab.backends.get(id)
           if (lab_.kind !== 'boardctrl') throw new BoardError('invalid', `${id} 不是 boardctrl 实验室`)
@@ -136,7 +151,11 @@ export function boardctrl(options: { bin?: string, stateDir?: string, sdk?: SdkR
                 // The site may carry this host's config with its providers' own sections (the EC's pins, say): installed
                 // with the machine, they reach it as part of the same repository as the provider.
                 const hostFile = site && existsSync(join(site.dir, 'hosts', `${id}.yaml`)) ? join(site.dir, 'hosts', `${id}.yaml`) : null
-                const done = await installHost(hosts, options.tree!, { id, access: how, board: boardChoice(body.board), ca: lab.kernel.setting('ca.cert'), noToken: body.noToken === true, force: body.force === true }, null, say, shipped.bundle, undefined, hostFile ? { id, file: hostFile } : null, stop)
+                // The tree a host is set up from: a checkout when one is configured, else the pinned one fetched (once:
+                // kept under the state directory). Fetched inside the run, so the page's progress says what it is doing.
+                const tree = await boardctrlTree({ ...(options.vendor ?? {}), tree: options.tree, progress: say })
+                if (!tree) throw new BoardError('invalid', '这个 boardd 没有 boardctrl 的安装树：给 tree 设置，或让 boardd 有状态目录放下载的一份')
+                const done = await installHost(hosts, tree, { id, access: how, board: boardChoice(body.board), ca: lab.kernel.setting('ca.cert'), noToken: body.noToken === true, force: body.force === true }, null, say, shipped.bundle, options.hostTools ?? undefined, hostFile ? { id, file: hostFile } : null, stop)
                 // The site that went with the install may have changed the boards' boot marks: they are read again.
                 if (shipped.bundle) forgetBootMarks()
                 const revision = shipped.revision()
@@ -247,7 +266,7 @@ export function boardctrl(options: { bin?: string, stateDir?: string, sdk?: SdkR
         },
       }, {
         method: 'GET', path: '/api/boardctrl/boards', about: 'boardctrl 认识的板卡主机型号（有 GPIO 排针图的）：装主机时选',
-        handle: () => ({ boards: hostBoards(options.tree ?? null) }),
+        handle: () => ({ boards: hostBoards(cachedTree(options.vendor ?? {})) }),
       }, {
         method: 'GET', path: '/api/boardctrl/key', about: 'boardd 登录主机用的公钥（放到主机的 authorized_keys 里，就不用密码）',
         handle: async () => ({ key: hosts ? await hosts.publicKey() : null }),
@@ -342,11 +361,24 @@ const boardctrlModule: Module = {
     const settings = ctx.config
     return boardctrl({
       bin: text(settings, 'bin') ?? process.env.BOARDS_BOARDCTRL ?? ctx.shipped('externals/boardctrl/bin/boardctrl')
-        ?? ctx.shipped('externals/boardctrl/bin/bsp') ?? undefined,
+        ?? ctx.shipped('externals/boardctrl/bin/bsp') ?? 'boardctrl',
       stateDir: ctx.stateDir, instances: settings.instances === undefined ? [] : instances(settings, 'boardctrl'),
-      tree: ctx.shipped('externals/boardctrl/deploy/install.sh')?.replace(/\/deploy\/install\.sh$/, '') ?? null,
+      // A distribution that still carries the tree (a vendor's, or one made before 1.0) wins over a fetch; a checkout
+      // given as the setting wins over both.
+      tree: text(settings, 'tree') ?? ctx.shipped('externals/boardctrl/deploy/install.sh')?.replace(/\/deploy\/install\.sh$/, '') ?? null,
+      vendor: { stateDir: ctx.stateDir },
+      // Host tools a vendor market ships (a vendor flasher), found in the market that gave this module its copy.
+      hostTools: text(settings, 'hostTools') ?? hostToolsNear()
+        ?? (ctx.shipped('host-tools/host-tools.json') ? ctx.shipped('host-tools') : null),
     }).setup(lab, ctx)
   },
+}
+
+/** A market's own host tools: `host-tools/` beside the module's directory (`<market>/host-tools`), found from this
+ *  module's own file, which lives in that market's copy. Null when the market carries none. */
+function hostToolsNear(): string | null {
+  const dir = fileURLToPath(new URL('../host-tools', import.meta.url))
+  return existsSync(join(dir, 'host-tools.json')) ? dir : null
 }
 
 /** The module boardd loads: `boardctrl`, with the CLI the release ships. */
