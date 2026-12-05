@@ -65,6 +65,21 @@ export function cliName(): string {
   return found ? 'boardctrl' : 'bsp'
 }
 
+/** Whether this machine has a boardctrl CLI of its own (either name) to run without the tree a host was set up from. */
+export function cliOnPath(): boolean {
+  return (process.env.PATH ?? '').split(':').filter(Boolean).some(dir => existsSync(join(dir, 'boardctrl')) || existsSync(join(dir, 'bsp')))
+}
+
+/**
+ * The CLI a boardctrl call runs: the one given (a setting, the environment), or — read at the call, because the tree it
+ * names arrives with the first host install and a boardd started before it must pick it up — the tree a host was set up
+ * from (`tree`, see vendor.ts), or one on PATH. boardd's machine need not have boardctrl installed: a lab's host was set
+ * up from this very tree, and its CLI talks to the host over ssh.
+ */
+export function cliAt(given?: string | null, tree?: (() => string | null) | null): string {
+  return given || process.env.BOARDS_BOARDCTRL || tree?.() || cliName()
+}
+
 /**
  * `onStderr` gets the progress lines boardctrl prints while it works; `signal` kills it, and every process it started (the
  * driver aborts it only when there is nothing on the host left to wait for).
@@ -77,7 +92,9 @@ export type BoardctrlSpawner = (args: string[], env: NodeJS.ProcessEnv) => { str
  * `sshKey`: the key boardd logs in to hosts it set up with (boardctrld+ssh:// labs). `cancelGraceMs`: how long a cancelled
  * job's CLI may take to follow the job to its end before it is killed.
  */
-export interface BoardctrlOptions { bin?: string, run?: BoardctrlRunner, spawn?: BoardctrlSpawner, sshKey?: string, stateDir?: string, cancelGraceMs?: number }
+export interface BoardctrlOptions { bin?: string, run?: BoardctrlRunner, spawn?: BoardctrlSpawner, sshKey?: string, stateDir?: string, cancelGraceMs?: number,
+  /** The CLI of the tree a host was set up from, read at every call (the tree is fetched by the first install). */
+  treeCli?: () => string | null }
 
 /** How a board's boardctrl record may be changed from boardlab (`boardctrl dut set`); fields left out stay as they are. */
 export interface BoardctrlBoardChange {
@@ -105,10 +122,10 @@ export interface BoardctrlBackend extends Backend {
 
 export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
   // The board controller CLI; `bsp` is its old name, still installed on machines set up before the rename.
-  const bin = options.bin ?? process.env.BOARDS_BOARDCTRL ?? cliName()
-  const run: BoardctrlRunner = options.run ?? ((args, options) => runCli(bin, args, options))
+  const bin = () => cliAt(options.bin, options.treeCli)
+  const run: BoardctrlRunner = options.run ?? ((args, options) => runCli(bin(), args, options))
   const cancelGraceMs = options.cancelGraceMs
-  const start: BoardctrlSpawner = options.spawn ?? ((args, env) => spawnPipe(bin, args, env))
+  const start: BoardctrlSpawner = options.spawn ?? ((args, env) => spawnPipe(bin(), args, env))
 
   /**
    * `url` names a boardctrl host registry, `username` the hosts to use (`-r`), `password` the hosts' API token. Commands on a

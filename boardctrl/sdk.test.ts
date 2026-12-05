@@ -7,6 +7,7 @@ import { serve } from 'boardlab-core/server/http.ts'
 import { BoardsClient } from 'boardlab-core/shared/client.ts'
 import { sdkCommand } from './client.ts'
 import { sdkRunner, type SdkReach } from './sdk.ts'
+import { treeCli, type VendorPin } from './vendor.ts'
 import { Bench, dir, makeLab, sha, useTempDir } from '../test/bench.ts'
 
 useTempDir()
@@ -146,6 +147,20 @@ process.stdout.write('ok\\n')
       expect(await runner.run(['hosts'], { holder: 'claude:c', json: false, group: 'raw', reach: null, onOutput: () => {} })).toBe(0)
       expect(boardctrl.seen.at(-1)!.argv).toEqual(['hosts'])
     } finally { process.env.PATH = path }
+  })
+
+  it('runs the CLI of the tree a host was set up from, once the first install has fetched it', async () => {
+    // A distribution no longer ships the tree and boardd's machine has no `boardctrl`: the tree the lab's host was set
+    // up from has the CLI, and the call picks it up when the tree appears (the first host install fetches it).
+    const boardctrl = fakeBoardctrl()
+    const state = join(dir, 'state3')
+    const tree = join(state, 'boardctrl/vendor', 'abc1234')
+    mkdirSync(join(tree, 'deploy'), { recursive: true }); writeFileSync(join(tree, 'deploy/install.sh'), '#!/bin/bash\n')
+    mkdirSync(join(tree, 'bin')); symlinkSync(boardctrl.bin, join(tree, 'bin/boardctrl'))
+    const pin: VendorPin = { tree: { repository: 'https://github.com/rzbdz/boardctrl.git', commit: 'abc1234', sha256: '0'.repeat(64) } }
+    const runner = sdkRunner({ stateDir: state, treeCli: () => treeCli({ stateDir: state, pin }) })
+    expect(await runner.run(['hosts'], { holder: 'claude:t', json: false, group: 'raw', reach: null, onOutput: () => {} })).toBe(0)
+    expect(boardctrl.seen.at(-1)!.argv).toEqual(['hosts'])
   })
 
   it('hands a host command the lab\'s address and token, and leaves a command that names its own host alone', async () => {

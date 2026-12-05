@@ -148,12 +148,13 @@ export class Site {
 
   /**
    * `tree`: the boardctrl tree, whose shipped platforms the hosts layer under the site. `sshCommands`: the ways in for git over ssh.
-   * `bin`: the boardctrl CLI that fetches the site's images (none: images are not fetched).
+   * `bin`: the boardctrl CLI that fetches the site's images, read at every use — the tree it comes from arrives with
+   * the first host install (none: images are not fetched).
    */
   readonly dir: string
   private readonly settings: Settings
-  private readonly options: { tree?: string | null, sshCommands?: () => Promise<string[]>, bin?: string }
-  constructor(dir: string, settings: Settings, options: { tree?: string | null, sshCommands?: () => Promise<string[]>, bin?: string } = {}) {
+  private readonly options: { tree?: string | null, sshCommands?: () => Promise<string[]>, bin?: string | (() => string | null) }
+  constructor(dir: string, settings: Settings, options: { tree?: string | null, sshCommands?: () => Promise<string[]>, bin?: string | (() => string | null) } = {}) {
     this.dir = dir; this.settings = settings; this.options = options
   }
 

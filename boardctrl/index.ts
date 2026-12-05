@@ -8,8 +8,8 @@ import { createReadStream, existsSync, readdirSync, readFileSync, rmSync } from 
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EventStream, BoardError, instances, sha256File, hostsFor, text, type BoardLab as Lab, type Module, type PluginContext } from 'boardlab'
-import { boardctrlLab, FDL_STRATEGIES, type BoardctrlBackend, type BoardctrlBoardChange } from './driver.ts'
-import { boardctrlTree, cachedTree, type VendorOptions } from './vendor.ts'
+import { boardctrlLab, cliAt, cliOnPath, FDL_STRATEGIES, type BoardctrlBackend, type BoardctrlBoardChange } from './driver.ts'
+import { boardctrlTree, cachedTree, ensureTreeCli, treeCli, type VendorOptions } from './vendor.ts'
 import { hostUrl, statePath } from './address.ts'
 import { installHost, uninstallHost } from './provision.ts'
 import { forgetBootMarks } from './logs.ts'
@@ -30,6 +30,7 @@ export interface BoardctrlApi {
 
 /** The boardctrl tree a host is set up from: see vendor.ts (a checkout, or the pinned one fetched on first use). */
 export interface BoardctrlOptions {
+  /** The CLI, when one is named; absent, the tree's (vendor.ts) or one on PATH, read at every call. */
   bin?: string
   stateDir?: string
   sdk?: SdkRunner
@@ -46,12 +47,25 @@ export function boardctrl(options: BoardctrlOptions = {}): Module<BoardctrlApi> 
   return {
     id: 'boardctrl',
     title: 'boardctrl 板卡主机',
-    setup(lab) {
+    setup(lab, ctx) {
       const hosts = options.stateDir ? hostsFor(options.stateDir) : null
       const sshKey = hosts?.keyFile
-      for (const id of options.instances ?? ['boardctrl']) lab.backends.register(id, boardctrlLab({ bin: options.bin, sshKey, stateDir: options.stateDir }))
+      // The CLI every boardctrl call runs, read at the call: the tree a host was set up from arrives with the first
+      // install, and a boardd started before it picks it up then (vendor.ts, treeCli). A machine with no CLI at all — a
+      // boardd updated to a release that no longer carries the tree, its labs installed from it already — fetches the
+      // tree on the first call that needs it, so the next sync (a minute later) answers.
+      let fetching: Promise<string | null> | null = null
+      const treePart = (): string | null => {
+        const vendor = options.vendor, tree = treeCli(vendor ?? {})
+        if (tree || !vendor || options.bin || process.env.BOARDS_BOARDCTRL || cliOnPath()) return tree
+        fetching ??= ensureTreeCli(vendor, line => ctx.log(line))?.then(got => { fetching = null; return got }) ?? null
+        void fetching
+        return null
+      }
+      const cli = () => cliAt(options.bin, treePart)
+      for (const id of options.instances ?? ['boardctrl']) lab.backends.register(id, boardctrlLab({ bin: options.bin, treeCli: treePart, sshKey, stateDir: options.stateDir }))
       // A boardctrl lab is one board host: added on the page, set up there by installing boardctrld on the host over ssh.
-      lab.backends.offer({ kind: 'boardctrl', title: 'boardctrl 板卡主机', about: '一台接着板子的 Linux 机器（复位线、串口、下载口）：boardd 用 ssh 给它装上 boardctrld 并接入', create: () => boardctrlLab({ bin: options.bin, sshKey, stateDir: options.stateDir }) })
+      lab.backends.offer({ kind: 'boardctrl', title: 'boardctrl 板卡主机', about: '一台接着板子的 Linux 机器（复位线、串口、下载口）：boardd 用 ssh 给它装上 boardctrld 并接入', create: () => boardctrlLab({ bin: options.bin, treeCli: treePart, sshKey, stateDir: options.stateDir }) })
       const access = (body: Record<string, unknown>) => {
         const address = String(body.address ?? '').trim()
         if (!address) throw new BoardError('invalid', '要填主机地址：IP、域名或 ssh 配置里的名字')
@@ -60,7 +74,7 @@ export function boardctrl(options: BoardctrlOptions = {}): Module<BoardctrlApi> 
       // The site every host gets (SoC facts, the SDK catalog, hooks, images), kept here: see site.ts.
       // Its images are fetched with the same boardctrl CLI as everything else.
       const site = options.stateDir ? new Site(statePath(options.stateDir, 'boardctrl/site'), lab.kernel.settings('boardctrl.site', ['bsp.site']), {
-        tree: cachedTree(options.vendor ?? {}), sshCommands: hosts ? () => hosts.sshCommands() : undefined, bin: options.bin ?? process.env.BOARDS_BOARDCTRL ?? 'boardctrl',
+        tree: cachedTree(options.vendor ?? {}), sshCommands: hosts ? () => hosts.sshCommands() : undefined, bin: cli,
       }) : null
       // The image markets the site sets up (markets/<id>.yaml): read now and again after every change to the site's files.
       // A file that is not a market, or a market its driver refuses, is listed with what is wrong; the rest still load.
@@ -93,7 +107,7 @@ export function boardctrl(options: BoardctrlOptions = {}): Module<BoardctrlApi> 
         } : undefined
         return { bundle, revision: () => revision }
       }
-      const runner = options.sdk ?? (options.stateDir ? sdkRunner({ bin: options.bin, stateDir: options.stateDir }) : null)
+      const runner = options.sdk ?? (options.stateDir ? sdkRunner({ bin: options.bin, treeCli: treePart, stateDir: options.stateDir }) : null)
       const api: BoardctrlApi = {
         async sdk(holder, args, run) {
           if (!runner) throw new BoardError('invalid', '这个 boardd 没有 boardctrl 命令行，不能做 SDK 操作')
@@ -359,14 +373,20 @@ const boardctrlModule: Module = {
   was: ['bsp'],
   setup(lab, ctx: PluginContext) {
     const settings = ctx.config
+    // The tree a host is set up from: a distribution that still carries one (a vendor's, or one made before 1.0) wins
+    // over a fetch; a checkout given as the setting wins over both. Its CLI is the one boardd talks to hosts with, so it
+    // comes first on a machine that has no `boardctrl` installed of its own: a distribution no longer ships the tree, and
+    // the pinned copy is fetched by the first host install, kept under the state directory (vendor.ts).
+    const tree = text(settings, 'tree') ?? ctx.shipped('externals/boardctrl/deploy/install.sh')?.replace(/\/deploy\/install\.sh$/, '') ?? null
+    const vendor: VendorOptions = { stateDir: ctx.stateDir, tree }
+    // A distribution that still carries a CLI wins over a tree; a machine with its own `boardctrl` installed is found by
+    // the fallback. The tree's CLI is read at each call, since the first host install fetches the tree.
     return boardctrl({
-      bin: text(settings, 'bin') ?? process.env.BOARDS_BOARDCTRL ?? ctx.shipped('externals/boardctrl/bin/boardctrl')
-        ?? ctx.shipped('externals/boardctrl/bin/bsp') ?? 'boardctrl',
+      bin: text(settings, 'bin') ?? process.env.BOARDS_BOARDCTRL
+        ?? ctx.shipped('externals/boardctrl/bin/boardctrl') ?? ctx.shipped('externals/boardctrl/bin/bsp') ?? undefined,
       stateDir: ctx.stateDir, instances: settings.instances === undefined ? [] : instances(settings, 'boardctrl'),
-      // A distribution that still carries the tree (a vendor's, or one made before 1.0) wins over a fetch; a checkout
-      // given as the setting wins over both.
-      tree: text(settings, 'tree') ?? ctx.shipped('externals/boardctrl/deploy/install.sh')?.replace(/\/deploy\/install\.sh$/, '') ?? null,
-      vendor: { stateDir: ctx.stateDir },
+      tree,
+      vendor,
       // Host tools a vendor market ships (a vendor flasher), found in the market that gave this module its copy.
       hostTools: text(settings, 'hostTools') ?? hostToolsNear()
         ?? (ctx.shipped('host-tools/host-tools.json') ? ctx.shipped('host-tools') : null),

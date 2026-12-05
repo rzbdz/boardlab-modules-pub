@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
 /** `vendor.json` as this module ships it beside its entry. */
@@ -80,6 +80,38 @@ export function cachedTree(options: VendorOptions): string | null {
 }
 
 /**
+ * The boardctrl CLI of a tree a host was set up from (a checkout, or the pinned copy fetched once), for the calls that
+ * read a lab between installs: `dut list` at every sync, a console, an SDK command. A host is set up from this tree
+ * already; boardd does not need boardctrl installed on its own machine to talk to the host, and a distribution no
+ * longer carries one. Null when no tree is there yet — then a lab that was never installed cannot answer, and the
+ * install fetches the tree and puts it here.
+ */
+export function treeCli(options: VendorOptions): string | null {
+  const tree = cachedTree(options)
+  if (!tree) return null
+  for (const name of ['boardctrl', 'bsp']) {
+    const path = join(tree, 'bin', name)
+    if (existsSync(path)) return path
+  }
+  return null
+}
+
+/**
+ * Fetch the pinned tree because nothing else can run the CLI: a boardd updated to a release that no longer carries it,
+ * on a machine that has no boardctrl of its own, with labs installed from the tree already. The next lab sync answers
+ * once the fetch lands, so an update restores the labs without waiting for a host install. Null when there is nothing
+ * to fetch (a CLI is there, or no state directory or pin to fetch one with).
+ */
+export function ensureTreeCli(options: VendorOptions, log: (line: string) => void): Promise<string | null> | null {
+  if (treeCli(options) || !options.stateDir) return null
+  if (!(options.pin ?? shippedPin())) return null
+  return boardctrlTree(options).catch(error => {
+    log(`boardctrl 命令行没有取到：${(error as Error).message}`)
+    return null
+  })
+}
+
+/**
  * The boardctrl tree to set a host up from: the one given (a checkout, used as it is), or the pinned one, fetched and
  * verified on first use and kept under the state directory. Null when this boardd has neither the setting nor a state
  * directory to keep a fetch in.
@@ -105,6 +137,10 @@ export async function boardctrlTree(options: VendorOptions): Promise<string | nu
   rmSync(staging, { recursive: true, force: true })
   await untar(tarball, staging)
   await checkoutSubmodules(staging, pin, options, say)
+  // The CLI it carries is run from here (treeCli): a tarball that lost its mode bits (`tar` as another user, an
+  // unusual umask) must still give an executable.
+  const cli = join(staging, 'bin', 'boardctrl')
+  if (existsSync(cli)) chmodSync(cli, 0o755)
   rmSync(tree, { recursive: true, force: true })
   renameSync(staging, tree)
   return tree

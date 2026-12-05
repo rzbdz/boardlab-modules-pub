@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { cliName } from './driver.ts'
+import { cliAt } from './driver.ts'
 import { hostUrl, statePath } from './address.ts'
 
 export type SdkStream = 'stdout' | 'stderr'
@@ -79,10 +79,11 @@ function hasRouting(args: string[]): boolean {
     || arg.startsWith('--url=') || arg.startsWith('--remote=') || (arg.startsWith('-r') && arg.length > 2))
 }
 
-export function sdkRunner(options: { bin?: string, stateDir: string }): SdkRunner {
-  // The same CLI boardd's other boardctrl calls use: `boardctrl` when this machine has it, else `bsp`. A bare `boardctrl`
-  // would fail to spawn on a machine that has only the older name, and the command would never run.
-  const bin = options.bin ?? process.env.BOARDS_BOARDCTRL ?? cliName()
+export function sdkRunner(options: { bin?: string, stateDir: string, treeCli?: () => string | null }): SdkRunner {
+  // The same CLI boardd's other boardctrl calls use, resolved at every call: the setting, the environment, the tree a
+  // host was set up from (fetched by the first install), or one on PATH. A bare `boardctrl` would fail to spawn on a
+  // machine that has only the older name, and the command would never run.
+  const bin = () => cliAt(options.bin, options.treeCli)
   const site = statePath(options.stateDir, 'boardctrl/site')
   return {
     run: (args, { holder, json, group = 'sdk', onOutput, signal, reach = null }) => new Promise(resolve => {
@@ -110,7 +111,7 @@ export function sdkRunner(options: { bin?: string, stateDir: string }): SdkRunne
         return arg.startsWith('--remote=') ? `--remote=${mapped}` : mapped
       })
       const routed = reach && !hasRouting(args) ? ['-r', reach.hosts.map(host => host.name).join(',')] : []
-      const child = spawn(bin, [...(json ? ['--json'] : []), ...(group === 'raw' ? [] : [group]), ...routed, ...chosen], {
+      const child = spawn(bin(), [...(json ? ['--json'] : []), ...(group === 'raw' ? [] : [group]), ...routed, ...chosen], {
         // BOARDCTRL_CONFIG names the holder's own configuration directory: boardctrl keeps lease tokens next to it. The
         // `BSP_*` names are sent too, for a host's older boardctrl that only reads those. Leases taken through the raw
         // passthrough are `boardctrl:<holder>` — the holder name of the lease a board shows in boardctrl — which boardd sees as

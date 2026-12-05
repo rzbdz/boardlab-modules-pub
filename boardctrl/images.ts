@@ -29,7 +29,7 @@ const last = (run: Run) => (run.stderr || run.stdout).trim().split('\n').filter(
 /** What the images code needs from the site it belongs to. */
 export interface ImagesSite {
   dir: string
-  options: { bin?: string }
+  options: { bin?: string | (() => string | null) }
   settings: { get(key: string): string | null, set(key: string, value: string): void }
   /** The layers the hosts read, lowest first (the site's is last). */
   layers(): Array<{ name: string, root: string }>
@@ -69,7 +69,7 @@ export function usedImages(site: ImagesSite): Set<string> {
  * turn while some fail), and say what is still not there. Never throws: what went wrong is in the result, and kept.
  */
 export async function fetchImages(site: ImagesSite, say: (line: string) => void = () => {}): Promise<ImagesState | null> {
-  const bin = site.options.bin
+  const bin = typeof site.options.bin === 'function' ? site.options.bin() : site.options.bin
   if (!bin) return null
   // This copy is the CLI's site; no user file of the CLI's, so no registry layer the hosts would not have.
   const noRemotes = join(dirname(site.dir), 'no-remotes.json')

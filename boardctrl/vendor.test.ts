@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { boardctrlTree, cachedTree, codeload, type VendorPin } from './vendor.ts'
+import { boardctrlTree, cachedTree, codeload, ensureTreeCli, treeCli, type VendorPin } from './vendor.ts'
 
 /** A boardctrl tree on disk, as a fixture: just the files a host install reads. */
 function fixtureTree(): { dir: string, files: string[] } {
@@ -25,7 +25,7 @@ async function tarball(dir: string, top: string, out: string): Promise<void> {
   const staging = `${out}.stage`
   mkdirSync(join(staging, top), { recursive: true })
   // The fixture's own files (it is not a git checkout): the two the install reads.
-  for (const file of ['deploy/install.sh', 'REVISION', 'pyproject.toml']) {
+  for (const file of ['deploy/install.sh', 'REVISION', 'pyproject.toml', 'bin/boardctrl']) {
     if (!existsSync(join(dir, file))) continue
     mkdirSync(join(staging, top, file, '..'), { recursive: true })
     writeFileSync(join(staging, top, file), readFileSync(join(dir, file)))
@@ -108,5 +108,52 @@ describe('the boardctrl tree a host is set up from', () => {
     expect(pin.tree.commit).toMatch(/^[0-9a-f]{40}$/)
     expect(pin.tree.sha256).toMatch(/^[0-9a-f]{64}$/)
     expect(pin.submodules?.['providers/smtty/serial-mux']?.commit).toMatch(/^[0-9a-f]{40}$/)
+  })
+})
+
+describe('the CLI boardd talks to hosts with', () => {
+  /** A fetched tree as a host install leaves it: the installer's entry and the CLI. */
+  function cached(state: string, commit: string, name = 'boardctrl'): string {
+    const tree = join(state, 'boardctrl/vendor', commit)
+    mkdirSync(join(tree, 'deploy'), { recursive: true }); writeFileSync(join(tree, 'deploy/install.sh'), '#!/bin/bash\n')
+    if (name) { mkdirSync(join(tree, 'bin'), { recursive: true }); writeFileSync(join(tree, 'bin', name), '#!/bin/sh\n') }
+    return tree
+  }
+
+  it('is the tree a host was set up from, once it is there: no boardctrl has to be installed on boardd\'s machine', () => {
+    const state = mkdtempSync(join(tmpdir(), 'vendor-state-'))
+    const pin: VendorPin = { tree: { repository: 'https://github.com/rzbdz/boardctrl.git', commit: 'abc1234', sha256: '0'.repeat(64) } }
+    // Before the first install there is no tree: nothing to offer, and the caller falls back to a PATH lookup.
+    expect(treeCli({ stateDir: state, pin })).toBeNull()
+    const tree = cached(state, 'abc1234')
+    expect(treeCli({ stateDir: state, pin })).toBe(join(tree, 'bin/boardctrl'))
+    // A tree from before the rename has `bsp` and no `boardctrl`.
+    const old = mkdtempSync(join(tmpdir(), 'vendor-state-'))
+    mkdirSync(join(old, 'boardctrl/vendor/abc1234/deploy'), { recursive: true }); writeFileSync(join(old, 'boardctrl/vendor/abc1234/deploy/install.sh'), '#!/bin/bash\n')
+    mkdirSync(join(old, 'boardctrl/vendor/abc1234/bin'), { recursive: true }); writeFileSync(join(old, 'boardctrl/vendor/abc1234/bin/bsp'), '#!/bin/sh\n')
+    expect(treeCli({ stateDir: old, pin })).toBe(join(old, 'boardctrl/vendor/abc1234/bin/bsp'))
+  })
+
+  it('is fetched when nothing else can run it: an updated boardd whose labs were installed from the tree', async () => {
+    // The tarball carries the CLI as well as the installer: a boardd that has no boardctrl of its own fetches it once.
+    const state = mkdtempSync(join(tmpdir(), 'vendor-state-'))
+    const tree = fixtureTree()
+    mkdirSync(join(tree.dir, 'bin')); writeFileSync(join(tree.dir, 'bin/boardctrl'), '#!/bin/sh\n')
+    const { pin, treeTar } = await pinFor(tree)
+    const said: string[] = []
+    const fetching = ensureTreeCli({ stateDir: state, pin, download: async (_url, dest) => { writeFileSync(dest, readFileSync(treeTar)) } }, line => said.push(line))
+    expect(fetching).not.toBeNull()
+    expect(await fetching!).toBe(join(state, 'boardctrl/vendor/abc1234'))
+    expect(treeCli({ stateDir: state, pin })).toBe(join(state, 'boardctrl/vendor/abc1234', 'bin/boardctrl'))
+    // A CLI that is there is not fetched again; no state directory or pin: nothing to fetch with.
+    expect(ensureTreeCli({ stateDir: state, pin }, () => {})).toBeNull()
+    expect(ensureTreeCli({ stateDir: null, pin }, () => {})).toBeNull()
+  })
+
+  it('is the given checkout\'s, which wins over a fetched copy', () => {
+    const checkout = mkdtempSync(join(tmpdir(), 'vendor-checkout-'))
+    mkdirSync(join(checkout, 'deploy')); writeFileSync(join(checkout, 'deploy/install.sh'), '#!/bin/bash\n')
+    mkdirSync(join(checkout, 'bin')); writeFileSync(join(checkout, 'bin/boardctrl'), '#!/bin/sh\n')
+    expect(treeCli({ tree: checkout, stateDir: mkdtempSync(join(tmpdir(), 'vendor-state-')) })).toBe(join(checkout, 'bin/boardctrl'))
   })
 })
