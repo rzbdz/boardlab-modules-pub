@@ -158,7 +158,10 @@
       "entry": "home-assistant/catalog.ts",
       "ui": "home-assistant/ui.js",
       "inject": [],
-      "provide": []
+      "provide": [],
+      "requires": [
+        "local"
+      ]
     },
     {
       "id": "script-slots",
@@ -172,7 +175,10 @@
       "entry": "script-slots/catalog.ts",
       "ui": "script-slots/ui.js",
       "inject": [],
-      "provide": []
+      "provide": [],
+      "requires": [
+        "local"
+      ]
     },
     {
       "id": "boardctrl",

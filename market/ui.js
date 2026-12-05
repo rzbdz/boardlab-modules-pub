@@ -13,12 +13,12 @@ async function apply(change, canReload) {
   if (!canReload) return `${what}\u3002\u91CD\u542F boardd \u540E\u751F\u6548\uFF08\u5B83\u4E0D\u5728 supervisor \u4E0B\u8DD1\uFF0C\u9875\u9762\u4E0D\u80FD\u8BA9\u5B83\u6362\u4E00\u4E2A\u8FDB\u7A0B\uFF09\u3002`;
   try {
     const out = await call("POST", "api/market/reload", {});
-    return `${what}\u3002${out.message}\u3002\u65B0\u7684\u8FDE\u63A5\u5DF2\u7ECF\u6309\u65B0\u7684\u914D\u7F6E\u52A0\u8F7D\uFF1B\u9875\u9762\u4F1A\u81EA\u5DF1\u5237\u65B0\u3002`;
+    return `${what}\u3002${out.message}\u3002\u73B0\u5728\u5237\u65B0\u9875\u9762\uFF0C\u5C31\u80FD\u770B\u5230\u65B0\u7684\u6A21\u5757\u3002`;
   } catch (error) {
-    return `${what}\u3002\u91CD\u65B0\u52A0\u8F7D\u6CA1\u6210\u529F\uFF08${error.message}\uFF09\uFF1A\u70B9\u4E0B\u9762\u7684\u300C\u8BA9 boardd \u6309\u73B0\u5728\u7684\u914D\u7F6E\u91CD\u65B0\u52A0\u8F7D\u300D\u518D\u8BD5\u4E00\u6B21\u3002`;
+    return `${what}\u3002\u4F46\u5B83\u8FD8\u6CA1\u751F\u6548\uFF1A${error.message}`;
   }
 }
-var edges = (module) => [module.inject.length ? `\u8981 ${module.inject.join("\u3001")}` : "", module.provide.length ? `\u7ED9 ${module.provide.join("\u3001")}` : "", module.version ? module.version : ""].filter(Boolean).join(" \xB7 ");
+var edges = (module) => [module.requires.length ? `\u8981\u88C5 ${module.requires.join("\u3001")}` : "", module.inject.length ? `\u8981 ${module.inject.join("\u3001")}` : "", module.provide.length ? `\u7ED9 ${module.provide.join("\u3001")}` : "", module.version ? module.version : ""].filter(Boolean).join(" \xB7 ");
 var ui = {
   module: "market",
   views(state) {

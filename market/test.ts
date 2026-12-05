@@ -152,6 +152,29 @@ describe('the module market on the page', () => {
     await expect(call(lab, 'POST', '/api/market/uninstall', { id: 'probe' })).rejects.toMatchObject({ code: 'not-found' })
   })
 
+  it('says a module needs another module that is not installed, and who needs one being uninstalled', async () => {
+    // A module whose code says `requires: ['local']` says so in the manifest too: an install reads the manifest, never
+    // the code, so a dependency left out is a module the person is told is installed and that only waits at next start.
+    const lab = labAt('requires', ['system'])
+    const repo = marketRepo('requires')
+    await call(lab, 'POST', '/api/market/add', { id: 'pub', url: repo })
+    const file = join(state, 'markets', 'pub', 'market.json')
+    mkdirSync(join(state, 'markets', 'pub', 'local'), { recursive: true })
+    writeFileSync(join(state, 'markets', 'pub', 'local', 'module.js'), 'export default { id: "local", title: "本机", requires: ["system"], setup: () => ({}) }')
+    const modules = [
+      { id: 'local', title: '本机', tags: [], inject: [], provide: [], entry: 'local/module.js' },
+      { id: 'slot-driver', title: '槽位', tags: [], requires: ['local'], inject: [], provide: [], entry: 'probe/module.js' },
+    ]
+    writeFileSync(file, JSON.stringify({ modules }))
+    const alone = await call(lab, 'POST', '/api/market/install', { id: 'slot-driver' }) as { message: string, missing: string[] }
+    expect(alone.message).toContain('它要的模块 local 还没有装上')
+    expect(alone.missing).toEqual(['local'])
+    await call(lab, 'POST', '/api/market/install', { id: 'local' })
+    expect((await call(lab, 'POST', '/api/market/install', { id: 'slot-driver' }) as { message: string }).message).not.toContain('还没有装上')
+    const removed = await call(lab, 'POST', '/api/market/uninstall', { id: 'local' }) as { message: string, waiting: string[] }
+    expect(removed.message).toContain('slot-driver 要它这个模块')
+  })
+
   it('keeps what the configuration had besides modules, and refuses a file that is not one', async () => {
     const lab = labAt('keep')
     const repo = marketRepo('kept')
@@ -216,7 +239,7 @@ describe('the module market on the page', () => {
     const repo = marketRepo('applied')
     await call(lab, 'POST', '/api/market/add', { id: 'pub', url: repo })
     const asked: string[] = []
-    lab.reloader = why => { asked.push(why) }
+    lab.reloader = async why => { asked.push(why); return true }
     // The page's own operation: the same endpoints a person's click reaches, then the worker that loads them.
     // The view draws what its last read holds: that read is the page's own `call` (through fetch), so the test answers
     // it here from the lab — the same shape a browser gets.
@@ -256,16 +279,20 @@ describe('the module market on the page', () => {
     globalThis.fetch = realFetch
   })
 
-  it('reloads only where boardd has a supervisor, and only for a person', async () => {
+  it('reloads only where boardd has a supervisor, and says it applied only once the new worker serves', async () => {
     const lab = labAt('reload')
     // No supervisor in a test: the page says so rather than pretending the install took effect.
     await expect(call(lab, 'POST', '/api/market/reload', {})).rejects.toMatchObject({ code: 'invalid' })
     await expect(call(lab, 'POST', '/api/market/reload', {}, 'claude:task-1')).rejects.toMatchObject({ code: 'forbidden' })
     const asked: string[] = []
-    lab.reloader = why => { asked.push(why) }
-    expect(await call(lab, 'POST', '/api/market/reload', {})).toMatchObject({ reloading: true })
+    lab.reloader = async why => { asked.push(why); return true }
+    expect(await call(lab, 'POST', '/api/market/reload', {})).toMatchObject({ reloading: true, applied: true })
     expect(asked).toHaveLength(1)
     // The state says whether the page can offer the button at all.
     expect((await call(lab, 'GET', '/api/market') as MarketState).canReload).toBe(true)
+    // A supervisor whose new worker does not come up says so: a page told "applied" would be showing a change that is
+    // not there, which is what the install looked like as "nothing happened".
+    lab.reloader = async () => false
+    await expect(call(lab, 'POST', '/api/market/reload', {})).rejects.toMatchObject({ code: 'invalid' })
   })
 })

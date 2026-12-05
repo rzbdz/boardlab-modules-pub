@@ -127,14 +127,21 @@ export const market: Module<{ list: typeof list }> = {
           if (offering.length > 1) throw new BoardError('invalid', `${id} 有几个市场都提供：${offering.map(item => item.id).join('、')}（留一个市场再装）`)
           const market = offering[0]!
           const offered = market.modules.find(module => module.id === id)!
-          // What it needs has to be loaded too: the module says which services it takes, and whose ids those are is the
-          // configuration's to answer — so this checks that something already selected provides each of them.
+          // What it needs has to be loaded too: modules it names (`requires`, what its code says) and services others
+          // provide (`inject`) — the configuration is asked, before it is written, so an install never says "done" for
+          // a module that will only wait at the next start.
+          const config = readModulesConfig(stateDir, ctx.configFile, available)
+          const missingModules = offered.requires.filter(other => !(other in config.modules))
           const provided = providers()
-          const missing = offered.inject.filter(name => !provided.has(name))
+          const missingServices = offered.inject.filter(name => !provided.has(name))
           const settings = raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings) ? raw.settings as Record<string, unknown> : {}
           writeModuleConfig(stateDir, ctx.configFile, id, settings, available)
-          const note = missing.length ? `；它要的 ${missing.join('、')} 还没有模块提供，加载时会等着或起不来` : ''
-          return { installed: id, market: market.id, needs: offered.inject, missing, message: `装了 ${id}（来自 ${market.id}）${note}` }
+          const notes = [
+            missingModules.length ? `它要的模块 ${missingModules.join('、')} 还没有装上` : '',
+            missingServices.length ? `它要的 ${missingServices.join('、')} 还没有模块提供` : '',
+          ].filter(Boolean)
+          const note = notes.length ? `；${notes.join('；')}，加载时会等着或起不来` : ''
+          return { installed: id, market: market.id, needs: offered.inject, missing: [...missingModules, ...missingServices], message: `装了 ${id}（来自 ${market.id}）${note}` }
         },
       },
       {
@@ -152,19 +159,24 @@ export const market: Module<{ list: typeof list }> = {
           const offered = new Map(marketsOnDisk(stateDir).markets.flatMap(item => item.modules).map(module => [module.id, module]))
           const gone = new Set([id, ...(offered.get(id)?.provide ?? [])])
           const waiting = Object.keys(config.modules).filter(other => other !== id && (offered.get(other)?.inject ?? []).some(name => gone.has(name)))
+          const needing = Object.keys(config.modules).filter(other => other !== id && (offered.get(other)?.requires ?? []).includes(id))
           writeModuleConfig(stateDir, ctx.configFile, id, null, available)
-          const note = waiting.length ? `；${waiting.join('、')} 要它提供的服务，加载时会等着或起不来` : ''
+          const notes = [waiting.length ? `${waiting.join('、')} 要它提供的服务` : '', needing.length ? `${needing.join('、')} 要它这个模块` : ''].filter(Boolean)
+          const note = notes.length ? `；${notes.join('；')}，加载时会等着或起不来` : ''
           return { removed: id, waiting, message: `卸了 ${id}：设置也一起删了，代码还在市场里，要装回来就再点一次${note}` }
         },
       },
       {
         method: 'POST', path: '/api/market/reload',
         about: '让 boardd 按现在的配置重新加载（body: {}）：有 supervisor 时新进程接手新连接，旧进程跑完手上的任务再退',
-        handle: ({ caller }) => {
+        handle: async ({ caller }) => {
           if (!isHuman(caller.holder)) throw new BoardError('forbidden', '让 boardd 重新加载要人来做')
           if (!lab.reloader) throw new BoardError('invalid', '这个 boardd 不在 supervisor 下跑（比如从源码直接 serve）：手动重启它才能加载新的配置')
-          lab.reloader('配置里的模块变了')
-          return { reloading: true, message: '正在换一个按新配置加载的 boardd：新连接去新的，旧的跑完手上的任务再退' }
+          // The answer comes when the new worker serves: a page that said "applied" before that would be saying it
+          // about nothing, which is what "I installed it and nothing changed" was.
+          const took = await lab.reloader('配置里的模块变了')
+          if (!took) throw new BoardError('invalid', '新的 boardd 没能起来，还在用旧的：点下面的「让 boardd 按现在的配置重新加载」再试一次，或者手动重启它')
+          return { reloading: true, applied: true, message: '新的 boardd 已经在按现在的配置加载，新连接去它那里；旧的跑完手上的任务再退' }
         },
       },
       {

@@ -11,7 +11,7 @@
  */
 import { action, call, notice, text, type Element, type ModuleUi, type PageState, type View } from 'boardlab/ui'
 
-interface Offered { id: string, title: string, about: string, tags: string[], inject: string[], provide: string[], version: string | null }
+interface Offered { id: string, title: string, about: string, tags: string[], requires: string[], inject: string[], provide: string[], version: string | null }
 interface Market { id: string, url: string, branch: string | null, commit: string | null, modules: Offered[], problems: string[] }
 interface Markets { markets: Market[], problems: string[], selected: string[], canReload: boolean }
 
@@ -31,15 +31,16 @@ async function apply(change: () => Promise<string>, canReload: boolean | undefin
   await load()
   if (!canReload) return `${what}。重启 boardd 后生效（它不在 supervisor 下跑，页面不能让它换一个进程）。`
   try {
+    // The answer comes once the new worker really serves: this is the page that asked, and it says so only then.
     const out = await call<{ message: string }>('POST', 'api/market/reload', {})
-    return `${what}。${out.message}。新的连接已经按新的配置加载；页面会自己刷新。`
+    return `${what}。${out.message}。现在刷新页面，就能看到新的模块。`
   } catch (error) {
-    return `${what}。重新加载没成功（${(error as Error).message}）：点下面的「让 boardd 按现在的配置重新加载」再试一次。`
+    return `${what}。但它还没生效：${(error as Error).message}`
   }
 }
 
 /** What a module needs and offers, in one line, so a person can see why installing it may bring something else along. */
-const edges = (module: Offered) => [module.inject.length ? `要 ${module.inject.join('、')}` : '', module.provide.length ? `给 ${module.provide.join('、')}` : '', module.version ? module.version : ''].filter(Boolean).join(' · ')
+const edges = (module: Offered) => [module.requires.length ? `要装 ${module.requires.join('、')}` : '', module.inject.length ? `要 ${module.inject.join('、')}` : '', module.provide.length ? `给 ${module.provide.join('、')}` : '', module.version ? module.version : ''].filter(Boolean).join(' · ')
 
 export const ui: ModuleUi = {
   module: 'market',
