@@ -8,10 +8,10 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Hosts } from 'boardlab-core/shared/ssh.ts'
-import { installHost } from './boardctrl/provision.ts'
-import { hostArch, readHostTools } from './boardctrl/host-tools.ts'
-import { statePath } from './boardctrl/address.ts'
-import { dir, useTempDir } from './bench.ts'
+import { installHost } from './provision.ts'
+import { hostArch, readHostTools } from './host-tools.ts'
+import { statePath } from './address.ts'
+import { dir, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { build } from 'esbuild'
 
-const here = import.meta.dirname
+const here = resolve(import.meta.dirname, '..')
 const manifest = JSON.parse(readFileSync(join(here, 'market.json'), 'utf8')) as {
   modules: Array<{ id: string, ui?: string, cli?: string, entry: string }>
 }
@@ -76,8 +76,10 @@ describe('nothing in what is published is a credential', () => {
   const FILES = /\.(ts|js|json|md)$/
   const WEBHOOK = /open-apis\/bot\/v2\/hook\/([0-9a-fA-F-]{8,})/
   it('carries no webhook but a placeholder one', () => {
-    for (const path of execFileSync('git', ['ls-files'], { cwd: here, encoding: 'utf8' }).split('\n').filter(Boolean)) {
-      if (!FILES.test(path)) continue
+    // Every tracked file of the repository, read where it is now: a file moved between directories is still checked.
+    // A path of the index that is not on disk (deleted, its move not committed yet) is not a file of the tree.
+    for (const path of execFileSync('git', ['ls-files', '-z'], { cwd: here, encoding: 'utf8' }).split('\0').filter(Boolean)) {
+      if (!FILES.test(path) || !existsSync(join(here, path))) continue
       for (const match of readFileSync(join(here, path), 'utf8').matchAll(new RegExp(WEBHOOK, 'g'))) {
         expect(match[1], `${path}: a webhook in a public file is a credential`).toMatch(/^0[0-9a-f]{7}-0{4}-0{4}-0{4}-0{12}$/)
       }

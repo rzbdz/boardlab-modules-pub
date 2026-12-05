@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:net'
-import { groupEntities, homeAssistant } from './home-assistant/client.ts'
-import { Bench, ha, scanner, service, shipFirmware, slotsOf, useTempDir } from './bench.ts'
+import { groupEntities, homeAssistant } from './client.ts'
+import { Bench, ha, scanner, service, shipFirmware, slotsOf, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

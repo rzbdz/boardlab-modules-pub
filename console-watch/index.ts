@@ -286,3 +286,6 @@ export function consoleWatch(options: { tickMs?: number } = {}): Module<{ watche
     },
   }
 }
+
+/** The module boardd loads: `console-watch`, made with its defaults. */
+export default consoleWatch()

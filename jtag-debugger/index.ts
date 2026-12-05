@@ -731,3 +731,5 @@ export function readHosts(settings: JtagSettings | undefined, config: Record<str
   return hosts
 }
 
+/** The module boardd loads: `jtag-debugger`, made with its defaults. */
+export default module()

@@ -7,6 +7,8 @@ import { BoardError, type Module } from 'boardlab'
 import type { ScriptRunner } from '../local/hardware.ts'
 import { LOCAL, type LocalApi } from '../local/index.ts'
 import { slotKey } from '../local/slots.ts'
+import { number, type PluginContext } from 'boardlab'
+import { scriptRunner } from '../local/hardware.ts'
 
 /** Power-cycling through a smart plug can take a while; anything longer is treated as hung. */
 const SCRIPT_TIMEOUT_MS = 120_000
@@ -88,3 +90,17 @@ export function scriptSlots(options: { runner: ScriptRunner, timeoutMs?: number 
     },
   }
 }
+
+/** The module boardd loads: `script-slots`, with this machine's script runner and the `timeoutMs` its entry is given. */
+const scriptSlotsModule: Module = {
+  id: 'script-slots',
+  title: '脚本槽位',
+  about: '脚本驱动的槽位（需要 local；timeoutMs：一次脚本最多跑多久）',
+  requires: ['local'],
+  setup(lab, ctx: PluginContext) {
+    return scriptSlots({ runner: scriptRunner, timeoutMs: number(ctx.config, 'timeoutMs') }).setup(lab, ctx)
+  },
+}
+
+/** The module boardd loads: `script-slots`, with the `timeoutMs` its entry is given. */
+export default scriptSlotsModule

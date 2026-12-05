@@ -7,7 +7,7 @@ import type { HaDiscovery, HaSettings } from './shared.ts'
 import { required, transaction, BoardError, type Module } from 'boardlab'
 import { LOCAL, type LocalApi } from '../local/index.ts'
 import type { SlotDriver } from '../local/slots.ts'
-import type { HaClient, HaConfig } from './client.ts'
+import { homeAssistant as client, type HaClient, type HaConfig } from './client.ts'
 
 export interface HomeAssistantApi {
   enabled(): boolean
@@ -158,3 +158,6 @@ export function homeAssistant(options: { client: HaClient }): Module<HomeAssista
     },
   }
 }
+
+/** The module boardd loads: `home-assistant`, with this machine's client. */
+export default homeAssistant({ client })

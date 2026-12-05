@@ -12,8 +12,8 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import type { Backend } from 'boardlab-core/core/backend.ts'
-import { boardctrl } from './boardctrl/index.ts'
-import { dir, useTempDir } from './bench.ts'
+import { boardctrl } from './index.ts'
+import { dir, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

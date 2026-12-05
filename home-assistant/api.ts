@@ -1,6 +1,6 @@
 /** CLI access to the Home Assistant module's HTTP contract, separate from its server-side HA network client. */
 import type { BoardsClient } from 'boardlab'
-import type { HaSettings } from './home-assistant/shared.ts'
+import type { HaSettings } from './shared.ts'
 
 export function homeAssistantClient(client: BoardsClient) {
   return {

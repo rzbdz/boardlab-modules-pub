@@ -1,7 +1,7 @@
 /** The script-slots module's commands: slots driven by scripts. */
 import { readFileSync } from 'node:fs'
 import { type RemoteCommand, type RemoteCommandGroup } from 'boardlab'
-import { scriptSlotsClient } from '../script-slots-client.ts'
+import { scriptSlotsClient } from './client.ts'
 
 const slot: RemoteCommand = {
   name: 'slot',

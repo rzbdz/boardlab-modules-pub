@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
-import { Bench, dir, makeLab, scanner, service, useTempDir } from './bench.ts'
+import { Bench, dir, makeLab, scanner, service, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

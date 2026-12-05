@@ -5,9 +5,9 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { serve } from 'boardlab-core/server/http.ts'
 import { BoardsClient } from 'boardlab-core/shared/client.ts'
-import { sdkCommand } from './boardctrl-client.ts'
-import { sdkRunner, type SdkReach } from './boardctrl/sdk.ts'
-import { Bench, dir, makeLab, sha, useTempDir } from './bench.ts'
+import { sdkCommand } from './client.ts'
+import { sdkRunner, type SdkReach } from './sdk.ts'
+import { Bench, dir, makeLab, sha, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

@@ -1,7 +1,8 @@
 /**
  * The market's own tests: a module's behaviour, and its part of the page, run against the core the market was written
  * for. A module imports `boardlab` (core's SDK) and `boardlab/ui`; its own test may also reach the core directly
- * (`boardlab-core/…`), as the distribution's tests do, to build a lab around the module.
+ * (`boardlab-core/…`), as the distribution's tests do, to build a lab around the module. A module's tests live beside it
+ * (`<module>/test.ts`, `<module>/*.test.ts`, `<module>/ui.test.ts`); what they share is `test/bench.ts`.
  */
 import { defineConfig } from 'vitest/config'
 import { resolve } from 'node:path'
@@ -17,5 +18,5 @@ export default defineConfig({
       { find: /^boardlab$/, replacement: resolve(boardlab, 'core/src/sdk.ts') },
     ],
   },
-  test: { include: ['market.test.ts', '*/test.ts', '*/ui.test.ts', '*.test.ts'], environment: 'node' },
+  test: { include: ['*/test.ts', '*/ui.test.ts', '*/*.test.ts'], environment: 'node' },
 })

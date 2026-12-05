@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BoardsClient } from 'boardlab-core/shared/client.ts'
 import type { CommandContext } from 'boardlab-core/cli/command.ts'
-import { commands } from './boardctrl/cli.ts'
+import { commands } from './cli.ts'
 
 const doc = (kind: string, id: string, fields: Record<string, string>, layer = 'site') =>
   ({ kind, id, file: `${kind}/${id}.yaml`, layer, text: `id: ${id}\n`, fields })

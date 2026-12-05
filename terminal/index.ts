@@ -205,3 +205,6 @@ export function terminal(options: { tmux?: string, python?: string, tmuxDir?: st
     },
   }
 }
+
+/** The module boardd loads: `terminal`, made with its defaults. */
+export default terminal()

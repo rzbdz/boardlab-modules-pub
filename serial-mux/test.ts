@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { mkdirSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
-import { encodeMessage, FrameDecoder, SerialMux } from './serial-mux/client.ts'
-import { dir, useTempDir } from './bench.ts'
+import { encodeMessage, FrameDecoder, SerialMux } from './client.ts'
+import { dir, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

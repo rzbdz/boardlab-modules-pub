@@ -1,6 +1,6 @@
 /** CLI access to the local module's HTTP contract. */
 import type { BoardsClient } from 'boardlab'
-import type { Scan } from './local/shared.ts'
+import type { Scan } from './shared.ts'
 
 export function localClient(client: BoardsClient) {
   return {

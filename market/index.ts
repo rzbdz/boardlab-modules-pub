@@ -232,3 +232,6 @@ export const market: Module<{ list: typeof list }> = {
     return { list: () => list(stateDir, ctx.configFile, !!lab.reloader, available) }
   },
 }
+
+/** The module boardd loads: `market`. */
+export default market

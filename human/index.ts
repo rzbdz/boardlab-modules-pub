@@ -123,3 +123,6 @@ export const human: Module<{ inbox(): HumanInbox, list(): HumanRequest[], find(i
     return { inbox, list: () => archive.list('open', 1000), find, archive }
   },
 }
+
+/** The module boardd loads: `human`. */
+export default human

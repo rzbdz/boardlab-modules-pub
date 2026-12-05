@@ -8,7 +8,7 @@
         "images",
         "market"
       ],
-      "entry": "nexus-images/module.ts",
+      "entry": "nexus-images/index.ts",
       "inject": [],
       "provide": []
     },
@@ -141,7 +141,7 @@
         "boards",
         "serial"
       ],
-      "entry": "local/catalog.ts",
+      "entry": "local/index.ts",
       "ui": "local/ui.js",
       "inject": [],
       "provide": []
@@ -155,7 +155,7 @@
         "boards",
         "home-assistant"
       ],
-      "entry": "home-assistant/catalog.ts",
+      "entry": "home-assistant/index.ts",
       "ui": "home-assistant/ui.js",
       "inject": [],
       "provide": [],
@@ -172,7 +172,7 @@
         "boards",
         "script"
       ],
-      "entry": "script-slots/catalog.ts",
+      "entry": "script-slots/index.ts",
       "ui": "script-slots/ui.js",
       "inject": [],
       "provide": [],
@@ -190,7 +190,7 @@
         "boardctrl",
         "sdk"
       ],
-      "entry": "boardctrl/catalog.ts",
+      "entry": "boardctrl/index.ts",
       "ui": "boardctrl/ui.js",
       "cli": "boardctrl/cli.ts",
       "inject": [],

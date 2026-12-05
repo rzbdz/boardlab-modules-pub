@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { BoardLab } from 'boardlab-core/core/lab.ts'
-import { Bench, ha, scanner, service, shipFirmware, slotsOf, useTempDir } from './bench.ts'
+import { Bench, ha, scanner, service, shipFirmware, slotsOf, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

@@ -128,3 +128,6 @@ export const feedback: Module<{ inbox(): FeedbackInbox, list(): Feedback[] }> = 
     return { inbox, list: () => list('open', 1000) }
   },
 }
+
+/** The module boardd loads: `feedback`. */
+export default feedback

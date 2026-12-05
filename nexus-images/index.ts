@@ -215,3 +215,6 @@ export function nexusImages(): Module {
     },
   }
 }
+
+/** The module boardd loads: `nexus-images`, made with its defaults. */
+export default nexusImages()

@@ -431,3 +431,6 @@ export function alerts(options: AlertOptions = {}): Module<{ raise(alert: { topi
     },
   }
 }
+
+/** The module boardd loads: `alerts`, made with its defaults. */
+export default alerts()

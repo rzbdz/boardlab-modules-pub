@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { BoardsApiError, installedAgentSkills, noAgentsMessage, write, type BoardsClient, type Command, type CommandGroup, type RemoteContext } from 'boardlab'
-import { sdkCommand as sdkStream, sdkFollowing } from '../boardctrl-client.ts'
+import { sdkCommand as sdkStream, sdkFollowing } from './client.ts'
 
 interface SkillSummary { id: string, layer: string, file: string, title: string }
 interface SkillText { id: string, layer: string, text: string }

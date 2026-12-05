@@ -1,6 +1,6 @@
 /** The local module's commands: scanning this machine's slots. */
 import type { Scan } from './shared.ts'
-import { localClient } from '../local-client.ts'
+import { localClient } from './client.ts'
 import { confirm, type RemoteCommand, type RemoteCommandGroup } from 'boardlab'
 
 function printScan(scan: Scan) {

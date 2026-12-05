@@ -27,3 +27,6 @@ export function boardlab(options: HostOptions & { instances?: string[] } = {}): 
     },
   }
 }
+
+/** The module boardd loads: `boardlab`, made with its defaults. */
+export default boardlab()

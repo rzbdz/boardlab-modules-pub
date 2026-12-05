@@ -4,11 +4,11 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { CancelledError } from 'boardlab-core/core/errors.ts'
-import { adapterPortName, diffUsb, listSerialAdapters, runGroup, type SerialAdapter } from './local/hardware.ts'
-import { local } from './local/index.ts'
-import { scriptSlots } from './script-slots/index.ts'
-import { SerialMux, startAlias } from './serial-mux/client.ts'
-import { Bench, dir, makeLab, service, shipFirmware, useTempDir } from './bench.ts'
+import { adapterPortName, diffUsb, listSerialAdapters, runGroup, type SerialAdapter } from './hardware.ts'
+import { local } from './index.ts'
+import { scriptSlots } from '../script-slots/index.ts'
+import { SerialMux, startAlias } from '../serial-mux/client.ts'
+import { Bench, dir, makeLab, service, shipFirmware, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

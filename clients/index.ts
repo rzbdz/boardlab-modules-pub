@@ -248,3 +248,6 @@ function optionsOf(settings: Record<string, unknown>, ctx: PluginContext): Clien
     node: ARCH[process.arch] ? { path: process.execPath, arch: ARCH[process.arch]! } : null,
   }
 }
+
+/** The module boardd loads: `clients`. */
+export default clients

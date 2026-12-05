@@ -1,7 +1,7 @@
 /** The home-assistant module's commands: its access, and switching it on or off. */
 import { readFileSync } from 'node:fs'
 import { type RemoteCommand, type RemoteCommandGroup } from 'boardlab'
-import { homeAssistantClient } from '../home-assistant-client.ts'
+import { homeAssistantClient } from './api.ts'
 
 const ha: RemoteCommand = {
   name: 'ha', usage: ['ha set <url> [--token-stdin] | ha test | ha on | ha off\t验证通过后自动从 HA 同步槽位；off 不再用 HA 控制器、隐藏它的槽位'],

@@ -17,10 +17,10 @@ import type { Settings } from 'boardlab-core/core/kernel.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { Hosts } from 'boardlab-core/shared/ssh.ts'
 import { CancelledError } from 'boardlab'
-import { boardctrl } from './boardctrl/index.ts'
-import { installHost, syncHost } from './boardctrl/provision.ts'
-import { Site } from './boardctrl/site.ts'
-import { dir, useTempDir } from './bench.ts'
+import { boardctrl } from './index.ts'
+import { installHost, syncHost } from './provision.ts'
+import { Site } from './site.ts'
+import { dir, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 
@@ -28,7 +28,7 @@ useTempDir()
  * boardctrl's own example site, which ships in the distribution's `externals/boardctrl`: beside this market's checkout
  * by default (both are siblings under the workspace), or wherever BOARDLAB_BOARDCTRL points.
  */
-const EXAMPLE = process.env.BOARDLAB_BOARDCTRL ?? join(import.meta.dirname, '..', 'better-boardlab', 'externals', 'boardctrl')
+const EXAMPLE = process.env.BOARDLAB_BOARDCTRL ?? join(import.meta.dirname, '..', '..', 'better-boardlab', 'externals', 'boardctrl')
 const SITE = join(EXAMPLE, 'tests', 'fixtures', 'site')
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=tester', '-c', 'user.email=t@example.test', ...args], { cwd, encoding: 'utf8' }).trim()
 
@@ -845,7 +845,7 @@ echo "token-len \${#token}"; echo "BSPD-READY lab1 8765 f61b6f8"
     expect(settings.hasPassword).toBe(false)
     expect(lab.backends.config('lab1').password).toBe('')
     // The reinstall form starts where the host is: without a token.
-    const { ui } = await import('./boardctrl/ui.ts')
+    const { ui } = await import('./ui.ts')
     const view = ui.views({ boards: [], labs: [settings], modules: [] } as never, {}).find(item => item.id === 'boardctrl-hosts')!
     const list = view.body.find(element => element.kind === 'list') as { items: Array<{ actions: Array<{ id: string, body?: () => Array<{ kind: string, fields?: Array<{ id: string, initial?: unknown }> }> }> }> }
     const form = list.items[0]!.actions.find(item => item.id === 'reinstall')!.body!().find(element => element.kind === 'form')!

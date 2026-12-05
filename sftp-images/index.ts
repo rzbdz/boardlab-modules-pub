@@ -141,3 +141,6 @@ export function sftpImages(reach?: (access: Access) => Promise<Executor>): Modul
     },
   }
 }
+
+/** The module boardd loads: `sftp-images`, made with its defaults. */
+export default sftpImages()

@@ -1,6 +1,6 @@
 /** CLI access to the script-slots module's HTTP contract. */
 import type { BoardsClient } from 'boardlab'
-import type { Slot } from './local/shared.ts'
+import type { Slot } from '../local/shared.ts'
 
 export function scriptSlotsClient(client: BoardsClient) {
   return {

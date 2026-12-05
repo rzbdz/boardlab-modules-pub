@@ -32,7 +32,7 @@ function marketRepo(name: string): string {
   const at = join(dir(), name)
   mkdirSync(join(at, 'probe'), { recursive: true })
   writeFileSync(join(at, 'market.json'), JSON.stringify({ modules: [{ id: 'probe', title: '探针', tags: ['content'], inject: [], provide: [] }] }))
-  writeFileSync(join(at, 'probe/module.js'), 'export default { id: "probe", title: "探针", setup: () => ({}) }')
+  writeFileSync(join(at, 'probe/index.js'), 'export default { id: "probe", title: "探针", setup: () => ({}) }')
   git(at, 'init', '-q', '-b', 'main'); git(at, 'add', '-A'); git(at, 'commit', '-q', '-m', 'market')
   return at
 }
@@ -83,7 +83,7 @@ describe('the module market on the page', () => {
     const manifest = JSON.parse(execFileSync('cat', [join(repo, 'market.json')], { encoding: 'utf8' })) as { modules: unknown[] }
     manifest.modules.push({ id: 'extra', title: '新模块' })
     writeFileSync(join(repo, 'market.json'), JSON.stringify(manifest))
-    writeFileSync(join(repo, 'extra/module.js'), 'export default { id: "extra", title: "新模块", setup: () => ({}) }')
+    writeFileSync(join(repo, 'extra/index.js'), 'export default { id: "extra", title: "新模块", setup: () => ({}) }')
     git(repo, 'add', '-A'); git(repo, 'commit', '-q', '-m', 'more')
     // An agent may not swap what runs on the machine.
     await expect(call(lab, 'POST', '/api/market/update', {}, 'claude:task-1')).rejects.toMatchObject({ code: 'forbidden' })
@@ -160,10 +160,10 @@ describe('the module market on the page', () => {
     await call(lab, 'POST', '/api/market/add', { id: 'pub', url: repo })
     const file = join(state, 'markets', 'pub', 'market.json')
     mkdirSync(join(state, 'markets', 'pub', 'local'), { recursive: true })
-    writeFileSync(join(state, 'markets', 'pub', 'local', 'module.js'), 'export default { id: "local", title: "本机", requires: ["system"], setup: () => ({}) }')
+    writeFileSync(join(state, 'markets', 'pub', 'local', 'index.js'), 'export default { id: "local", title: "本机", requires: ["system"], setup: () => ({}) }')
     const modules = [
-      { id: 'local', title: '本机', tags: [], inject: [], provide: [], entry: 'local/module.js' },
-      { id: 'slot-driver', title: '槽位', tags: [], requires: ['local'], inject: [], provide: [], entry: 'probe/module.js' },
+      { id: 'local', title: '本机', tags: [], inject: [], provide: [], entry: 'local/index.js' },
+      { id: 'slot-driver', title: '槽位', tags: [], requires: ['local'], inject: [], provide: [], entry: 'probe/index.js' },
     ]
     writeFileSync(file, JSON.stringify({ modules }))
     const alone = await call(lab, 'POST', '/api/market/install', { id: 'slot-driver' }) as { message: string, missing: string[] }
@@ -216,9 +216,9 @@ describe('the module market on the page', () => {
     await call(lab, 'POST', '/api/market/add', { id: 'pub', url: marketRepo('refused-pub') })
     // A market's copy of a distribution id: boardd cannot select it, so the file must not be written with it.
     mkdirSync(join(state, 'markets', 'pub', 'local'), { recursive: true })
-    writeFileSync(join(state, 'markets', 'pub', 'local', 'module.js'), 'export default { id: "local", title: "l", setup: () => ({}) }')
+    writeFileSync(join(state, 'markets', 'pub', 'local', 'index.js'), 'export default { id: "local", title: "l", setup: () => ({}) }')
     const manifest = JSON.parse(readFileSync(join(state, 'markets', 'pub', 'market.json'), 'utf8')) as { modules: unknown[] }
-    writeFileSync(join(state, 'markets', 'pub', 'market.json'), JSON.stringify({ modules: [...manifest.modules, { id: 'local', title: '本机', tags: [], inject: [], provide: [], entry: 'local/module.js' }] }))
+    writeFileSync(join(state, 'markets', 'pub', 'market.json'), JSON.stringify({ modules: [...manifest.modules, { id: 'local', title: '本机', tags: [], inject: [], provide: [], entry: 'local/index.js' }] }))
     await expect(call(lab, 'POST', '/api/market/install', { id: 'local' })).rejects.toMatchObject({ code: 'invalid' })
     expect(existsSync(join(state, 'boardd.json'))).toBe(false)
     // Two markets offering one id: boardd cannot tell which copy to run, so neither copy may be written into the file.
@@ -226,8 +226,8 @@ describe('the module market on the page', () => {
       await call(lab, 'POST', '/api/market/add', { id: name, url: marketRepo(`twice-${name}`) })
       const copy = join(state, 'markets', name)
       mkdirSync(join(copy, 'shared'), { recursive: true })
-      writeFileSync(join(copy, 'shared', 'module.js'), 'export default { id: "shared", title: "s", setup: () => ({}) }')
-      writeFileSync(join(copy, 'market.json'), JSON.stringify({ modules: [{ id: 'shared', title: '共享', tags: [], inject: [], provide: [], entry: 'shared/module.js' }] }))
+      writeFileSync(join(copy, 'shared', 'index.js'), 'export default { id: "shared", title: "s", setup: () => ({}) }')
+      writeFileSync(join(copy, 'market.json'), JSON.stringify({ modules: [{ id: 'shared', title: '共享', tags: [], inject: [], provide: [], entry: 'shared/index.js' }] }))
     }
     await expect(call(lab, 'POST', '/api/market/install', { id: 'shared' })).rejects.toMatchObject({ code: 'invalid' })
     await expect(call(lab, 'POST', '/api/market/install', { id: 'shared' })).rejects.toThrow(/有几个市场都提供/)

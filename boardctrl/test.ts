@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { boardctrlLab, newsOf, type BoardctrlRunner } from './driver.ts'
-import { dir, useTempDir } from '../bench.ts'
+import { dir, useTempDir } from '../test/bench.ts'
 
 useTempDir()
 

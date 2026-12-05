@@ -29,7 +29,7 @@ enabled is simply not present; nothing else changes.
 
 | Module | What it brings | Tags |
 | --- | --- | --- |
-| [`nexus-images`](nexus-images/module.ts) | An image market over a Nexus raw repository: a folder is a folder of the market, a file is an image. | `images` `market` |
+| [`nexus-images`](nexus-images/index.ts) | An image market over a Nexus raw repository: a folder is a folder of the market, a file is an image. | `images` `market` |
 | [`human`](human) | Human requests: an agent asks a person to plug a cable, seat a board or press a button, and waits for the answer; adds `boardlab ask`. | `human` |
 | [`feedback`](feedback) | Feedback: requests an agent files while using boardlab, for a maintainer to read and close; adds `boardlab feedback`. | `feedback` |
 | [`alerts`](alerts) | A notification bus: failures, waiting human requests and aging-test hits reach a configured chat channel or the page; adds `boardlab alerts`. | `notifications` `alerts` |
@@ -47,9 +47,10 @@ enabled is simply not present; nothing else changes.
 
 ## Writing a module
 
-A module is one directory in the market. Its entry point is named in `market.json`; by default it is
-`<module>/module.js` (or `index.js`, or `module.ts` — Node 24 runs TypeScript directly). The module's default export
-is `{ id, title, setup }`:
+A module is one directory in the market, and its entry is its `index.ts` (or `index.js` — Node 24 runs TypeScript
+directly). `market.json` names each module's id and what the page reads; `entry` may name another file, but every module
+here has the same one. The entry's default export is the module, `{ id, title, setup }` (or a function that returns
+one):
 
 ```ts
 import type { Module } from 'boardlab'

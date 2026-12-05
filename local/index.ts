@@ -8,6 +8,10 @@ import { required, type Module, type BoardLab } from 'boardlab'
 import { localBackend, type Hardware, type Mux } from './backend.ts'
 import type { ScanTiming } from './scan.ts'
 import { Scanner } from './scanner.ts'
+import { SerialMux, startAlias, stopAlias, stopAll } from '../serial-mux/client.ts'
+import { fastbootTool, listSerialAdapters, listUsb } from './hardware.ts'
+import { number, type PluginContext } from 'boardlab'
+import { DEFAULT_TIMING } from './scan.ts'
 import { Slots } from './slots.ts'
 
 export type { Hardware, Mux } from './backend.ts'
@@ -111,3 +115,30 @@ function followGates(lab: BoardLab, mux: Mux) {
     },
   })
 }
+
+/** serial-mux on this machine, as the local module uses it. */
+function serialMux(): Mux {
+  const mux = new SerialMux()
+  return {
+    open: (alias, token) => mux.open(alias, { token }), gate: (alias, gate) => mux.gate(alias, gate),
+    online: alias => mux.daemons().some(daemon => daemon.alias === alias && !!daemon.device),
+    stopAll: () => stopAll(mux), start: (adapter, alias) => startAlias(mux, adapter, alias), stop: alias => stopAlias(mux, alias),
+    records: () => mux.records().map(record => ({ alias: record.alias, device: record.device })),
+  }
+}
+
+export const localModule: Module = {
+  id: 'local',
+  title: '本机板子（槽位、串口、fastboot、扫描）',
+  about: '接在本机上的板子：槽位、serial-mux 串口、本机 fastboot、扫描',
+  tags: ['lab', 'boards', 'serial'],
+  setup(lab, ctx: PluginContext) {
+    return local({
+      mux: serialMux(),
+      hardware: { usb: () => listUsb(), serialAdapters: () => listSerialAdapters(), fastboot: fastbootTool },
+      scanTiming: { ...DEFAULT_TIMING, ...(ctx.timing.scan as Partial<ScanTiming> | undefined) },
+    }).setup(lab, ctx)
+  },
+}
+
+export default localModule

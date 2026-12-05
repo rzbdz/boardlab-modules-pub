@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { ui as boardctrlUi } from './boardctrl/ui.ts'
-import type { View } from '../better-boardlab/src/ui/contract.ts'
+import { ui as boardctrlUi } from './ui.ts'
+import type { View } from '../../better-boardlab/src/ui/contract.ts'
 
 describe('the boardctrl views link their help', () => {
   it('links the existing operational help from the corresponding views', () => {
