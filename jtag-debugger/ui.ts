@@ -186,7 +186,8 @@ export const ui: ModuleUi = {
     // additionally carries its shared GDB shell below.
     const body = manager(boards, here)
     const title = '调试器'
-    // The window's title bar carries the one action a person reaches for when the board was reset under them.
+    // The title bar carries 「重开调试」 — the one action a person reaches for when the board was reset under them. (The
+    // window's own fold toggle is the frontend's: it belongs to the window, not to this module.)
     const toolbar = attached ? [{
       kind: 'actions', actions: [{
         kind: 'action', id: 'restart-bar', label: attached.gdb === 'lost' ? '已断开 · 重开' : '重开调试', intent: attached.gdb === 'lost' ? 'primary' : 'neutral',
