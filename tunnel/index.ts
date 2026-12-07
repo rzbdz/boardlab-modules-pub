@@ -12,7 +12,7 @@
  * knows the machine but has no board on it. A host's own `ssh` keys and `~/.ssh/config` are what the command uses:
  * boardd's key is for reaching the host, not the board.
  */
-import { BoardError, EventStream, hostsFor, isHuman, required, type Module } from 'boardlab'
+import { BoardError, EventStream, hostsFor, isHuman, required, type Module, type PluginContext } from 'boardlab'
 import type { BoardLab, Executor, Result } from 'boardlab'
 
 /** Where a command runs: this machine, or an ssh target boardd can reach the way it reaches a board host. */
@@ -94,7 +94,7 @@ export function tunnel(options: TunnelOptions = {}): Module {
     title: '主机上的命令',
     about: '在板子所在的主机上跑 ssh/scp/ping 等命令（<addr> 是板子的地址）：boardlab tunnel <board> "ssh root@<addr>"',
     tags: ['host', 'ssh', 'boards'],
-    setup(lab: BoardLab) {
+    setup(lab: BoardLab, ctx: PluginContext) {
       /** Where a board runs a command: its backend's host, as boardd reaches it. */
       const placeOf = (name: string): Place => {
         const board = lab.boards.list().find(item => item.name === name)
@@ -106,8 +106,9 @@ export function tunnel(options: TunnelOptions = {}): Module {
         if (target.local) return { kind: 'local', board: board.name, host: hostName() }
         return { kind: 'ssh', board: board.name, host: target.host, address: `${target.user ? `${target.user}@` : ''}${target.host}`, jump: settings?.jump ?? null }
       }
-      const reach = options.reach ?? (options.stateDir ? (access: { address: string, user?: string, jump?: string }, say: (line: string) => void) => hostsFor(options.stateDir!).reach(access, say) : null)
-      const here = options.local ?? ((command: string, run: { signal?: AbortSignal, onLine?: (line: string) => void }) => hostsFor(options.stateDir ?? '.').local().run(command, { onLine: run.onLine, signal: run.signal }))
+      const stateDir = options.stateDir ?? ctx.stateDir
+      const reach = options.reach ?? (stateDir ? (access: { address: string, user?: string, jump?: string }, say: (line: string) => void) => hostsFor(stateDir).reach(access, say) : null)
+      const here = options.local ?? ((command: string, run: { signal?: AbortSignal, onLine?: (line: string) => void }) => hostsFor(stateDir).local().run(command, { onLine: run.onLine, signal: run.signal }))
 
       lab.api.add('tunnel', [{
         method: 'POST', path: '/api/tunnel',
