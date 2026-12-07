@@ -44,6 +44,8 @@ enabled is simply not present; nothing else changes.
 | [`script-slots`](script-slots) | Script-driven slots: reset a board through a smart plug or any script. Needs `local`. | `lab` `boards` `script` |
 | [`boardctrl`](boardctrl) | Board hosts and SDKs: boards on another Linux machine, reached by boardd over SSH; adds `boardlab host`, `boardlab registry` and more. | `lab` `boards` `boardctrl` `sdk` |
 | [`login-disable`](login-disable) | Password-free serial login: recognize Ubuntu or Debian on the console, log in once and switch serial getty to auto-login, reversibly; adds `boardlab login-disable`. | `console` `login` `serial` |
+| [`boardtoolset`](boardtoolset) | A board's tool set: the small jobs a person runs on a board from its page (serial login, a DRO read, a session's settings), each tool registered by the module that owns it, run under the board's lock. | `board` `tools` |
+| [`tunnel`](tunnel) | Run a command where a board is: `boardlab tunnel <board> "ssh root@<addr>"` reaches the board's network through its host, with the host's keys. | `host` `ssh` `boards` |
 
 ## Writing a module
 
