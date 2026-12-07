@@ -13,6 +13,7 @@ import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import type { ConsoleSession } from 'boardlab-core/core/console.ts'
 import { autologinExec, dq, FILE_MARK, loginDisable, osRelease, settingsOf } from './index.ts'
+import boardtoolset from '../boardtoolset/index.ts'
 
 const dirs: string[] = []
 function dir(): string {
@@ -192,7 +193,8 @@ function bench(name: string, console = new Console(), settings?: Record<string, 
   lab.boards.add('user:dana', { name: 'board-1', chips: [{ serialPath: '/dev/ttyUSB0', alias: 'board-1' }] })
   ;(lab.consoles as unknown as { open: () => Promise<ConsoleSession> }).open = async () => console.session() as ConsoleSession
   ;(lab.consoles as unknown as { input: (_board: string, _caller: unknown, input: { data: string }) => Promise<void> }).input = async (_board, _caller, input) => { console.type(input.data) }
-  lab.use(loginDisable(settings ? { settings } : {}))
+  lab.use(boardtoolset(), {}, { tolerate: true })
+  lab.use(loginDisable(settings ? { settings } : {}), {}, { tolerate: true })
   return { lab, console }
 }
 

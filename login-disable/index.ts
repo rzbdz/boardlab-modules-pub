@@ -223,6 +223,10 @@ type Say = (line: string) => void
 export function loginDisable(options: { settings?: Record<string, unknown> } = {}): Module<LoginDisableApi> {
   return {
     id: 'login-disable',
+    // The console login is one of the board's tools: it registers itself into the tool set (`boardtoolset`), which puts
+    // it on the board's page beside the others (and runs it under the board's lock). Without that module this one still
+    // works through its own endpoints and `boardlab login-disable`.
+    requires: ['boardtoolset'],
     title: '串口免密登录',
     about: '识别串口上的 Bianbu/Ubuntu/Debian，自己登录一次，把串口 getty 改成免密自动登录，可以还原；带 boardlab login-disable 命令',
     tags: ['console', 'login', 'serial'],
@@ -425,6 +429,21 @@ export function loginDisable(options: { settings?: Record<string, unknown> } = {
 
       // Its own part of boardd's state, under its id: what it last saw on each board.
       lab.addState(() => ({ entries: known() }) as unknown as Record<string, unknown>)
+      // The board's page gets it from the tool set, not from a section of its own: the console login is one of the
+      // board's tools. One click signs in and turns the console into a shell; the restore brings the password back.
+      try {
+        const toolset = lab.module<{ add(tool: { id: string, title: string, about?: string, locks?: boolean, run(context: { lab: BoardLab, board: string, caller: { holder: string, token: string | null }, say: (line: string) => void }): Promise<{ ok: boolean, message: string }> }, module?: string): () => void }>('boardtoolset')
+        const tool = (id: string, title: string, about: string, lock: boolean, action: Action) => ({
+          id, title, about, locks: lock,
+          run: async ({ lab: running, board, caller, say }: { lab: BoardLab, board: string, caller: { holder: string, token: string | null }, say: (line: string) => void }) => {
+            const result = await run(running.boards.resolve(board), caller, action, say)
+            return { ok: result.ok, message: result.message }
+          },
+        })
+        toolset.add(tool('console-login', '串口免密登录', '看串口上是哪个系统、哪个 getty 在管它，要不要密码；一次把串口改成免密自动登录', true, 'apply'), 'login-disable')
+        toolset.add(tool('console-login-check', '看串口登录', '只登录一次，看串口上是什么系统、哪个 getty 在管它、要不要密码，不改任何东西', false, 'check'), 'login-disable')
+        toolset.add(tool('console-login-restore', '还原串口登录', '把 boardlab 打开的免密自动登录去掉，串口重新要密码', true, 'undo'), 'login-disable')
+      } catch { /* a lab that did not load the tool set keeps the module's own endpoints */ }
       lab.api.add('login-disable', [
         {
           method: 'GET', path: '/api/login-disable',

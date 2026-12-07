@@ -200,6 +200,33 @@
       ]
     },
     {
+      "id": "boardtoolset",
+      "title": "板子工具集",
+      "about": "在板子页面上一处运行的小工具：串口免密登录、读芯片 DRO 等；工具由各自的模块注册到这里",
+      "tags": [
+        "board",
+        "tools"
+      ],
+      "entry": "boardtoolset/index.ts",
+      "ui": "boardtoolset/ui.js",
+      "inject": [],
+      "provide": []
+    },
+    {
+      "id": "tunnel",
+      "title": "主机上的命令",
+      "about": "经板子所在的主机跑 ssh/scp/ping 等命令（<addr> 是板子的地址）：boardlab tunnel <board> \"ssh root@<addr>\"",
+      "tags": [
+        "host",
+        "ssh",
+        "boards"
+      ],
+      "entry": "tunnel/index.ts",
+      "cli": "tunnel/cli.ts",
+      "inject": [],
+      "provide": []
+    },
+    {
       "id": "login-disable",
       "title": "串口免密登录",
       "about": "识别串口上的 Bianbu/Ubuntu/Debian，自己登录一次，把串口 getty 改成免密自动登录，可以还原；带 boardlab login-disable 命令",
@@ -212,7 +239,10 @@
       "ui": "login-disable/ui.js",
       "cli": "login-disable/cli.ts",
       "inject": [],
-      "provide": []
+      "provide": [],
+      "requires": [
+        "boardtoolset"
+      ]
     },
     {
       "id": "jtag-debugger",
