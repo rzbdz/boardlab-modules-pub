@@ -68,10 +68,13 @@ function manager(boards, here) {
   for (const item of debuggers) {
     const snap = snapOf(item.id);
     const attached = item.attached;
+    const offline = snap?.probe === "gone";
+    const lost = attached && item.gdb === "lost";
     body.push({
       kind: "group",
       title: item.title || item.id,
       body: [
+        ...offline ? [text(`\u68C0\u6D4B\u5230\u8C03\u8BD5\u5668\u5DF2\u6389\u7EBF\uFF1A${item.ssh} \u4E0A\u7684 OpenOCD \u8FD8\u5728\uFF0C\u4F46 JTAG \u76EE\u6807\u5168\u90E8\u662F tap-disabled\uFF08${snap?.probeReason ?? "probe gone"}\uFF09\u2014\u2014\u63A2\u9488\u88AB\u62D4\u4E0B\u6216\u65AD\u7535\u4E86\u3002\u63D2\u56DE\u53BB\u540E\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D\u3002`, "warn")] : [],
         {
           kind: "facts",
           items: [
@@ -79,8 +82,9 @@ function manager(boards, here) {
             ...item.shellOn ? [{ label: "gdb \u8DD1\u5728", value: { code: item.shellOn } }] : [],
             { label: "\u63A5\u7EBF", value: attached ? { strong: `\u5DF2\u63A5\u5728 ${attached}` } : { muted: "\u672A\u63A5" } },
             ...attached ? [{ label: "\u6807\u8BB0\u8005", value: { code: item.holder || "\u2014" } }] : [],
+            ...offline ? [{ label: "\u8C03\u8BD5\u5668", value: { warn: "\u5DF2\u6389\u7EBF\uFF08tap-disabled\uFF09\uFF1A\u68C0\u67E5 JTAG \u7EBF\uFF0C\u7136\u540E\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D" } }] : [],
             // gdb lost its target (the board was reset, OpenOCD restarted): a button, not a hidden recovery.
-            ...attached && item.gdb === "lost" ? [{ label: "gdb", value: { warn: "\u5DF2\u65AD\u5F00\uFF08\u76EE\u6807\u6CA1\u4E86\uFF09\uFF1A\u70B9\u300C\u91CD\u5F00 gdb\u300D" } }] : []
+            ...lost ? [{ label: "gdb", value: { warn: "\u5DF2\u65AD\u5F00\uFF08\u76EE\u6807\u6CA1\u4E86\uFF09\uFF1A\u70B9\u300C\u91CD\u5F00 gdb\u300D" } }] : []
           ]
         },
         // The state tab's material lives here too, so the window is useful before attaching. A K3 has sixteen harts, so
@@ -174,13 +178,15 @@ var ui = {
     const attached = debuggers.find((item) => item.attached && here && item.attached === here) ?? debuggers.find((item) => item.attached);
     const body = manager(boards, here);
     const title = "\u8C03\u8BD5\u5668";
+    const offline = attached ? snapOf(attached.id)?.probe === "gone" : false;
+    const broken = attached && (offline || attached.gdb === "lost");
     const toolbar = attached ? [{
       kind: "actions",
       actions: [{
         kind: "action",
         id: "restart-bar",
-        label: attached.gdb === "lost" ? "\u5DF2\u65AD\u5F00 \xB7 \u91CD\u5F00" : "\u91CD\u5F00\u8C03\u8BD5",
-        intent: attached.gdb === "lost" ? "primary" : "neutral",
+        label: offline ? "\u8C03\u8BD5\u5668\u6389\u7EBF \xB7 \u91CD\u5F00" : attached.gdb === "lost" ? "\u5DF2\u65AD\u5F00 \xB7 \u91CD\u5F00" : "\u91CD\u5F00\u8C03\u8BD5",
+        intent: broken ? "primary" : "neutral",
         confirm: { title: "\u91CD\u5F00\u8C03\u8BD5\uFF1F", body: "\u677F\u5B50\u590D\u4F4D\u540E\uFF0C\u65E7\u7684 gdb \u8FDE\u4E0D\u4E0A\u3001OpenOCD \u4E5F\u4E0D\u518D\u8BA4\u76EE\u6807\uFF1A\u4F1A\u5148\u505C\u6389 OpenOCD \u91CD\u65B0\u8D77\uFF08\u914D\u7F6E\u4E86\u542F\u52A8\u547D\u4EE4\u65F6\uFF09\uFF0C\u518D\u5F00\u4E00\u4E2A\u65B0\u7684 gdb\u3002", action: "\u91CD\u5F00" },
         extra: { panel: "jtag-debugger.panel", veil: "\u6B63\u5728\u91CD\u5F00\u8C03\u8BD5\uFF08OpenOCD \u4E0E gdb\uFF09\u2026" },
         run: async () => {

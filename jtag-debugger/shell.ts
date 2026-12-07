@@ -120,6 +120,13 @@ export interface Snapshot {
   reachable: boolean
   reason?: string | null
   targets: Target[]
+  /**
+   * The probe itself is gone: OpenOCD still answers, but every target it lists is disabled — the JTAG device was
+   * unplugged (or lost power) while OpenOCD kept running and its target list is the one it cached.
+   */
+  probe?: 'gone' | null
+  /** Why the probe is gone, in OpenOCD's own words (`tap-disabled`): what the page shows a person at the bench. */
+  probeReason?: string | null
   /** How many targets this snapshot halted to read (and restarted after it): a board that was running when it was asked. */
   halts: number
   registers: Array<{ label: string, value: string }>
@@ -142,7 +149,10 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
   const at = new Date().toISOString()
   try {
     const targets = parseTargets(await tcl(host, 'targets'))
-    if (!targets.length) return { host: host.id, reachable: true, targets, halts: 0, registers: [], at }
+    // OpenOCD keeps listing the targets of a probe that was unplugged: every one of them is disabled, and nothing can be
+    // halted or read. That is the probe, not the board — say so rather than as sixteen broken harts.
+    const gone = targets.length > 0 && targets.every(target => target.state === 'tap-disabled')
+    if (!targets.length || gone) return { host: host.id, reachable: true, targets, ...(gone ? { probe: 'gone' as const, probeReason: 'tap-disabled' } : {}), halts: 0, registers: [], at }
     // A board that is running is halted for the read: an empty register set reads as a debugger that found nothing, and
     // what a person asking for a snapshot wants to see is where the board is. It is started again afterwards, so the
     // snapshot leaves a running board running.

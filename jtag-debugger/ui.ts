@@ -10,7 +10,7 @@
 import { call, custom, text, type ModuleUi, type PageState, type Values, type ViewContext, type View } from 'boardlab/ui'
 
 interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'starting' | 'idle' }
-interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
+interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, probe?: 'gone' | null, probeReason?: string | null, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
 
 let debuggers: Debugger[] = []
 let snapshots: Snapshot[] = []
@@ -99,17 +99,24 @@ function manager(boards: string[], here: string | undefined): any[] {  const bod
   for (const item of debuggers) {
     const snap = snapOf(item.id)
     const attached = item.attached
+    // The probe itself went away (unplugged from the bench, or its adapter lost power): OpenOCD still answers, but every
+    // target it lists is `tap-disabled`, so nothing can be halted or read. That is said as the debugger being offline,
+    // with the button that brings it back, rather than as a board whose harts are all broken.
+    const offline = snap?.probe === 'gone'
+    const lost = attached && item.gdb === 'lost'
     body.push({
       kind: 'group', title: item.title || item.id,
       body: [
+        ...(offline ? [text(`检测到调试器已掉线：${item.ssh} 上的 OpenOCD 还在，但 JTAG 目标全部是 tap-disabled（${snap?.probeReason ?? 'probe gone'}）——探针被拔下或断电了。插回去后点「重开调试」。`, 'warn')] : []),
         {
           kind: 'facts', items: [
             { label: '主机', value: { code: item.ssh } },
             ...(item.shellOn ? [{ label: 'gdb 跑在', value: { code: item.shellOn } }] : []),
             { label: '接线', value: attached ? { strong: `已接在 ${attached}` } : { muted: '未接' } },
             ...(attached ? [{ label: '标记者', value: { code: item.holder || '—' } }] : []),
+            ...(offline ? [{ label: '调试器', value: { warn: '已掉线（tap-disabled）：检查 JTAG 线，然后点「重开调试」' } }] : []),
             // gdb lost its target (the board was reset, OpenOCD restarted): a button, not a hidden recovery.
-            ...(attached && item.gdb === 'lost' ? [{ label: 'gdb', value: { warn: '已断开（目标没了）：点「重开 gdb」' } }] : []),
+            ...(lost ? [{ label: 'gdb', value: { warn: '已断开（目标没了）：点「重开 gdb」' } }] : []),
           ],
         },
         // The state tab's material lives here too, so the window is useful before attaching. A K3 has sixteen harts, so
@@ -186,11 +193,13 @@ export const ui: ModuleUi = {
     // additionally carries its shared GDB shell below.
     const body = manager(boards, here)
     const title = '调试器'
-    // The title bar carries 「重开调试」 — the one action a person reaches for when the board was reset under them. (The
-    // window's own fold toggle is the frontend's: it belongs to the window, not to this module.)
+    // Whether this board's debugger lost its probe or its gdb: the title bar then leads with 「重开调试」, the one action
+    // that brings it back — a person whose probe was unplugged should not have to hunt for it in the manager.
+    const offline = attached ? snapOf(attached.id)?.probe === 'gone' : false
+    const broken = attached && (offline || attached.gdb === 'lost')
     const toolbar = attached ? [{
       kind: 'actions', actions: [{
-        kind: 'action', id: 'restart-bar', label: attached.gdb === 'lost' ? '已断开 · 重开' : '重开调试', intent: attached.gdb === 'lost' ? 'primary' : 'neutral',
+        kind: 'action', id: 'restart-bar', label: offline ? '调试器掉线 · 重开' : attached.gdb === 'lost' ? '已断开 · 重开' : '重开调试', intent: broken ? 'primary' : 'neutral',
         confirm: { title: '重开调试？', body: '板子复位后，旧的 gdb 连不上、OpenOCD 也不再认目标：会先停掉 OpenOCD 重新起（配置了启动命令时），再开一个新的 gdb。', action: '重开' },
         extra: { panel: 'jtag-debugger.panel', veil: '正在重开调试（OpenOCD 与 gdb）…' },
         run: async () => { const done = await call<{ note?: string }>('POST', 'api/jtag/shell/reset', { debugger: attached.id }); refresh(); return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },

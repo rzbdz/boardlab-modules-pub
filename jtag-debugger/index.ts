@@ -456,9 +456,11 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
                   const counts = new Map<string, number>()
                   for (const target of now.targets) counts.set(target.state, (counts.get(target.state) ?? 0) + 1)
                   const summary = now.reachable
-                    ? (now.targets.length
-                      ? `目标 ${now.targets.length} 个（${[...counts].map(([state, n]) => `${state} ${n}`).join(' · ')}）${now.registers.length ? ' · ' + now.registers.map(r => `${r.label}=${r.value}`).join(' ') : ''}`
-                      : '没有目标（板子还没进入可调试状态？）')
+                    ? ('probe' in now && now.probe === 'gone'
+                      ? `调试器已掉线：${now.targets.length} 个目标全部 tap-disabled（探针被拔下或断电了）`
+                      : now.targets.length
+                        ? `目标 ${now.targets.length} 个（${[...counts].map(([state, n]) => `${state} ${n}`).join(' · ')}）${now.registers.length ? ' · ' + now.registers.map(r => `${r.label}=${r.value}`).join(' ') : ''}`
+                        : '没有目标（板子还没进入可调试状态？）')
                     : `连不上：${'reason' in now ? now.reason : ''}`
                   emit('state', { host: now.host, text: `${now.at.slice(11, 19)} ${summary}` })
                 }

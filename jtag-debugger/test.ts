@@ -176,6 +176,34 @@ describe('a snapshot of a running board', () => {
   }, 20_000)
 })
 
+describe('a snapshot of a probe that is not there', () => {
+  it('says the probe is gone when every target is tap-disabled, and reads no registers', async () => {
+    // What OpenOCD answers after the JTAG device is unplugged: it still runs, and still lists its targets — all disabled.
+    const made = mkdtempSync(join(tmpdir(), 'boardlab-jtag-gone-'))
+    dirs.push(made)
+    const ssh = join(made, 'ssh')
+    writeFileSync(ssh, [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  *python3*) printf "    TargetName         Type       Endian TapName            State       \\n--  ------------------ ---------- ------ ---------------- ------------\\n 0  k3.x100.0          riscv      little k3.cpu             tap-disabled\\n 1  k3.a100.8          riscv      little k3.cpu             tap-disabled\\n" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    chmodSync(ssh, 0o755)
+    const previous = process.env.PATH
+    process.env.PATH = `${made}:${previous ?? ''}`
+    try {
+      const snap = await snapshot({ ...SSH })
+      expect(snap.reachable).toBe(true)
+      expect(snap.probe).toBe('gone')
+      expect(snap.probeReason).toBe('tap-disabled')
+      expect(snap.registers).toEqual([])
+      // Nothing was halted to read: there is no target to halt.
+      expect(snap.halts).toBe(0)
+    } finally { process.env.PATH = previous ?? '' }
+  })
+})
+
 describe('ssh connections', () => {
   it('reuses one connection per machine when given a directory for its sockets', async () => {
     useControl('/tmp/jtag-ssh-test')

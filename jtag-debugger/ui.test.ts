@@ -110,6 +110,31 @@ describe('an attached debugger', () => {
   })
 })
 
+describe('a debugger whose probe went away', () => {
+  it('says the debugger itself is offline, and makes 重开点名 it in the title bar', async () => {
+    // OpenOCD keeps answering after the probe is unplugged; every target it lists is `tap-disabled`. That is the
+    // debugger gone, not sixteen broken harts.
+    const { view } = await draw({
+      debuggers: [{ id: 'k3-75', title: 'J-Link', ssh: 'root@h', state: 'attached', attached: 'board-2', holder: 'u', shell: true, gdb: 'live' }],
+      snapshots: [{ host: 'k3-75', reachable: true, probe: 'gone', probeReason: 'tap-disabled', halts: 1,
+        targets: [{ name: 'k3.x100.0', state: 'tap-disabled' }, { name: 'k3.a100.15', state: 'tap-disabled' }], registers: [] }],
+    })
+    const manager = managerOf(view)
+    expect(JSON.stringify(manager)).toContain('检测到调试器已掉线')
+    const group = groupOf(manager, 'J-Link')
+    // The facts line carries it too, for a window whose warning was scrolled past.
+    expect(JSON.stringify(group.body.find((element: any) => element.kind === 'facts'))).toContain('tap-disabled')
+    const button = ((panelOf(view).data.toolbar as Element[])[0] as any).actions[0]
+    expect(button.label).toContain('掉线')
+    expect(button.intent).toBe('primary')
+  })
+
+  it('does not call a debugger offline while its targets answer', async () => {
+    const { view } = await draw(debuggerAnswer({ state: 'attached', attached: 'board-2', holder: 'u', shell: true, gdb: 'live' }))
+    expect(JSON.stringify(managerOf(view))).not.toContain('检测到调试器已掉线')
+  })
+})
+
 describe('two debuggers, two boards', () => {
   it('opens the one wired to *this* board, so its 重开 does not reset the other board', async () => {
     const { view } = await draw({
