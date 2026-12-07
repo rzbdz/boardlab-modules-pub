@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 /** `vendor.json` as this module ships it beside its entry. */
@@ -69,6 +69,15 @@ async function untar(tarball: string, dir: string): Promise<void> {
   await new Promise<void>((resolve, reject) => execFile('tar', ['-xzf', tarball, '-C', dir, '--strip-components=1'], { timeout: 5 * 60_000 }, error => error ? reject(new Error(`解不开 ${tarball}：${error.message}`)) : resolve()))
 }
 
+/**
+ * Say which revision the unpacked tree is: `deploy/install.sh` names a host's release by the `REVISION` file in the tree
+ * it installs from, and GitHub's tarball of a commit carries no `.git`. Without it a host's `/opt/boardctrl/current`
+ * reads `dev.<pid>`, and nothing on the host says which revision it runs.
+ */
+function stampRevision(dir: string, commit: string): void {
+  try { writeFileSync(join(dir, 'REVISION'), `${commit}\n`) } catch {}
+}
+
 /** The tree a previous fetch left, without fetching: what the page can read (a host's board list, a site's layers) before anything is installed. */
 export function cachedTree(options: VendorOptions): string | null {
   const given = options.tree
@@ -122,7 +131,9 @@ export async function boardctrlTree(options: VendorOptions): Promise<string | nu
   const pin = pinned(options.pin ?? shippedPin() ?? (() => { throw new Error('这个 boardlab 没带 vendor.json：装主机需要它') })())
   if (!options.stateDir) return null
   const base = join(options.stateDir, 'boardctrl', 'vendor'), tree = join(base, pin.tree.commit)
-  if (existsSync(join(tree, 'deploy/install.sh'))) return tree
+  // A tree fetched before the revision was stamped into it still gets one, so a host installed from the cache names
+  // its release by the commit too.
+  if (existsSync(join(tree, 'deploy/install.sh'))) { if (!existsSync(join(tree, 'REVISION'))) stampRevision(tree, pin.tree.commit); return tree }
   const say = options.progress ?? (() => {})
   mkdirSync(base, { recursive: true })
   const tarball = join(base, `${pin.tree.commit}.tar.gz`)
@@ -137,6 +148,7 @@ export async function boardctrlTree(options: VendorOptions): Promise<string | nu
   rmSync(staging, { recursive: true, force: true })
   await untar(tarball, staging)
   await checkoutSubmodules(staging, pin, options, say)
+  stampRevision(staging, pin.tree.commit)
   // The CLI it carries is run from here (treeCli): a tarball that lost its mode bits (`tar` as another user, an
   // unusual umask) must still give an executable.
   const cli = join(staging, 'bin', 'boardctrl')

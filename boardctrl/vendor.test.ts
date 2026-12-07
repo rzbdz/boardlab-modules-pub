@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { boardctrlTree, cachedTree, codeload, ensureTreeCli, treeCli, type VendorPin } from './vendor.ts'
@@ -24,8 +24,10 @@ function fixtureTree(): { dir: string, files: string[] } {
 async function tarball(dir: string, top: string, out: string): Promise<void> {
   const staging = `${out}.stage`
   mkdirSync(join(staging, top), { recursive: true })
-  // The fixture's own files (it is not a git checkout): the two the install reads.
-  for (const file of ['deploy/install.sh', 'REVISION', 'pyproject.toml', 'bin/boardctrl']) {
+  // The fixture's own files (it is not a git checkout): what the install reads. `REVISION` is left out on purpose:
+  // GitHub's tarball of a commit carries no `.git` and no `REVISION`, and the tree is stamped with the commit when it is
+  // unpacked.
+  for (const file of ['deploy/install.sh', 'pyproject.toml', 'bin/boardctrl']) {
     if (!existsSync(join(dir, file))) continue
     mkdirSync(join(staging, top, file, '..'), { recursive: true })
     writeFileSync(join(staging, top, file), readFileSync(join(dir, file)))
@@ -74,6 +76,8 @@ describe('the boardctrl tree a host is set up from', () => {
     const download = async (url: string, dest: string) => { asked.push(url); writeFileSync(dest, readFileSync(url.includes('serial-mux') ? subTar! : treeTar)) }
     const got = await boardctrlTree({ stateDir: state, pin, download })
     expect(got).toBe(join(state, 'boardctrl/vendor/abc1234'))
+    // The revision is stamped into a tree that came from a tarball (which has no `.git`), so the host's installer names
+    // its release by the commit, and `/opt/boardctrl/current` on the host shows which revision it runs.
     expect(readFileSync(join(got!, 'REVISION'), 'utf8')).toBe('abc1234\n')
     // The submodule the installer pip-installs is unpacked where the clone left it empty.
     expect(readFileSync(join(got!, sub.path, 'pyproject.toml'), 'utf8')).toContain('name = "serial-mux"')
@@ -83,6 +87,17 @@ describe('the boardctrl tree a host is set up from', () => {
     let again = 0
     expect(await boardctrlTree({ stateDir: state, pin, download: async () => { again++ } })).toBe(got)
     expect(again).toBe(0)
+  })
+
+  it('stamps the revision into a tree the cache kept from before it was stamped', async () => {
+    const tree = fixtureTree(), state = mkdtempSync(join(tmpdir(), 'vendor-state-'))
+    const { pin, treeTar } = await pinFor(tree)
+    const download = async (_url: string, dest: string) => { writeFileSync(dest, readFileSync(treeTar)) }
+    const got = await boardctrlTree({ stateDir: state, pin, download })
+    // What an older boardd cached: the tree without a REVISION beside the verified tarball.
+    rmSync(join(got!, 'REVISION'), { force: true })
+    expect(await boardctrlTree({ stateDir: state, pin, download: async () => { throw new Error('no fetch needed') } })).toBe(got)
+    expect(readFileSync(join(got!, 'REVISION'), 'utf8')).toBe('abc1234\n')
   })
 
   it('refuses a tarball that does not match the pin, and leaves no tree behind', async () => {
