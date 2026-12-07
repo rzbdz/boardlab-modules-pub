@@ -51,8 +51,11 @@ describe('tunnel: where a command runs', () => {
     expect(wordsOf(`ssh root@<addr> "uname -a" && echo done`)).toEqual(['ssh', 'root@<addr>', 'uname -a', '&&', 'echo', 'done'])
     expect(wordsOf(`scp "my file.tar" root@<addr>:/root/`)).toEqual(['scp', 'my file.tar', 'root@<addr>:/root/'])
     expect(fill('root@<addr>', { board: 'k3-pico-itx', host: '10.0.90.75' })).toBe('root@10.0.90.75')
+    // The board's own address when the lab reports it; the host's when it does not.
+    expect(fill('root@<addr>', { board: 'k3-pico-itx', host: '10.0.90.75', addr: '10.0.90.42' })).toBe('root@10.0.90.42')
+    expect(fill('ping $BOARD_IP', { board: 'b', host: 'h', addr: '10.0.0.5' })).toBe('ping 10.0.0.5')
+    expect(fill('<host>:<board>', { board: 'b', host: 'h', addr: '10.0.0.5' })).toBe('h:b')
     expect(fill('$BOARD_HOST/$BOARD', { board: 'k3-pico-itx', host: '10.0.90.75' })).toBe('10.0.90.75/k3-pico-itx')
-    expect(fill('<host>:<board>', { board: 'b', host: 'h' })).toBe('h:b')
   })
 
   it('refuses a line that is not one of the commands a tunnel offers', () => {
@@ -93,6 +96,14 @@ describe('tunnel: where a command runs', () => {
       download: { stage: async () => '', present: async () => false },
     }, { configurable: true })
     lab.kernel.db.prepare("INSERT OR REPLACE INTO boards(name, source, lab, lab_device) VALUES(?,?,?,?)").run('rack-b1', 'manual', 'rack', 'dut-1')
+    // The lab sees the board's own system running, at its own address.
+    lab.boards.addView(board => {
+      if (board.name === 'rack-b1') board.lab = {
+        id: 'rack', device: 'dut-1', online: true, ip: '10.0.90.42', heldBy: null, leaseError: null, leaseLapsedAt: null,
+        attention: null, attentionRequest: null, canConfirm: false, empty: false, slotGone: false, canRefresh: false,
+        mediaBoot: null, sdks: [], progress: null, canFlashPackage: false, packages: null,
+      }
+    })
     const seen: Array<{ address: string, jump?: string, command: string }> = []
     lab.use(tunnel({
       reach: async (access) => ({
@@ -102,7 +113,8 @@ describe('tunnel: where a command runs', () => {
       }),
     }))
     const result = await run(lab, { board: 'rack-b1', command: 'ssh root@<addr> uname -a' })
-    expect(seen).toEqual([{ address: 'root@10.0.90.75', jump: 'user@jumphost', command: 'ssh root@10.0.90.75 uname -a' }])
+    // The command runs on the lab's host; `<addr>` is the board's own address the lab reported, not the host's.
+    expect(seen).toEqual([{ address: 'root@10.0.90.75', jump: 'user@jumphost', command: 'ssh root@10.0.90.42 uname -a' }])
     expect(result.exit).toMatchObject({ code: 0, host: '10.0.90.75' })
   })
 

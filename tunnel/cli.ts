@@ -1,8 +1,9 @@
 /**
  * `boardlab tunnel <board> "<command>"`: run a command where the board is — on its host, reached the way boardd
  * reaches that host — so a person or an agent can `ssh`, `scp`, `ping` or `tftp` into the board's network through the
- * host, instead of needing a route to them from wherever the CLI runs. `<addr>` is the board's address, `<host>` the
- * machine it is attached to, `<board>` its name (`$BOARD_IP`, `$BOARD_HOST`, `$BOARD` are the same three).
+ * host, instead of needing a route to them from wherever the CLI runs. `<addr>` is the board's address (its host's when
+ * the lab does not know it), `<host>` the machine it is attached to, `<board>` its name (`$BOARD_IP`, `$BOARD_HOST`,
+ * `$BOARD` are the same three).
  *
  *   boardlab tunnel <board> "ssh root@<addr> uname -a"
  *   boardlab tunnel <board> "scp build.tar.gz root@<addr>:/root/"
@@ -30,7 +31,7 @@ export const commands: RemoteCommandGroup = {
       ],
       // The board (or the host after `--via`) names the machine, not the lock target: a tunnel does not take a lock.
       noBoard: true,
-      async run({ client, argv, json, flag }) {
+      async run({ client, argv, flag }) {
         // The command is one argument (quoted on the command line); a few words given plainly are taken as one line too.
         const words: string[] = []
         for (let at = 0; at < argv.length; at++) {
@@ -46,13 +47,7 @@ export const commands: RemoteCommandGroup = {
         if (!command) throw new Error('用法：boardlab tunnel <board> "ssh root@<addr> …"（或者 boardlab tunnel --via user@host "…"）')
         if (!board && !via) throw new Error('要说明在哪块板子上跑：boardlab tunnel <board> "…"，或者用 --via user@host')
         const body = { command, ...(via ? { via, ...(jump ? { jump } : {}) } : { board }) }
-        if (json) {
-          // The answer is the command's own output and its exit code; --json gives the exit as data.
-          let code = 0
-          await client.streamCommand('/api/tunnel', body, (_stream, text) => write(text))
-          process.exitCode = code
-          return
-        }
+        // The answer is the command's own output, streamed as it comes; its exit code is this command's.
         const result = await client.streamCommand('/api/tunnel', body, (_stream, text) => write(text))
         process.exitCode = result.code
       },

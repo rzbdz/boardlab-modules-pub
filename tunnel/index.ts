@@ -3,9 +3,10 @@
  * way boardd reaches that machine — so a person or an agent can `ssh`, `scp`, `ping` or `tftp` into the board's own
  * network through its host, instead of needing a route to it from wherever the CLI runs.
  *
- * `<addr>` in the command is the board's address, `<host>` the machine it is attached to, `<board>` its name; `$BOARD_IP`,
- * `$BOARD_HOST` and `$BOARD` are the same three. A command that names none of them runs on the host itself (`uname -a`
- * asks the host). The first word must be one of `SHELLS` (ssh, scp, …), so a typo does not run something else there.
+ * `<addr>` in the command is the board's address (its host's when the lab does not know it), `<host>` the machine it is
+ * attached to, `<board>` its name; `$BOARD_IP`, `$BOARD_HOST` and `$BOARD` are the same three. A command that names none of
+ * them runs on the host itself (`uname -a` asks the host). The first word must be one of `SHELLS` (ssh, scp, …), so a
+ * typo does not run something else there.
  *
  * Where it runs: a board on a host reached over `boardctrld+ssh://root@host` runs on that host (with that lab's jump host,
  * when it has one); a board on boardd's own machine runs here; `--via user@host` names a host directly, for a person who
@@ -17,8 +18,8 @@ import type { BoardLab, Executor, Result } from 'boardlab'
 
 /** Where a command runs: this machine, or an ssh target boardd can reach the way it reaches a board host. */
 export type Place =
-  | { kind: 'local', board: string, host: string }
-  | { kind: 'ssh', board: string, host: string, address: string, jump: string | null }
+  | { kind: 'local', board: string, host: string, addr: string | null }
+  | { kind: 'ssh', board: string, host: string, addr: string | null, address: string, jump: string | null }
 
 /** The first word a tunneled command may have: a tunnel copies or asks, it does not run whatever a line happens to say. */
 export const SHELLS = ['ssh', 'scp', 'sftp', 'rsync', 'sshpass', 'ping', 'ping6', 'tftp', 'nc', 'telnet'] as const
@@ -50,11 +51,16 @@ export function wordsOf(command: string): string[] {
 /** A word as the host's shell reads it back: bare when it is plain, single-quoted when it holds anything else. */
 const quote = (word: string): string => /^[A-Za-z0-9_./=@:+,%-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`
 
-/** Fill the board's own place into a word: `root@<addr>` becomes `root@10.0.0.5`, `<host>` the host, `<board>` its name. */
-export function fill(word: string, place: { board: string, host: string }): string {
+/**
+ * Fill the board's own place into a word: `root@<addr>` becomes `root@10.0.0.5`, `<host>` the host, `<board>` its name.
+ * `<addr>` is the board's address when the lab knows it (its own system running); with none, the host's, so a tunnel
+ * still reaches the machine the board sits on.
+ */
+export function fill(word: string, place: { board: string, host: string, addr?: string | null }): string {
+  const addr = place.addr || place.host
   return word
-    .replace(/\$\{BOARD_IP\}|\$BOARD_IP\b/g, place.host).replace(/\$\{BOARD_HOST\}|\$BOARD_HOST\b/g, place.host).replace(/\$\{BOARD\}|\$BOARD\b/g, place.board)
-    .replace(/<addr>/g, place.host).replace(/<board>/g, place.board).replace(/<host>/g, place.host)
+    .replace(/\$\{BOARD_IP\}|\$BOARD_IP\b/g, addr).replace(/\$\{BOARD_HOST\}|\$BOARD_HOST\b/g, place.host).replace(/\$\{BOARD\}|\$BOARD\b/g, place.board)
+    .replace(/<addr>/g, addr).replace(/<board>/g, place.board).replace(/<host>/g, place.host)
 }
 
 /**
@@ -95,16 +101,17 @@ export function tunnel(options: TunnelOptions = {}): Module {
     about: '在板子所在的主机上跑 ssh/scp/ping 等命令（<addr> 是板子的地址）：boardlab tunnel <board> "ssh root@<addr>"',
     tags: ['host', 'ssh', 'boards'],
     setup(lab: BoardLab, ctx: PluginContext) {
-      /** Where a board runs a command: its backend's host, as boardd reaches it. */
+      /** Where a board runs a command: its backend's host, as boardd reaches it, and the board's own address if known. */
       const placeOf = (name: string): Place => {
         const board = lab.boards.list().find(item => item.name === name)
         if (!board) throw new BoardError('not-found', `没有板子 ${name}`)
+        const addr = board.lab?.ip ?? null
         const route = lab.backends.route(name)
-        if (route.id === lab.backends.defaultId) return { kind: 'local', board: board.name, host: hostName() }
+        if (route.id === lab.backends.defaultId) return { kind: 'local', board: board.name, host: hostName(), addr }
         const settings = lab.backends.labSettings().find(item => item.id === route.id)
         const target = targetOf(settings?.url ?? null)
-        if (target.local) return { kind: 'local', board: board.name, host: hostName() }
-        return { kind: 'ssh', board: board.name, host: target.host, address: `${target.user ? `${target.user}@` : ''}${target.host}`, jump: settings?.jump ?? null }
+        if (target.local) return { kind: 'local', board: board.name, host: hostName(), addr }
+        return { kind: 'ssh', board: board.name, host: target.host, addr, address: `${target.user ? `${target.user}@` : ''}${target.host}`, jump: settings?.jump ?? null }
       }
       const stateDir = options.stateDir ?? ctx.stateDir
       const reach = options.reach ?? (stateDir ? (access: { address: string, user?: string, jump?: string }, say: (line: string) => void) => hostsFor(stateDir).reach(access, say) : null)
@@ -112,7 +119,7 @@ export function tunnel(options: TunnelOptions = {}): Module {
 
       lab.api.add('tunnel', [{
         method: 'POST', path: '/api/tunnel',
-        about: '在板子所在的主机上跑一条命令（body: {board, command}，或 {via, jump, command}）：命令以 ssh/scp/… 开头，<addr>/<host>/$BOARD_IP 换成板子的地址，输出边跑边推送',
+        about: '在板子所在的主机上跑一条命令（body: {board, command}，或 {via, jump, command}）：命令以 ssh/scp/… 开头，<addr>/$BOARD_IP 换成板子的地址（实验室不知道时是主机的地址），<host>/$BOARD_HOST 是主机，输出边跑边推送',
         handle: ({ body, caller, signal }) => {
           if (!isHuman(caller.holder) && caller.local !== true) throw new BoardError('forbidden', 'tunnel 在 boardd 的机器上跑 ssh：要在那台 boardd 自己的机器上用它，或者用那块板子所在的 boardd')
           const command = String(body.command ?? '').trim()
@@ -122,8 +129,8 @@ export function tunnel(options: TunnelOptions = {}): Module {
             const at = /^(?:([^@\s]+)@)?([A-Za-z0-9._-]+)$/.exec(via)
             if (!at) throw new BoardError('invalid', `--via 要写成 user@host：${via}`)
             const target = targetOf(`ssh://${via}`)
-            if (target.local) place = { kind: 'local', board: '', host: hostName() }
-            else place = { kind: 'ssh', board: '', host: target.host, address: via, jump: typeof body.jump === 'string' && body.jump ? body.jump : null }
+            if (target.local) place = { kind: 'local', board: '', host: hostName(), addr: null }
+            else place = { kind: 'ssh', board: '', host: target.host, addr: null, address: via, jump: typeof body.jump === 'string' && body.jump ? body.jump : null }
           } else {
             if (!body.board) throw new BoardError('invalid', '要说哪块板子，或者用 --via user@host')
             place = placeOf(lab.boards.resolve(required(body.board, 'board')))
