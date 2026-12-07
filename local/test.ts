@@ -68,7 +68,8 @@ describe('console and firmware', () => {
     await svc.locks.lock('com260', 'user:dana', '调试')
     const result = await svc.consoles.send('com260', { holder: 'user:dana' }, { text: 'uname -a', wait: 'root@board' })
     expect(result).toMatchObject({ matched: true })
-    expect(bench.sent).toEqual([{ alias: 'com260', data: 'uname -a\n' }])
+    // A sent line ends with CR by default (core 0.2.136): a local board's console is a firmware's, whatever gates it.
+    expect(bench.sent).toEqual([{ alias: 'com260', data: 'uname -a\r' }])
     expect(await svc.consoles.log('com260')).toEqual(['[t] old line'])
     await svc.locks.unlock('com260', { holder: 'user:dana' })
     await expect(svc.consoles.send('com260', { holder: 'user:dana' }, { text: 'x' })).rejects.toThrow(/请先拿/)

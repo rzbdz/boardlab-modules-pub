@@ -13,6 +13,7 @@
  * knows the machine but has no board on it. A host's own `ssh` keys and `~/.ssh/config` are what the command uses:
  * boardd's key is for reaching the host, not the board.
  */
+import { hostname } from 'node:os'
 import { BoardError, EventStream, hostsFor, isHuman, required, type Module, type PluginContext } from 'boardlab'
 import type { BoardLab, Executor, Result } from 'boardlab'
 
@@ -83,7 +84,8 @@ export function targetOf(url: string | null): { host: string, user: string | nul
   return { host: host!, user: user ? decodeURIComponent(user) : null, local: ['localhost', '127.0.0.1', '::1'].includes(host!) }
 }
 
-const hostName = () => process.env.HOSTNAME ?? 'localhost'
+/** This machine's name, as `<host>`/`$BOARD_HOST`: Node sets no `HOSTNAME` (`sh` does), so the OS's own name is asked. */
+const hostName = () => { try { return hostname() || 'localhost' } catch { return 'localhost' } }
 
 export interface TunnelOptions {
   stateDir?: string

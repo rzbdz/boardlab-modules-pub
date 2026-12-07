@@ -99,7 +99,8 @@ describe('serial gates', () => {
     expect(bench.gates.get('com260')).toEqual({ token: lock.gateToken, note: 'claude:s1 正在使用 com260（调内核）' })
     // boardd presents the gate token itself, so the holder's input through boardd passes.
     await svc.consoles.send('com260', { holder: 'claude:s1', token: lock.token }, { text: 'uname -a', timeoutMs: 20 })
-    expect(bench.sent.map(item => item.data)).toEqual(['uname -a\n'])
+    // A sent line ends with CR by default (core 0.2.136): a firmware shell takes nothing else.
+    expect(bench.sent.map(item => item.data)).toEqual(['uname -a\r'])
     // Asking for the lock again re-issues the lease token but keeps the gate token.
     const again = await svc.locks.lock('com260', 'claude:s1', '调内核')
     expect(again.gateToken).toBe(lock.gateToken)

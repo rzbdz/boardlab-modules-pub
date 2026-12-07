@@ -50,12 +50,12 @@ describe('tunnel: where a command runs', () => {
   it('reads a command as a shell does, keeps quotes and fills the board\'s place', () => {
     expect(wordsOf(`ssh root@<addr> "uname -a" && echo done`)).toEqual(['ssh', 'root@<addr>', 'uname -a', '&&', 'echo', 'done'])
     expect(wordsOf(`scp "my file.tar" root@<addr>:/root/`)).toEqual(['scp', 'my file.tar', 'root@<addr>:/root/'])
-    expect(fill('root@<addr>', { board: 'k3-pico-itx', host: '10.0.90.75' })).toBe('root@10.0.90.75')
+    expect(fill('root@<addr>', { board: 'k3-pico-itx', host: 'lab.example.com' })).toBe('root@lab.example.com')
     // The board's own address when the lab reports it; the host's when it does not.
-    expect(fill('root@<addr>', { board: 'k3-pico-itx', host: '10.0.90.75', addr: '10.0.90.42' })).toBe('root@10.0.90.42')
+    expect(fill('root@<addr>', { board: 'k3-pico-itx', host: 'lab.example.com', addr: 'board.example.com' })).toBe('root@board.example.com')
     expect(fill('ping $BOARD_IP', { board: 'b', host: 'h', addr: '10.0.0.5' })).toBe('ping 10.0.0.5')
     expect(fill('<host>:<board>', { board: 'b', host: 'h', addr: '10.0.0.5' })).toBe('h:b')
-    expect(fill('$BOARD_HOST/$BOARD', { board: 'k3-pico-itx', host: '10.0.90.75' })).toBe('10.0.90.75/k3-pico-itx')
+    expect(fill('$BOARD_HOST/$BOARD', { board: 'k3-pico-itx', host: 'lab.example.com' })).toBe('lab.example.com/k3-pico-itx')
   })
 
   it('refuses a line that is not one of the commands a tunnel offers', () => {
@@ -68,8 +68,8 @@ describe('tunnel: where a command runs', () => {
   })
 
   it('reads a lab\'s url as the host it is, and its loopback as this machine', () => {
-    expect(targetOf('boardctrld+ssh://root@10.0.90.75:8765')).toEqual({ host: '10.0.90.75', user: 'root', local: false })
-    expect(targetOf('bspd+ssh://root@usbtest-master.dc.com:8765')).toMatchObject({ host: 'usbtest-master.dc.com', user: 'root', local: false })
+    expect(targetOf('boardctrld+ssh://root@lab.example.com:8765')).toEqual({ host: 'lab.example.com', user: 'root', local: false })
+    expect(targetOf('bspd+ssh://root@board-host.example.com:8765')).toMatchObject({ host: 'board-host.example.com', user: 'root', local: false })
     expect(targetOf('boardctrld+http://127.0.0.1:8765')).toMatchObject({ host: '127.0.0.1', local: true })
   })
 
@@ -79,14 +79,16 @@ describe('tunnel: where a command runs', () => {
     lab.use(tunnel({ local: async (command, options) => { lines.push(command); options.onLine?.('Linux boardlab'); return { code: 0, stdout: 'Linux boardlab\n', stderr: '' } } }))
     const result = await run(lab, { board: 'local-1', command: 'ping -c1 <addr>' })
     expect(result.exit).toMatchObject({ code: 0, host: 'local' })
-    expect(lines).toEqual(['ping -c1 localhost'])
+    // A local board's `<addr>` is this machine's name, not the literal 'localhost' (Node sets no HOSTNAME).
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatch(/^ping -c1 (?!localhost$)\S+$/)
     expect(result.out).toContain('Linux boardlab')
   })
 
   it('runs a board on a lab\'s host through that host, with the lab\'s jump host, and fills in the board\'s address', async () => {
     const lab = bench()
     // The lab a board sits on: reached over ssh, with a jump host.
-    lab.kernel.settings('lab.rack').set('url', 'boardctrld+ssh://root@10.0.90.75:8765')
+    lab.kernel.settings('lab.rack').set('url', 'boardctrld+ssh://root@lab.example.com:8765')
     lab.kernel.settings('lab.rack').set('jump', 'user@jumphost')
     lab.kernel.settings('lab.rack').set('enabled', '1')
     lab.backends.register('rack', {
@@ -99,7 +101,7 @@ describe('tunnel: where a command runs', () => {
     // The lab sees the board's own system running, at its own address.
     lab.boards.addView(board => {
       if (board.name === 'rack-b1') board.lab = {
-        id: 'rack', device: 'dut-1', online: true, ip: '10.0.90.42', heldBy: null, leaseError: null, leaseLapsedAt: null,
+        id: 'rack', device: 'dut-1', online: true, ip: 'board.example.com', heldBy: null, leaseError: null, leaseLapsedAt: null,
         attention: null, attentionRequest: null, canConfirm: false, empty: false, slotGone: false, canRefresh: false,
         mediaBoot: null, sdks: [], progress: null, canFlashPackage: false, packages: null,
       }
@@ -114,8 +116,8 @@ describe('tunnel: where a command runs', () => {
     }))
     const result = await run(lab, { board: 'rack-b1', command: 'ssh root@<addr> uname -a' })
     // The command runs on the lab's host; `<addr>` is the board's own address the lab reported, not the host's.
-    expect(seen).toEqual([{ address: 'root@10.0.90.75', jump: 'user@jumphost', command: 'ssh root@10.0.90.42 uname -a' }])
-    expect(result.exit).toMatchObject({ code: 0, host: '10.0.90.75' })
+    expect(seen).toEqual([{ address: 'root@lab.example.com', jump: 'user@jumphost', command: 'ssh root@board.example.com uname -a' }])
+    expect(result.exit).toMatchObject({ code: 0, host: 'lab.example.com' })
   })
 
   it('runs on a host named directly, with no board', async () => {
@@ -126,9 +128,9 @@ describe('tunnel: where a command runs', () => {
       run: async (command) => { seen.push(`${access.address} ${command}`); return { code: 0, stdout: '', stderr: '' } },
       put: async () => {},
     }) }))
-    const result = await run(lab, { via: 'root@10.0.90.75', jump: 'user@jumphost', command: 'ping -c1 10.0.0.5' })
-    expect(seen).toEqual(['root@10.0.90.75 ping -c1 10.0.0.5'])
-    expect(result.exit).toMatchObject({ code: 0, host: '10.0.90.75' })
+    const result = await run(lab, { via: 'root@lab.example.com', jump: 'user@jumphost', command: 'ping -c1 10.0.0.5' })
+    expect(seen).toEqual(['root@lab.example.com ping -c1 10.0.0.5'])
+    expect(result.exit).toMatchObject({ code: 0, host: 'lab.example.com' })
   })
 
   it('refuses a command that is not a tunnel command, and says which board is missing', async () => {
