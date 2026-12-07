@@ -151,3 +151,30 @@ describe('a backend\'s own words for a person, read where they are printed', () 
     expect(printed).toBeTypeOf('function')
   })
 })
+
+describe('a file boot, as the host is asked to run it', () => {
+  it('resets the board into download mode unless the call asks to continue into one already waiting', async () => {
+    // The host skips its reset only when told; a boot that does not say so must reset, or a board in another state is
+    // met as if it were in download mode. The lease and the waits go with every boot either way.
+    const runs: string[][] = []
+    const run: BoardctrlRunner = async argv => {
+      if (argv.includes('boot') && argv.includes('--files')) runs.push(argv)
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: { lines: ['booted'] } }), stderr: '' }
+    }
+    const backend = boardctrlLab({ run })
+    const config = { url: 'http://lab.test:8080', username: '', password: 'tok' } as never
+    const at = { device: 'k3-a', lease: 'lease-1' } as never
+    const timing = { firstMs: 8000, laterMs: 3000, waitMs: 20_000, pollMs: 500, stageMs: 300_000 }
+    const files = [{ path: 'FSBL.bin', sha256: '' }, { path: 'Image.itb', sha256: '' }] as never
+    expect(await backend.download!.boot!(config, at, files, timing)).toBe('booted')
+    expect(await backend.download!.boot!(config, at, files, timing, undefined, true)).toBe('booted')
+    expect(runs).toHaveLength(2)
+    expect(runs[0]).not.toContain('--no-reset')
+    expect(runs[1]).toContain('--no-reset')
+    for (const argv of runs) {
+      expect(argv.join(' ')).toContain('--files FSBL.bin Image.itb')
+      expect(argv.join(' ')).toContain('--lease lease-1')
+      expect(argv.join(' ')).toContain('--first-wait 8 --later-wait 3 --port-timeout 20')
+    }
+  })
+})

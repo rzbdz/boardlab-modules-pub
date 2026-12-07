@@ -559,11 +559,12 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         return (await boardctrlCli<{ present: boolean }>(config, ['dut', 'present', target.device])).present
       },
 
-      async boot(config, at, files, timing, signal) {
+      async boot(config, at, files, timing, signal, noReset) {
         const { device, lease: token } = at
-        // `boardlab boot` starts with the board already in download mode, as boardd's own boot does.
+        // A file boot resets the board into download mode first, as boardd's own boot does; `noReset` (`boardlab boot
+        // --no-reset`) continues into a board a person left waiting there, and the host refuses one it cannot see.
         const refs = files.map(file => file.source === 'backend' && !/^https?:\/\//.test(file.path) ? `host:${file.path}` : file.path)
-        const job = await boardctrlCli<{ lines?: string[], elapsed_s?: number }>(config, ['dut', 'boot', device, '--files', ...refs, '--no-reset',
+        const job = await boardctrlCli<{ lines?: string[], elapsed_s?: number }>(config, ['dut', 'boot', device, '--files', ...refs, ...(noReset ? ['--no-reset'] : []),
           '--first-wait', String(timing.firstMs / 1000), '--later-wait', String(timing.laterMs / 1000), '--port-timeout', String(timing.waitMs / 1000),
           ...lease(token), '--timeout', '1800'], BOOT_TIMEOUT_MS, undefined, undefined, signal, at)
         return (job.lines ?? []).join('\n')
