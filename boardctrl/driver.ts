@@ -480,8 +480,10 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         if (result.repeat) {
           const how = result.how === 'detected' ? '板子自己到位了，已经自动确认'
             : result.how === 'expired' ? '那次等人已经超时结束'
-            : result.how === 'superseded' ? '后来实验室又问了一次，这次已经作废' : '之前已经确认过了'
-          return `${how}（请求 ${result.request ?? request}，不用再点）`
+            : result.how === 'superseded' ? '后来实验室又问了一次，这次已经作废'
+            : result.how === 'gone' ? '已经没人等这一步了（板子可能自己到位，或主机重启过），不用再点'
+            : '之前已经确认过了'
+          return `${how}${result.request ?? request ? `（请求 ${result.request ?? request}）` : ''}`
         }
         return `已确认「${result.confirmed}」（等了 ${result.waited_s} 秒）`
       },
