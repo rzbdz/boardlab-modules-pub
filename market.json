@@ -26,6 +26,21 @@
       "provide": []
     },
     {
+      "id": "chat",
+      "title": "和 agent 对话",
+      "about": "和 agent 快速对话：agent 在工作时后台跑 boardlab chat --poll，人在页面上的窗口里说，不必切到 agent 的窗口再切回来",
+      "tags": [
+        "chat",
+        "people",
+        "agent"
+      ],
+      "entry": "chat/index.ts",
+      "ui": "chat/ui.js",
+      "cli": "chat/cli.ts",
+      "inject": [],
+      "provide": []
+    },
+    {
       "id": "feedback",
       "title": "反馈",
       "about": "反馈：AI 用 boardlab 时提的请求和意见，存在 boardd 的数据库里，等维护的人处理",
