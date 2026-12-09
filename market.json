@@ -236,7 +236,6 @@
         "serial"
       ],
       "entry": "login-disable/index.ts",
-      "ui": "login-disable/ui.js",
       "cli": "login-disable/cli.ts",
       "inject": [],
       "provide": [],

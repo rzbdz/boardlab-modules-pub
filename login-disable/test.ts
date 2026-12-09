@@ -6,7 +6,7 @@
  * The board is a fake (the test drives the console's bytes); nothing here reaches hardware.
  */
 import { describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
@@ -287,6 +287,16 @@ describe('the login-disable module', () => {
     expect(exit.ok).toBe(false)
     expect(exit.message).toContain('请先拿 board-1 的锁')
   }, 30_000)
+
+  it('has one entry point for the console login: the board\'s tool set, and no board section of its own', async () => {
+    const { lab } = bench('tools-only')
+    const state = await call(lab, 'GET', '/api/state')
+    // The tool set's list is where a person finds it: the same three steps, and no other module offers a serial login.
+    const titled = (state.boardtoolset.tools as Array<{ module: string, id: string, title: string }>).filter(tool => /串口/.test(tool.title))
+    expect(titled.map(tool => `${tool.module}/${tool.id}`)).toEqual(['login-disable/console-login', 'login-disable/console-login-check', 'login-disable/console-login-restore'])
+    // And the module has no page part left: a board section beside the tool set would be the same panel twice.
+    expect(existsSync(new URL('../login-disable/ui.js', import.meta.url))).toBe(false)
+  })
 
   it('reads a system from /etc/os-release, adds --autologin after agetty once, and refuses a line it cannot read', () => {
     expect(osRelease('PRETTY_NAME="Bianbu 2.1"\nID=bianbu\nID_LIKE=debian\n')).toEqual({ id: 'bianbu', name: 'Bianbu 2.1', like: ['debian'] })

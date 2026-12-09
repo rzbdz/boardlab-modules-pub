@@ -12,7 +12,11 @@
  * password again.
  *
  * Turning a password login into no login is a change to the board's security, so the run holds the board's lock (it
- * types, like any agent), is written to the action log with who ran it and when, and the page shows it on the board.
+ * types, like any agent), is written to the action log with who ran it and when, and the run's result is on the board.
+ *
+ * On the page it is the board's tools and nothing else: the module registers `串口免密登录`, `看串口登录` and
+ * `还原串口登录` into the tool set (`boardtoolset`), one list that runs them under the board's lock. It brings no board
+ * section of its own — that was the same three steps a second time, beside the tool set.
  */
 import { BoardError, EventStream, required, stripAnsi, type BoardLab, type ConsoleSession, type Module } from 'boardlab'
 
@@ -223,9 +227,10 @@ type Say = (line: string) => void
 export function loginDisable(options: { settings?: Record<string, unknown> } = {}): Module<LoginDisableApi> {
   return {
     id: 'login-disable',
-    // The console login is one of the board's tools: it registers itself into the tool set (`boardtoolset`), which puts
-    // it on the board's page beside the others (and runs it under the board's lock). Without that module this one still
-    // works through its own endpoints and `boardlab login-disable`.
+    // The console login is one of the board's tools, and only that: it registers itself into the tool set
+    // (`boardtoolset`), which puts it on the board's page beside the others (and runs it under the board's lock), so
+    // the module brings no board section of its own. Without the tool set it still works through its own endpoints and
+    // `boardlab login-disable`; its page part then draws nothing.
     requires: ['boardtoolset'],
     title: '串口免密登录',
     about: '识别串口上的 Bianbu/Ubuntu/Debian，自己登录一次，把串口 getty 改成免密自动登录，可以还原；带 boardlab login-disable 命令',
@@ -427,8 +432,6 @@ export function loginDisable(options: { settings?: Record<string, unknown> } = {
         })
       }
 
-      // Its own part of boardd's state, under its id: what it last saw on each board.
-      lab.addState(() => ({ entries: known() }) as unknown as Record<string, unknown>)
       // The board's page gets it from the tool set, not from a section of its own: the console login is one of the
       // board's tools. One click signs in and turns the console into a shell; the restore brings the password back.
       try {
