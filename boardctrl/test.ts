@@ -178,3 +178,38 @@ describe('a file boot, as the host is asked to run it', () => {
     }
   })
 })
+
+describe('a late confirmation, on a host from before it settled one itself', () => {
+  /**
+   * The page shows 「我操作好了」 from the ask boardd holds, and a person may press it after the ask has ended (the board
+   * arrived, they pressed twice, the host restarted). A host still on a tree from before boardctrl answered that as a
+   * spent ask refuses `dut confirm` with `nothing is waiting for a person`; that refusal is the button boardd itself
+   * showed being answered, so it is settled, not surfaced as a failure. A wrong request id while an ask IS waiting is a
+   * different refusal and stays an error.
+   */
+  it('settles a click after the ask ended instead of failing it, and leaves a wrong id an error', async () => {
+    const oldHost: BoardctrlRunner = async argv => {
+      const words = argv.filter(arg => !arg.startsWith('-'))
+      if (words[0] === 'dut' && words[1] === 'list') return { code: 0, stdout: JSON.stringify({ ok: true, result: [{ id: 'k3-a', host: 'h1', slot: 's1', soc: 'k3' }] }), stderr: '' }
+      if (words[0] === 'slot') return { code: 0, stdout: JSON.stringify({ ok: true, result: [] }), stderr: '' }
+      if (words[0] === 'dut' && words[1] === 'acquire') return { code: 0, stdout: JSON.stringify({ ok: true, result: { token: 'tok-a' } }), stderr: '' }
+      if (words[0] === 'dut' && words[1] === 'confirm') {
+        // The old host's refusal, as boardctrl's own error envelope carries it: the hint is its own words.
+        const request = argv[argv.indexOf('--request') + 1]
+        if (request === 'wrong-id-when-waiting') {
+          return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'not_found', message: 'k3-a: request wrong-id-when-waiting is not waiting for a person', hint: 'request ab12cd34ef56 is what k3-a waits for now; `boardctrl dut status` shows it' } }), stderr: '' }
+        }
+        return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'not_found', message: 'k3-a: nothing is waiting for a person', hint: 'confirm only after boardctrl asked for an action (see `boardctrl dut status`)' } }), stderr: '' }
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+    }
+    const backend = boardctrlLab({ run: oldHost })
+    const config = { url: 'http://lab.test:8080', username: '', password: 'tok' } as never
+    // The click after the ask ended: settled, in words a person reads, not the host's refusal.
+    const settled = await backend.relay.confirm!(config, { device: 'k3-a' } as never, '', 'ab12cd34ef56')
+    expect(settled).toContain('已经没人等这一步了')
+    expect(settled).toContain('ab12cd34ef56')
+    // A wrong id while an ask IS waiting is the host's own refusal: it says what waits now, and is not swallowed.
+    await expect(backend.relay.confirm!(config, { device: 'k3-a' } as never, '', 'wrong-id-when-waiting')).rejects.toThrow(/is not waiting for a person/)
+  })
+})

@@ -31,6 +31,17 @@ const TIMEOUT_MS = 60_000
 const RESET_TIMEOUT_MS = 30 * 60_000
 const BOOT_TIMEOUT_MS = 30 * 60_000
 
+/**
+ * Whether a host refused a confirmation because nothing was waiting at all — a host from before boardctrl settled a late
+ * click on its own (`attention.py` answered `nothing is waiting for a person` and the hint to confirm only when asked).
+ * The click answered a button boardd itself showed, so it is settled, not failed. An id that is wrong while something
+ * IS waiting still reads `<dut>: request <id> is not waiting for a person`, a different refusal that stays an error.
+ */
+export function lateConfirm(error: unknown): boolean {
+  const refused = error as Error & { boardctrl?: { code?: string } }
+  return refused?.boardctrl?.code === 'not_found' && /nothing is waiting for a person/i.test(refused.message ?? '')
+}
+
 /** A boardctrl host event, and what it means for the lab's board list (see `newsOf`). */
 type HostEvent = { host?: string, topic?: string, data?: Record<string, any> }
 
@@ -475,8 +486,17 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
       },
       confirm: async (config, { device }, note, request) => {
         // The request id makes it idempotent: answered already (the board showed it on its own), boardctrl says so.
-        const result = await boardctrlCli<{ confirmed: string, waited_s: number, request?: string, repeat?: boolean, how?: string }>(
-          config, ['dut', 'confirm', device, ...(note ? [note] : []), ...(request ? ['--request', request] : [])])
+        let result: { confirmed?: string, waited_s?: number, request?: string, repeat?: boolean, how?: string }
+        try {
+          result = await boardctrlCli<{ confirmed: string, waited_s: number, request?: string, repeat?: boolean, how?: string }>(
+            config, ['dut', 'confirm', device, ...(note ? [note] : []), ...(request ? ['--request', request] : [])])
+        } catch (error) {
+          // A host still on a tree from before its confirm answered a late click as a failure (`nothing is waiting for a
+          // person`): pressing the button boardd itself showed is never a failure, so it is settled here the way a newer
+          // host settles it — said plainly, not thrown. A wrong id while something IS waiting is still the host's refusal.
+          if (!lateConfirm(error)) throw error
+          return `已经没人等这一步了（板子可能自己到位，或主机重启过），不用再点${request ? `（请求 ${request}）` : ''}`
+        }
         if (result.repeat) {
           const how = result.how === 'detected' ? '板子自己到位了，已经自动确认'
             : result.how === 'expired' ? '那次等人已经超时结束'
