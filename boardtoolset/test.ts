@@ -99,6 +99,39 @@ describe('the tool set', () => {
     expect(lab.locks.held('board-1')?.holder).toBe('claude:other-task')
   })
 
+  it('sends the run\'s result before giving the board\'s lock back, so a host that is slow to give it does not hold the page', async () => {
+    const { lab, tools } = bench('release')
+    // A host that takes its lease back only after a while (a busy boardctrl, a wedged give): the lock's release waits on
+    // it. The page's result must not wait with it — it is the run's own answer, already known.
+    lab.locks.addFollower({ binding: true, follow: async target => { if (!lab.locks.held(target)) await new Promise(() => {}); return null } })
+    tools.add({ id: 'typed', title: '会打字的', run: async ({ say }) => { say('读到 DRO 了'); return { ok: true, message: '读完了' } } }, 'm')
+    const events: Array<{ event: string, data: unknown }> = []
+    let ended = false
+    const reply = await call(lab, 'POST', '/api/boardtoolset/run', { board: 'board-1', tool: 'm/typed' })
+    const started = reply.start((event: string, data: unknown) => events.push({ event, data }), () => { ended = true }, new AbortController().signal)
+    // The run said how it ended while the lock's give is still pending: the stream is done, the page has its result.
+    const outcome = await Promise.race([started.then(() => 'ended' as const), new Promise<'pending'>(resolve => setTimeout(() => resolve('pending'), 500))])
+    expect(outcome).toBe('ended')
+    expect(ended).toBe(true)
+    expect(events.at(-1)).toMatchObject({ event: 'exit', data: { ok: true, message: '读完了' } })
+    // The lock is the board's again at once (the page may start the next thing); only the host's own give is still out,
+    // and it is the lock's to wait on, not this run's.
+    expect(lab.locks.held('board-1')).toBeNull()
+    // What the page reads back with the state already holds the finished run, so its spinner's job ends with the stream.
+    expect((await call(lab, 'GET', '/api/state'))['boardtoolset'].runs[0]).toMatchObject({ board: 'board-1', ok: true, message: '读完了' })
+  })
+
+  it('ends the stream with an exit even when the run itself breaks after the tool answered', async () => {
+    const { lab, tools } = bench('broken')
+    tools.add({ id: 'peek', title: '看一眼', locks: false, run: async ({ say }) => { say('好'); return { ok: true, message: '做完了' } } }, 'm')
+    // The history write is where a run can break after the tool answered (its table gone, the database closing):
+    // the page still gets an `exit` with the failure, never an open stream it would spin on.
+    lab.kernel.db.prepare('DROP TABLE tool_runs').run()
+    const { exit } = await streamed(await call(lab, 'POST', '/api/boardtoolset/run', { board: 'board-1', tool: 'm/peek' }))
+    expect(exit).toMatchObject({ ok: false, board: 'board-1', tool: 'peek' })
+    expect(exit.error).toBeTruthy()
+  })
+
   it('keeps what a run printed and how it ended, in its state and its history', async () => {
     const { lab, tools } = bench('remember')
     tools.add({ id: 'talks', title: '会说话的', locks: false, run: async ({ say }) => { say('第一行'); say('第二行'); return { ok: false, message: '没做成，原因在输出里' } } }, 'm')

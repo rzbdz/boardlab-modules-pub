@@ -179,7 +179,11 @@ export function boardtoolset(options: { dirs?: string[], tools?: Tool[] } = {}):
           out(`没有做成：${run.error}`)
         } finally {
           signal?.removeEventListener('abort', gone)
-          if (taken) { try { await lab.locks.release(board, { holder: caller.holder, token: taken }) } catch { /* the lock was taken away already */ } }
+          // The lock goes back in the background, now that the tool is done: the run's own answer is already known, and
+          // a board host that is slow to give its lease back must not keep the page's spinner turning. `release` ends
+          // the lock here (boards read free at once) and then waits for the backend to give its own lease; that wait is
+          // the lock's, not this run's. A lock taken away meanwhile is not this run's failure either.
+          if (taken) void lab.locks.release(board, { holder: caller.holder, token: taken }).catch(() => {})
         }
         run.endedAt = new Date().toISOString()
         remember(run)
@@ -211,10 +215,17 @@ export function boardtoolset(options: { dirs?: string[], tools?: Tool[] } = {}):
             const who = { holder: caller.holder, token: typeof body.token === 'string' ? body.token : null }
             // The tools' own files are read first, so the first run after a start finds them.
             return new EventStream(async (emit, end) => {
-              await ready
-              const done = await run(board, name, who, line => emit('out', { text: `${line}\n` }))
-              emit('exit', done)
-              end()
+              // A run that fails outside `run` itself (the tools not read, or a throw the run did not catch) still ends
+              // the stream with its `exit`: an open stream with no answer is a page that spins for ever.
+              try {
+                await ready
+                const done = await run(board, name, who, line => emit('out', { text: `${line}\n` }))
+                emit('exit', done)
+              } catch (error) {
+                // The tool's own id and title when it can be found, so the page names what broke rather than `m/id`.
+                const known = (() => { try { return find(name) } catch { return null } })()
+                emit('exit', { board, module: known?.module ?? '', tool: known?.id ?? name, title: known?.title ?? name, lines: [], ok: false, message: (error as Error).message, error: (error as Error).message, at: new Date().toISOString(), endedAt: new Date().toISOString(), actor: who.holder })
+              } finally { end() }
             })
           },
         },
