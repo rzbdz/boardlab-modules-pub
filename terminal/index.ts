@@ -67,6 +67,13 @@ const SCREEN = 512 * 1024
 
 interface Bridge { child: ChildProcess, screen: Buffer[], size: number, rows: number, cols: number, outputs: Set<(data: Buffer) => void>, ended: Set<(why: string) => void> }
 
+/**
+ * One viewer's claimed size on a bridge. The pty has one size for everyone attached, so a bridge is sized to the
+ * largest claim: two people on one shell see it at the widest of the two, and closing the narrower leaves it alone
+ * (each attach used to resize the pty for itself, and two viewers fought, each reflowing the other's screen).
+ */
+interface Claim { rows: number, cols: number }
+
 /** `tmuxDir`: where tmux keeps its server socket ($TMUX_TMPDIR), for a tmux server of boardlab's own (tests). */
 export function terminal(options: { tmux?: string, python?: string, tmuxDir?: string } = {}): Module<TerminalApi> {
   const tmux = options.tmux ?? 'tmux'
@@ -92,8 +99,32 @@ export function terminal(options: { tmux?: string, python?: string, tmuxDir?: st
       const read = (): Row[] => { try { return JSON.parse(settings.get('list') ?? '[]') } catch { return [] } }
       const write = (rows: Row[]) => { settings.set('list', JSON.stringify(rows)); lab.kernel.changed(null) }
       const bridges = new Map<string, Bridge>()
+      // boardd stopping takes its bridges with it: a python/pty left attached to a tmux session outlives the worker that
+      // would have reattached it (a handover used to leave one behind for each terminal open at the time).
+      ctx.effect(() => () => { for (const made of bridges.values()) if (made.child.exitCode === null) made.child.kill() })
       const find = (id: string) => { const row = read().find(item => item.id === id); if (!row) throw new BoardError('not-found', `没有这个终端：${id}`); return row }
       const sessions = async () => new Set((await run(['list-sessions', '-F', '#{session_name}']).catch(() => '')).split('\n').filter(Boolean))
+
+      /** Every viewer's size claim on a bridge, by the page's own `view` token; the pty is sized to the largest. */
+      const claims = new Map<string, Map<string, Claim>>()
+      /** Size the pty to the largest claim on it, so a second viewer never reflows the first's screen away. */
+      const fit = (made: Bridge, id: string) => {
+        const all = claims.get(id)
+        if (!all?.size) return
+        let rows = 2, cols = 10
+        for (const claim of all.values()) { rows = Math.max(rows, claim.rows); cols = Math.max(cols, claim.cols) }
+        if (rows !== made.rows || cols !== made.cols) resize(made, rows, cols)
+      }
+      const drop = (id: string, made: Bridge, view: string) => {
+        claims.get(id)?.delete(view)
+        if (claims.get(id)?.size === 0) claims.delete(id)
+        // A bridge nobody is looking at is closed: its tmux client would otherwise stay attached and boardd would keep a
+        // python and a pty per terminal forever (a handover used to leave those behind). The tmux session itself lives on.
+        if (made.outputs.size === 0 && bridges.get(id) === made) {
+          bridges.delete(id)
+          if (made.child.exitCode === null) made.child.kill()
+        }
+      }
 
       /** The bridge to a terminal's session, started when first needed; the session is made if it is gone. */
       function bridge(row: Row, rows = 30, cols = 100): Bridge {
@@ -173,13 +204,15 @@ export function terminal(options: { tmux?: string, python?: string, tmuxDir?: st
               const decoder = new TextDecoder()
               const out = (data: Buffer) => emit('output', decoder.decode(data, { stream: true }))
               const gone = (why: string) => { emit('closed', why); end() }
+              const view = String(query.get('view') ?? '').slice(0, 64) || randomBytes(4).toString('hex')
               made.outputs.add(out); made.ended.add(gone)
+              claims.set(row.id, (claims.get(row.id) ?? new Map()).set(view, { rows, cols }))
               emit('ready', { id: row.id, name: row.name })
-              // A page that (re)connects gets the whole screen: tmux redraws it when the size changes.
-              resize(made, rows, Math.max(10, cols - 1))
-              setTimeout(() => resize(made, rows, cols), 60)
+              // One resize, to the largest viewer: tmux redraws the whole screen on a size change, which is the attach's
+              // redraw. (Two resizes, or one per viewer, made every attach reflow every other viewer's screen.)
+              fit(made, row.id)
               const ping = setInterval(() => emit('ping', Date.now()), 20_000)
-              signal.addEventListener('abort', () => { clearInterval(ping); made.outputs.delete(out); made.ended.delete(gone) }, { once: true })
+              signal.addEventListener('abort', () => { clearInterval(ping); made.outputs.delete(out); made.ended.delete(gone); drop(row.id, made, view) }, { once: true })
             })
           },
         },
@@ -195,8 +228,15 @@ export function terminal(options: { tmux?: string, python?: string, tmuxDir?: st
         },
         {
           method: 'POST', path: '/api/terminals/resize', about: '终端的大小（id、rows、cols）', handle: ({ body }) => {
-            const made = bridges.get(String(body.id ?? ''))
-            if (made) resize(made, Math.max(2, Math.min(500, Number(body.rows) || 30)), Math.max(10, Math.min(1000, Number(body.cols) || 100)))
+            const id = String(body.id ?? '')
+            const made = bridges.get(id)
+            const rows = Math.max(2, Math.min(500, Number(body.rows) || 30)), cols = Math.max(10, Math.min(1000, Number(body.cols) || 100))
+            if (!made) return { ok: true }
+            // The page posts its own size with the `view` its stream opened under: record the claim, then fit to the largest.
+            const view = String(body.view ?? '').slice(0, 64)
+            const claim = view ? claims.get(id)?.get(view) : undefined
+            if (claim) { claim.rows = rows; claim.cols = cols }
+            fit(made, id)
             return { ok: true }
           },
         },

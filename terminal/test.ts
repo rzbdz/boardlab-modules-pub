@@ -39,9 +39,9 @@ async function boardd() {
   }
   const tmux = (...args: string[]) => execFileSync('tmux', args, { env: { ...process.env, TMUX: '', TMUX_TMPDIR: tmuxDir }, encoding: 'utf8' })
   /** Read the stream until `until` shows in its output (or time runs out). */
-  const watch = (id: string, until: RegExp) => new Promise<string>((resolve, reject) => {
+  const watch = (id: string, until: RegExp, view = '', cols = 80) => new Promise<string>((resolve, reject) => {
     let seen = ''
-    const req = request(`${base}/api/terminals/stream?id=${id}&rows=24&cols=80`, { headers: { host: `127.0.0.1:${port}` } }, response => {
+    const req = request(`${base}/api/terminals/stream?id=${id}&rows=24&cols=${cols}${view ? `&view=${view}` : ''}`, { headers: { host: `127.0.0.1:${port}` } }, response => {
       response.setEncoding('utf8')
       response.on('data', (chunk: string) => {
         for (const line of chunk.split('\n')) if (line.startsWith('data: ')) { try { const value = JSON.parse(line.slice(6)); if (typeof value === 'string') seen += value } catch {} }
@@ -52,7 +52,24 @@ async function boardd() {
     req.end()
     setTimeout(() => { req.destroy(); until.test(seen) ? resolve(seen) : reject(new Error(`没等到 ${until}：${JSON.stringify(seen.slice(-300))}`)) }, 8000)
   })
-  return { call, watch, tmux, close: async () => { try { tmux('kill-server') } catch {} await running.close() } }
+  /** Several viewers on one stream at once, kept open until `close()`; `ready()` once every attach has been registered. */
+  const hold = (id: string, views: { view: string, cols: number, rows: number }[]) => {
+    const sockets: import('node:http').ClientRequest[] = []
+    const opens: Promise<void>[] = []
+    for (const { view, cols, rows } of views) {
+      opens.push(new Promise((resolve, reject) => {
+        const req = request(`${base}/api/terminals/stream?id=${id}&view=${view}&rows=${rows}&cols=${cols}`, { headers: { host: `127.0.0.1:${port}` } }, response => {
+          response.setEncoding('utf8')
+          response.on('data', (chunk: string) => { if (chunk.includes('event: ready')) resolve() })
+        })
+        req.on('error', error => reject(error))
+        req.end()
+        sockets.push(req)
+      }))
+    }
+    return { ready: () => Promise.all(opens), close: async () => { for (const socket of sockets) socket.destroy(); await new Promise(resolve => setTimeout(resolve, 300)) } }
+  }
+  return { call, watch, hold, tmux, close: async () => { try { tmux('kill-server') } catch {} await running.close() } }
 }
 
 describe.runIf(has('tmux') && has('python3'))('web terminals', () => {
@@ -68,12 +85,38 @@ describe.runIf(has('tmux') && has('python3'))('web terminals', () => {
       expect(await reading).toMatch(/boardlab-said-hi/)
       // Another page (or the same one, reconnected) sees what is on the screen.
       expect(await b.watch(made.id, /boardlab-said-hi/)).toMatch(/boardlab-said-hi/)
-      await b.call('POST', '/api/terminals/resize', { id: made.id, rows: 40, cols: 120 })
+      await b.call('POST', '/api/terminals/resize', { id: made.id, view: 'p1', rows: 40, cols: 120 })
       await b.call('POST', '/api/terminals/rename', { id: made.id, name: '编译' })
       expect((await b.call('GET', '/api/terminals')).map((row: { name: string }) => row.name)).toEqual(['编译'])
       await b.call('POST', '/api/terminals/remove', { id: made.id })
       expect(await b.call('GET', '/api/terminals')).toEqual([])
       expect(() => b.tmux('has-session', '-t', made.session)).toThrow()
+    } finally { await b.close() }
+  }, 30_000)
+
+  it('sizes the shared pty to the largest viewer, and a viewer leaving does not resize the rest', async () => {
+    const b = await boardd()
+    try {
+      const made = await b.call('POST', '/api/terminals', { name: '两个窗口' })
+      const holds = b.hold(made.id, [
+        { view: 'small', cols: 40, rows: 20 },
+        { view: 'big', cols: 120, rows: 30 },
+      ])
+      const width = () => Number(b.tmux('display-message', '-p', '-t', `${made.session}:0`, '#{window_width}'))
+      await holds.ready()
+      await new Promise(resolve => setTimeout(resolve, 400))
+      // One pty, one size: the widest viewer's, whatever order the two attached in.
+      expect(width()).toBe(120)
+      // The narrower viewer resizing itself does not move the shared pty.
+      await b.call('POST', '/api/terminals/resize', { id: made.id, view: 'small', rows: 20, cols: 60 })
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(width()).toBe(120)
+      // The widest viewer shrinking lets the pty take the next largest claim.
+      await b.call('POST', '/api/terminals/resize', { id: made.id, view: 'big', rows: 30, cols: 70 })
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(width()).toBe(70)
+      await holds.close()
+      await b.call('POST', '/api/terminals/remove', { id: made.id })
     } finally { await b.close() }
   }, 30_000)
 
