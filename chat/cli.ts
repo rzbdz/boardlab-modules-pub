@@ -76,8 +76,27 @@ const chat: RemoteCommand = {
       // Long-poll: the server holds the request while the chat is quiet (50 s at most here), so this process blocks and
       // prints a person's words the moment they arrive. Ctrl-C or the session closing ends it; a lost connection is
       // retried, since boardd may be restarting under it.
+      //
+      // The conversation may not exist yet: an agent opens this first, then the person opens the conversation on the page
+      // (or the agent says something with `--reply`). That is the flow the skill describes, so a poll waits for it to
+      // appear rather than dying with `not-found` before anybody has said hello. Only a conversation that really is not
+      // there is waited for; anything else (a refusal with a reason) is reported and ends it.
       let since = 0
-      const first = await call<Wait>('GET', `/api/chat/next?name=${encodeURIComponent(name)}&since=${since}&wait=0`)
+      let first: Wait
+      for (;;) {
+        try {
+          first = await call<Wait>('GET', `/api/chat/next?name=${encodeURIComponent(name)}&since=${since}&wait=0`)
+          break
+        } catch (error) {
+          // `code`, not `instanceof`: this file's `boardlab` is the SDK boardd loads it with, whose error class is not the
+          // one boardd's own client threw (`instanceof` across the two copies is false, and it silently made the wait
+          // dead). `code` is the refusal's own, and both copies put it there.
+          const absent = (error as { code?: unknown }).code === 'not-found'
+          if (!absent) throw error
+          if (!json) console.error(`还在等对话 ${name}：让人在页面的「和 agent 对话」里开一个，或者你自己先 --reply 一句（每 5 秒再看一次，Ctrl-C 停下）`)
+          await new Promise(resolve => setTimeout(resolve, 5000))
+        }
+      }
       if (!json) {
         console.error(`boardlab chat：${name}（${first.session.agent === holder ? '正在听' : '在听'}；人可以在页面的「和 agent 对话」里说，Ctrl-C 停下）`)
         for (const message of first.session.messages) { console.log(show(message)); since = Math.max(since, message.id) }

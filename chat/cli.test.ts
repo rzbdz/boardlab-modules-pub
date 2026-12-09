@@ -82,6 +82,41 @@ describe('boardlab chat', () => {
     expect(fake.calls[1]!.path).toContain('since=1')
   })
 
+  it('waits for a conversation nobody has opened yet, then hears it — the flow the skill describes', async () => {
+    // An agent starts `--poll` before the person opens the window, so the conversation is not there yet: that is a wait,
+    // not an error (the poll used to die with `not-found` before anyone could say hello).
+    //
+    // The refusal is a plain object carrying `code`, not a `BoardsApiError` instance: inside boardd the error a command's
+    // client throws is boardd's own copy of the class, never this market's, so a wait that recognised it by `instanceof`
+    // was dead there while passing here.
+    const said: Message = { id: 1, at, by: 'person', holder: 'user:dana', text: '开始吧' }
+    let asked = 0
+    const fake = boardd({
+      '/api/chat/next': () => {
+        asked++
+        if (asked === 1) throw { code: 'not-found', status: 404, message: '没有对话 release-check' }
+        if (asked === 2) return { session: session({ messages: [said] }), more: true }
+        return { session: session({ closed: true, messages: [said] }), more: false }
+      },
+    })
+    const { lines } = await run(['--poll'], { poll: 'true', session: 'release-check' }, fake.client)
+    const text = lines.join('\n')
+    expect(text).toContain('还在等对话 release-check')
+    expect(text).toContain('开始吧')
+    expect(text).toContain('对话 release-check 已结束')
+    // One read that found nothing, one that opened on what the person said, one that heard it close.
+    expect(fake.calls).toHaveLength(3)
+  }, 20_000)
+
+  it('ends a poll at once on a refusal that is not "no such conversation"', async () => {
+    const fake = boardd({
+      '/api/chat/next': () => { throw { code: 'forbidden', status: 403, message: 'forbidden' } },
+    })
+    await expect(run(['--poll'], { poll: 'true', session: 'release-check' }, fake.client)).rejects.toThrow(/forbidden/)
+    // Exactly one read: a refusal with a reason is reported, never retried as a missing conversation.
+    expect(fake.calls).toHaveLength(1)
+  })
+
   it('lists, reads history and closes by name', async () => {
     const said: Message = { id: 3, at, by: 'agent', holder: 'claude:abc', text: 'pc 是 0x1000' }
     const fake = boardd({
