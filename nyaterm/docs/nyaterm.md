@@ -1,0 +1,52 @@
+# nyaterm 串口
+
+[nyaterm](https://github.com/rzbdz/nyaterm) 是一个多终端管理程序。它打开 **串口** 面板、把本机串口共享出来后（`Serial Ports` → 共享串口），
+这个模块把那台机器接入 boardlab：板子只有串口，控制台读和打字，连的就是 nyaterm 窗口里同一个人正在看的那个串口——一台设备只有 nyaterm 一个主人，
+boardlab 和窗口是两个读者。
+
+串口共享走的是 boardlab 为一个只有串口的实验室规定的那套 HTTP 接口（见 [docs/backends/console](https://github.com/rzbdz/better-boardlab/blob/main/docs/backends/console/README.md)），
+外加 nyaterm 自己的 presence 扩展：远程读这个串口的人会说一声自己是谁、在不在打字，nyaterm 窗口那边就提示「boardlab: alice 正在输入」。
+
+## 快速上手
+
+```sh
+boardlab market add pub git@github.com:rzbdz/boardlab-modules-pub.git
+boardlab market show pub                  # 提供 nyaterm 模块
+boardlab module install nyaterm           # 装进 boardd.json，重启 boardd 生效
+boardlab lab add bench --kind nyaterm     # 然后在页面「设置 → bench」里填：
+#   url      http://10.0.91.21:8765      nyaterm 串口面板上显示的共享地址
+#   username alice                       你在 nyaterm 窗口上的名字
+#   password <桥的令牌>                  面板里设的令牌；没设就留空
+#   devices  [{"name":"bench-a","port":"/dev/ttyUSB0"}]   哪块板子接在哪个串口
+```
+
+- `username` 决定对方看到的名字：nyaterm 窗口上会写「boardlab: alice 正在输入／在看这个串口」。
+- `devices` 是哪些板子接在哪个串口；没登记的串口在 boardlab 里是空槽位，可以先看它的控制台再登记。
+- 一台机器上可以开多个 nyaterm：每个实验室一份设置（`lab add <名字> --kind nyaterm`）。
+
+## 板子能做什么
+
+只有串口：`console` / `send` / `log`，和其余只读命令。**没有**复位、下载模式、刷机——这些命令会直说这块板子只接了串口，而不是假装做了。
+
+看串口用 boardlab 的普通命令，也可以开串口监控盯着：
+
+```sh
+boardlab console bench-a                       # 打开控制台（要拿锁才能打字）
+boardlab send bench-a 'reboot' --wait 'login:' # 发一行并等回显
+boardlab watch console add aging-1 --boards '*' re:panic   # 老化：出现 panic 就发通知
+```
+
+## 谁在打字
+
+presence 是附加的，不是必须的：说同一套接口、但不带 presence 的串口服务（比如文档里那个示例）照样能用，只是 nyaterm 窗口不会显示「有人远程在看」。
+nyaterm 窗口那边每 500 毫秒读一次 presence；远程连接每 10 秒心跳一次，30 秒没有心跳就当作离开了。
+
+## 排错
+
+| 现象 | 原因 |
+|---|---|
+| `lab verify` 说与地址不通 | 地址要写成 `http://主机:8765` 这种；nyaterm 没开或者没勾「共享串口」 |
+| `token 不对` | 面板里设了令牌，设置里的 `password` 要填一样的；没设令牌就留空 |
+| 板子在列表里不见了 | `devices` 里绑定的串口在 nyaterm 那边不存在了（改名、拔了、换了口） |
+| 控制台打得开、打不出字 | 没拿锁；拿锁后 `boardlab send` 才发 |
+| 一块板子都看不到 | 检查 `devices` 是合法 JSON：`[{"name":"bench-a","port":"/dev/ttyUSB0"}]` |

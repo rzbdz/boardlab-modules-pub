@@ -97,6 +97,6 @@ describe('this market as boardd loads it', () => {
     `, '--input-type=module', '--experimental-transform-types', '--no-warnings'], { encoding: 'utf8' })
     const read = JSON.parse(out.trim().split('\n').at(-1)!)
     expect(read.problems).toEqual([])
-    expect(read.modules.map((module: { id: string }) => module.id).sort()).toEqual(['alerts', 'boardctrl', 'boardlab', 'boardtoolset', 'chat', 'clients', 'console-watch', 'feedback', 'home-assistant', 'human', 'jtag-debugger', 'local', 'login-disable', 'market', 'nexus-images', 'script-slots', 'sftp-images', 'terminal', 'tunnel'])
+    expect(read.modules.map((module: { id: string }) => module.id).sort()).toEqual(['alerts', 'boardctrl', 'boardlab', 'boardtoolset', 'chat', 'clients', 'console-watch', 'feedback', 'home-assistant', 'human', 'jtag-debugger', 'local', 'login-disable', 'market', 'nexus-images', 'nyaterm', 'script-slots', 'sftp-images', 'terminal', 'tunnel'])
   })
 })

@@ -34,6 +34,7 @@ enabled is simply not present; nothing else changes.
 | [`feedback`](feedback) | Feedback: requests an agent files while using boardlab, for a maintainer to read and close; adds `boardlab feedback`. | `feedback` |
 | [`alerts`](alerts) | A notification bus: failures, waiting human requests and aging-test hits reach a configured chat channel or the page; adds `boardlab alerts`. | `notifications` `alerts` |
 | [`console-watch`](console-watch) | Serial watch: follow many boards during a long run, and report a matched line or a missing one; adds `boardlab watch`. Needs `alerts`. | `console` `watch` `aging` |
+| [`nyaterm`](nyaterm) | A machine whose console program ([nyaterm](https://github.com/rzbdz/nyaterm)) shares its serial ports over HTTP, as a console-only lab: each board is a serial port, read and typed on. | `backend` `console` `serial` |
 | [`market`](market) | The market page: add markets, install and remove modules, pull updates and reload boardd. | `module` `market` |
 | [`sftp-images`](sftp-images) | An image market over directories on a build server reached by SSH: files matching a glob are images. | `images` `market` `ssh` |
 | [`terminal`](terminal) | A shell in the browser: each tab is a tmux session on the boardd machine and survives a reload or a restart. | `terminal` |

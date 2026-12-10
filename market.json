@@ -85,6 +85,20 @@
       "provide": []
     },
     {
+      "id": "nyaterm",
+      "title": "nyaterm 串口",
+      "about": "开着 nyaterm 的机器把串口共享出来，当成只有串口的实验室：板子按串口登记，读和打字，没有复位、下载模式或刷机",
+      "tags": [
+        "backend",
+        "console",
+        "serial"
+      ],
+      "entry": "nyaterm/index.ts",
+      "inject": [],
+      "provide": [],
+      "docs": "nyaterm/docs"
+    },
+    {
       "id": "market",
       "title": "模块市场",
       "about": "模块市场本身：加一个市场、看它们提供什么、装/卸模块、拉新版本并让 boardd 重新加载",

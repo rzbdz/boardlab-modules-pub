@@ -1,0 +1,198 @@
+/**
+ * The nyaterm backend against a stand-in bridge: a fake HTTP server that speaks the
+ * console-service API (health, ports, a console stream, input) and records what a
+ * boardlab board sees. No hardware, no nyaterm process: the same shape `boardlab`
+ * would drive.
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { openDatabase } from 'boardlab-core/core/db.ts'
+import { BoardLab } from 'boardlab-core/core/lab.ts'
+import type { ConsoleSession } from 'boardlab-core/core/console.ts'
+import nyaterm from './index.ts'
+
+interface Bench {
+  lab: BoardLab
+  base: string
+  /** What the fake bridge received: typed bytes, and the presence each request carried. */
+  typed: Buffer[]
+  presence: Array<{ path: string, label: string | null, typing: boolean | null }>
+  /** Push output to every open console stream of the port. */
+  say: (port: string, text: string) => void
+  /** Stop a port's open consoles as if the adapter went away. */
+  lose: (port: string, reason: string) => void
+  stop: () => Promise<void>
+}
+
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
+
+function dir(): string {
+  const made = mkdtempSync(join(tmpdir(), 'boardlab-nyaterm-'))
+  cleanups.push(() => rmSync(made, { recursive: true, force: true }))
+  return made
+}
+
+async function bench(): Promise<Bench> {
+  const typed: Buffer[] = []
+  const presence: Array<{ path: string, label: string | null, typing: boolean | null }> = []
+  const streams = new Map<string, ServerResponse[]>()
+  const server: Server = createServer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://bridge')
+    const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
+    const label = request.headers['x-nyaterm-presence']
+    const entry: { path: string, label: string | null, typing: boolean | null } = { path: url.pathname, label: typeof label === 'string' ? label : null, typing: null }
+    presence.push(entry)
+    if (request.method === 'PUT' && segments.length === 4 && segments[3] === 'presence') {
+      const chunks: Buffer[] = []
+      request.on('data', chunk => chunks.push(chunk))
+      request.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { typing?: boolean }
+        entry.typing = body.typing ?? false
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'p1' }))
+      })
+      return
+    }
+    if (request.headers.authorization !== 'Bearer token-1') { response.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'token 不对' })); return }
+    if (segments.length === 2 && segments[0] === 'v1' && segments[1] === 'health') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, service: 'nyaterm-serial-bridge', ports: 2, hosts: 1, detail: '' }))
+      return
+    }
+    if (segments.length === 2 && segments[0] === 'v1' && segments[1] === 'ports') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ports: [
+        { id: '/dev/ttyUSB0', device: '/dev/ttyUSB0', alias: null, baud: 115200, state: 'open', usb: null, note: null },
+        { id: '/dev/ttyUSB1', device: '/dev/ttyUSB1', alias: null, baud: 115200, state: 'closed', usb: null, note: null },
+        { id: '/dev/ttyS9', device: '/dev/ttyS9', alias: 'spare', baud: 115200, state: 'closed', usb: null, note: null },
+      ] }))
+      return
+    }
+    const port = segments[2]
+    if (segments.length === 4 && segments[3] === 'console' && port) {
+      response.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      response.write(JSON.stringify({ t: 'hello', port, device: port, baud: 115200 }) + '\n')
+      if (url.searchParams.get('history') === '1') response.write(JSON.stringify({ t: 'history', lines: ['old line 1'] }) + '\n')
+      const list = streams.get(port) ?? []
+      list.push(response)
+      streams.set(port, list)
+      request.on('close', () => { const open = streams.get(port) ?? []; streams.set(port, open.filter(item => item !== response)) })
+      return
+    }
+    if (request.method === 'POST' && segments.length === 4 && segments[3] === 'input' && port) {
+      const chunks: Buffer[] = []
+      request.on('data', chunk => chunks.push(chunk))
+      request.on('end', () => {
+        for (const line of Buffer.concat(chunks).toString('utf8').split('\n')) {
+          if (!line) continue
+          const frame = JSON.parse(line) as { t: string, d: string }
+          if (frame.t === 'i') typed.push(Buffer.from(frame.d, 'base64'))
+        }
+        response.writeHead(204).end()
+      })
+      return
+    }
+    response.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: `没有 ${url.pathname}` }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address() as { port: number }
+  cleanups.push(() => new Promise<void>(resolve => { for (const list of streams.values()) for (const stream of list) stream.end(); server.closeAllConnections(); server.close(() => resolve()) }))
+  const lab = new BoardLab({ db: openDatabase(join(dir(), 'nyaterm.sqlite')) })
+  lab.use(nyaterm)
+  return {
+    lab,
+    base: `http://127.0.0.1:${address.port}`,
+    typed,
+    presence,
+    say: (port, text) => { for (const stream of streams.get(port) ?? []) stream.write(JSON.stringify({ t: 'o', d: Buffer.from(text).toString('base64') }) + '\n') },
+    lose: (port, reason) => { for (const stream of streams.get(port) ?? []) { stream.write(JSON.stringify({ t: 'lost', reason }) + '\n'); stream.end() } },
+    stop: async () => { await new Promise<void>(resolve => server.close(() => resolve())) },
+  }
+}
+
+/** The lab's settings, as a person saved them on the page. */
+const config = (base: string) => ({
+  url: base,
+  username: 'alice',
+  password: 'token-1',
+  jump: '',
+  fields: { devices: JSON.stringify([{ name: 'bench-a', port: '/dev/ttyUSB0' }]) },
+})
+
+describe('nyaterm backend', () => {
+  it('lists a bound board, and every unbound port as an empty slot', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    const devices = await backend.inventory!.devices(config(bench1.base) as never)
+    const board = devices.find(device => device.name === 'bench-a')
+    expect(board).toBeTruthy()
+    expect(board!.serialPort).toBe('/dev/ttyUSB0')
+    expect(board!.serialConnected).toBe(true)
+    expect(board!.can).toEqual({ reset: false, download: false })
+    const empty = devices.find(device => device.empty)
+    expect(empty).toBeTruthy()
+    expect(empty!.serialPort).toBe('/dev/ttyUSB1')
+    expect(empty!.slot).toBe('nyaterm//dev/ttyUSB1')
+    // A boardlab name takes no `/`: the device path travels as a slug, its raw id in `address`.
+    expect(empty!.name).toBe('ttyUSB1')
+    expect(empty!.address).toBe('/dev/ttyUSB1')
+    // A port a person named keeps the name: the alias wins over the slug.
+    expect(devices.some(device => device.name === 'spare' && device.empty)).toBe(true)
+  })
+
+  it('opens a console with history, streams output, types input, and announces presence', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    const session: ConsoleSession = await backend.serial.open(config(bench1.base) as never, { board: 'nyaterm-bench-a', device: 'bench-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null })
+    expect(session.hello.device).toBe('/dev/ttyUSB0')
+    expect(session.hello.baud).toBe(115200)
+    expect(session.history).toEqual(['old line 1'])
+    const seen: string[] = []
+    session.onOutput(data => seen.push(data.toString('utf8')))
+    bench1.say('/dev/ttyUSB0', 'boot line\n')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(seen.join('')).toContain('boot line')
+
+    session.send('ls\r')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(Buffer.concat(bench1.typed).toString('utf8')).toBe('ls\r')
+    // The console stream and the input both said who is remote, as `boardlab: <name>`.
+    expect(bench1.presence.some(entry => entry.label?.startsWith('boardlab: alice'))).toBe(true)
+    session.close()
+  })
+
+  it('turns a lost port into one close reason', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    const session = await backend.serial.open(config(bench1.base) as never, { board: 'nyaterm-bench-a', device: 'bench-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null })
+    const reasons: string[] = []
+    session.onClose(reason => reasons.push(reason))
+    bench1.lose('/dev/ttyUSB0', 'the adapter was unplugged')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(reasons).toHaveLength(1)
+    expect(reasons[0]).toContain('the adapter was unplugged')
+  })
+
+  it('refuses a port it cannot open, and a reset or a download in words', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    await expect(backend.serial.open(config(bench1.base) as never, { board: 'nyaterm-ghost', device: 'ghost', lease: null, die: 'die0', usbPath: null, port: null, gate: null }))
+      .rejects.toThrow(/没有说它的串口/)
+    await expect(backend.relay.reset(config(bench1.base) as never, { board: 'nyaterm-bench-a', device: 'bench-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null }))
+      .rejects.toThrow(/只接了串口/)
+    expect(await backend.download.present(config(bench1.base) as never, { board: 'nyaterm-bench-a', device: 'bench-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null })).toBe(false)
+  })
+
+  it('reports a wrong token as a hardware error, not a silent empty lab', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    const bad = { ...config(bench1.base), password: 'wrong' }
+    await expect(backend.inventory!.verify(bad as never)).rejects.toThrow(/token 不对/)
+  })
+})
+
+/** The backend the module registered (the lab owns the instance; the test asks for it back). */
+function nyatermBackendFor(lab: BoardLab) {
+  return lab.backends.get('nyaterm').backend
+}
