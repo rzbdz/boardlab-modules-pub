@@ -129,6 +129,16 @@ function portOf(bindings: Binding[], device: string, hinted: string | null): str
 }
 
 /**
+ * Whether an adapter's `uid` names one device, not a model: `vid:pid:serial` with
+ * a serial number does; `vid:pid:product` (two identical adapters report the same)
+ * does not. The bridge sends `port:<name>` for a device with no USB identity.
+ */
+function uniqueIdentity(uid: string): boolean {
+  const parts = uid.split(':')
+  return parts.length >= 3 && parts[0] !== 'port'
+}
+
+/**
  * A boardlab-safe name for a port (`/dev/ttyUSB0` → `ttyUSB0`, `COM17` → `COM17`): a
  * name is `[A-Za-z0-9_.-]`, so a path's separators go and any other run becomes `-`.
  */
@@ -354,11 +364,14 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
         const devices: LabDevice[] = []
         for (const binding of bonds().bindings) {
           // A board follows its adapter: by the port it was registered on, by the
-          // alias, or (a replug renamed the port) by the adapter's stable id. A new
-          // port name is learned here, so the console and the slot follow it too.
+          // alias, or (a replug renamed the port) by the adapter's stable id — but
+          // that last step only when the id tells the adapter apart from every
+          // other one (it carries a USB serial number); two identical adapters
+          // without one are followed by name only. A learned name is kept, so the
+          // console and the slot follow it too.
           const port = byPort.get(binding.port)
             ?? list.find(item => item.alias === binding.port)
-            ?? (binding.uid ? list.find(item => item.uid === binding.uid) : undefined)
+            ?? (binding.uid && uniqueIdentity(binding.uid) ? list.find(item => item.uid === binding.uid) : undefined)
           if (port && port.id !== binding.port) {
             binding.port = port.id
             if (port.uid) binding.uid = port.uid
