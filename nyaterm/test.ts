@@ -98,8 +98,15 @@ async function bench(): Promise<Bench> {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address() as { port: number }
   cleanups.push(() => new Promise<void>(resolve => { for (const list of streams.values()) for (const stream of list) stream.end(); server.closeAllConnections(); server.close(() => resolve()) }))
-  const lab = new BoardLab({ db: openDatabase(join(dir(), 'nyaterm.sqlite')) })
+  const state = dir()
+  const lab = new BoardLab({ db: openDatabase(join(state, 'nyaterm.sqlite')), stateDir: state })
   lab.use(nyaterm)
+  // The bridge has to be switched on, as a person does on the page after filling the address.
+  lab.kernel.settings('lab.nyaterm').set('enabled', '1')
+  // One board registered the way the page does it (the discovery method); the tests that care add more.
+  await lab.backends.get('nyaterm').backend.discovery!.compose!(
+    { url: `http://127.0.0.1:${address.port}`, username: 'alice', password: 'token-1', jump: '' } as never,
+    'register', { port: '/dev/ttyUSB0', name: 'bench-a' }, {})
   return {
     lab,
     base: `http://127.0.0.1:${address.port}`,
@@ -111,13 +118,12 @@ async function bench(): Promise<Bench> {
   }
 }
 
-/** The lab's settings, as a person saved them on the page. */
+/** The lab's settings, as a person saved them on the page. Boards are registered by the discovery method, not here. */
 const config = (base: string) => ({
   url: base,
   username: 'alice',
   password: 'token-1',
   jump: '',
-  fields: { devices: JSON.stringify([{ name: 'bench-a', port: '/dev/ttyUSB0' }]) },
 })
 
 describe('nyaterm backend', () => {
@@ -178,7 +184,7 @@ describe('nyaterm backend', () => {
     const bench1 = await bench()
     const backend = nyatermBackendFor(bench1.lab)
     await expect(backend.serial.open(config(bench1.base) as never, { board: 'nyaterm-ghost', device: 'ghost', lease: null, die: 'die0', usbPath: null, port: null, gate: null }))
-      .rejects.toThrow(/没有说它的串口/)
+      .rejects.toThrow(/不是登记过的串口/)
     await expect(backend.relay.reset(config(bench1.base) as never, { board: 'nyaterm-bench-a', device: 'bench-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null }))
       .rejects.toThrow(/只接了串口/)
     expect(await backend.download.present(config(bench1.base) as never, { board: 'nyaterm-bench-a', device: 'bench-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null })).toBe(false)
@@ -189,6 +195,40 @@ describe('nyaterm backend', () => {
     const backend = nyatermBackendFor(bench1.lab)
     const bad = { ...config(bench1.base), password: 'wrong' }
     await expect(backend.inventory!.verify(bad as never)).rejects.toThrow(/token 不对/)
+  })
+
+  it('registers a board from the discovery method, with no hand-written JSON', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    // What the page offers: one method, listing the ports nobody registered, as choices.
+    const [method] = await backend.discovery!.methods(config(bench1.base) as never, {})
+    expect(method!.compose).toBe(true)
+    const portField = method!.fields!.find(field => field.id === 'port')!
+    expect(portField.kind).toBe('choice')
+    // `/dev/ttyUSB0` is registered by the fixture; the two others are offered.
+    expect(portField.options!.map(option => option.value).sort()).toEqual(['/dev/ttyS9', '/dev/ttyUSB1'])
+    const made = await backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'second', soc: 'k3' }, {})
+    expect(made.name).toBe('second')
+    // The next listing shows it as a board, not an empty slot, and the port is no longer offered.
+    const devices = await backend.inventory!.devices(config(bench1.base) as never)
+    const second = devices.find(device => device.name === 'second')
+    expect(second).toMatchObject({ serialPort: '/dev/ttyUSB1', soc: 'k3' })
+    expect(second!.empty).toBeFalsy()
+    const [again] = await backend.discovery!.methods(config(bench1.base) as never, {})
+    expect(again!.fields!.find(field => field.id === 'port')!.options!.map(option => option.value)).toEqual(['/dev/ttyS9'])
+  })
+
+  it('renames a registered board, and refusing an illegal name says why', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    await expect(backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'bad name' }, {})).rejects.toThrow(/板名只能/)
+    await expect(backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'bench-a' }, {})).rejects.toThrow(/已经有板子叫/)
+    // The bridge does not take alias updates here (the fake answers 404 for them): the rename still lands on this side.
+    const made = await backend.rename!.rename(config(bench1.base) as never, { board: 'nyaterm-bench-a', device: 'bench-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null }, 'bench-b')
+    expect(made.device).toBe('bench-b')
+    const devices = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(devices.some(device => device.name === 'bench-b')).toBe(true)
+    expect(devices.some(device => device.name === 'bench-a')).toBe(false)
   })
 })
 
