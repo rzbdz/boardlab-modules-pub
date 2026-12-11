@@ -17,11 +17,20 @@ boardlab lab add bench --kind nyaterm     # 然后在页面「设置 → bench�
 #   url      http://10.0.91.21:8765      nyaterm 串口面板上显示的共享地址
 #   username alice                       你在 nyaterm 窗口上的名字
 #   password <桥的令牌>                  面板里设的令牌；没设就留空
-#   devices  [{"name":"bench-a","port":"/dev/ttyUSB0"}]   哪块板子接在哪个串口
 ```
 
+再打开实验室。板子不手写：页面上每块实验室的「发现板子」里选 **登记一个共享的串口**，
+从 nyaterm 共享出来的串口里挑一个、给它起个板名（型号和 SoC 可选），点「登记」。
+也可以命令行：
+
+```sh
+boardlab lab methods bench                 # 看这个方法要填哪些字段
+boardlab lab compose bench --method register --set port=COM17 --set name=bench-a
+```
+
+- 登记过的是板子；桥上新共享、还没登记的串口在列表里是**空槽位**，可以先打开它的控制台看，再从「发现板子」里登记。
 - `username` 决定对方看到的名字：nyaterm 窗口上会写「boardlab: alice 正在输入／在看这个串口」。
-- `devices` 是哪些板子接在哪个串口；没登记的串口在 boardlab 里是空槽位，可以先看它的控制台再登记。
+- 板名改了，nyaterm 窗口上显示的别名跟着改；登记记录跟着模块存在 boardd 的状态目录里。
 - 一台机器上可以开多个 nyaterm：每个实验室一份设置（`lab add <名字> --kind nyaterm`）。
 
 ## 板子能做什么
@@ -47,6 +56,7 @@ nyaterm 窗口那边每 500 毫秒读一次 presence；远程连接每 10 秒心
 |---|---|
 | `lab verify` 说与地址不通 | 地址要写成 `http://主机:8765` 这种；nyaterm 没开或者没勾「共享串口」 |
 | `token 不对` | 面板里设了令牌，设置里的 `password` 要填一样的；没设令牌就留空 |
-| 板子在列表里不见了 | `devices` 里绑定的串口在 nyaterm 那边不存在了（改名、拔了、换了口） |
+| 板子在列表里不见了 | 它登记的串口在 nyaterm 那边不存在了（改名、拔了、换了口）；插回来后自己出现 |
 | 控制台打得开、打不出字 | 没拿锁；拿锁后 `boardlab send` 才发 |
-| 一块板子都看不到 | 检查 `devices` 是合法 JSON：`[{"name":"bench-a","port":"/dev/ttyUSB0"}]` |
+| 打不开：`拒绝访问。`（Windows） | 串口被别的程序占了：nyaterm 窗口里先「全部打开」或单独打开它，让 nyaterm 持有，boardlab 跟着看 |
+| 「发现板子」里没有串口可选 | 都登记过了；或者 nyaterm 还没共享新的串口（面板里勾上共享） |
