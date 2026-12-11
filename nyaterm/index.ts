@@ -272,7 +272,8 @@ async function openConsole(nyaterm: NyaTerm, port: string, name: string, label: 
  */
 class Registry {
   private readonly dirty = new Map<string, Bonds>()
-  constructor(private readonly dir: string | null) {}
+  private readonly dir: string | null
+  constructor(dir: string | null) { this.dir = dir }
   private file(lab: string): string | null {
     return this.dir ? join(this.dir, `${lab.replace(/[^A-Za-z0-9_.-]+/g, '-')}.json`) : null
   }
