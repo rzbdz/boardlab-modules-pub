@@ -38,13 +38,18 @@ interface SharedPort {
   baud: number
   state: 'open' | 'closed' | 'error'
   alias?: string | null
+  /** `vid:pid`, for a person. */
   usb?: string | null
+  /** The adapter's stable identity across a replug (`vid:pid:serial`); what a
+   *  board is bound to, so a port that re-enumerates under another name is the
+   *  same board. Absent on a bridge that does not report it. */
+  uid?: string | null
   detail?: string | null
   note?: string | null
 }
 
 /** A port a person registered: this board's console is on this port. */
-interface Binding { name: string, port: string, model?: string | null, soc?: string | null }
+interface Binding { name: string, port: string, model?: string | null, soc?: string | null, uid?: string | null }
 
 /** How this module reaches one nyaterm: the address and token from the lab's settings. */
 interface NyaTerm { url: string, token: string | null }
@@ -332,8 +337,12 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
 
     inventory: {
       async verify(config) {
-        const answer = await json<{ ok: boolean, ports: number, hosts?: number, detail?: string }>(nyatermOf(config), 'GET', '/v1/health')
+        const nyaterm = nyatermOf(config)
+        const answer = await json<{ ok: boolean, ports: number, hosts?: number, detail?: string }>(nyaterm, 'GET', '/v1/health')
         if (!answer.ok) throw new BoardError('hardware', answer.detail || 'nyaterm 串口桥说不健康')
+        // Tell the bridge what boardlab calls this machine, so its window (and a
+        // boardlab name shown there) matches; best effort, an older bridge 404s.
+        void request(nyaterm, 'PUT', '/v1/aliases', { body: JSON.stringify({ '@host': lab }) }).catch(() => {})
         return `nyaterm 串口桥正常：${answer.hosts ?? 1} 台机器，${answer.ports} 个串口`
       },
       async devices(config): Promise<LabDevice[]> {
@@ -344,15 +353,31 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
         const bound = new Set(bonds().bindings.map(binding => binding.port))
         const devices: LabDevice[] = []
         for (const binding of bonds().bindings) {
-          const port = byPort.get(binding.port) ?? list.find(item => item.alias === binding.port)
+          // A board follows its adapter: by the port it was registered on, by the
+          // alias, or (a replug renamed the port) by the adapter's stable id. A new
+          // port name is learned here, so the console and the slot follow it too.
+          const port = byPort.get(binding.port)
+            ?? list.find(item => item.alias === binding.port)
+            ?? (binding.uid ? list.find(item => item.uid === binding.uid) : undefined)
+          if (port && port.id !== binding.port) {
+            binding.port = port.id
+            if (port.uid) binding.uid = port.uid
+            registry.save(lab, bonds())
+          }
           // A registered port the bridge no longer shares is not reported; the board vanishes until it is back.
           if (!port) continue
           devices.push({
             name: binding.name,
+            // One serial port is one board. The slot is the port as a person sees it
+            // in nyaterm (its alias, else the hardware name), so renaming the port in
+            // nyaterm changes what the page shows here; the board's name stays
+            // boardlab's, and the hardware id stays the backend's address.
+            slot: `nyaterm/${port.alias || port.id}`,
+            address: port.id,
             model: binding.model ?? null,
             soc: binding.soc ?? null,
             host: null,
-            serialPort: port.id,
+            serialPort: port.alias ? `${port.alias} (${port.id})` : port.id,
             serialConnected: port.state === 'open',
             online: false,
             downloadUsbPath: null,
@@ -368,7 +393,7 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
             // A boardlab name is `[A-Za-z0-9_.-]`: a device path (`/dev/ttyUSB0`) travels as a slug, with the raw id in `address`.
             name: port.alias || slotName(port.id),
             address: port.id,
-            slot: `nyaterm/${port.id}`,
+            slot: `nyaterm/${port.alias || port.id}`,
             empty: true,
             model: null,
             soc: null,
@@ -404,10 +429,10 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
             {
               id: 'port', label: '串口', kind: 'choice', required: true,
               initial: free.length === 1 ? free[0]!.id : null,
-              options: free.map(port => ({ value: port.id, label: `${port.id}${port.detail ? `（${port.detail}）` : ''}${port.state === 'open' ? ' · 已打开' : ''}` })),
+              options: free.map(port => ({ value: port.id, label: `${port.alias ? `${port.alias} = ` : ''}${port.id}${port.detail ? `（${port.detail}）` : ''}${port.state === 'open' ? ' · 已打开' : ''}` })),
               note: free.length ? null : '没有还没登记的串口：在 nyaterm 的「串口」面板里勾上共享，或者先移除一块已经登记的板子。',
             },
-            { id: 'name', label: '板名', kind: 'text', required: true, placeholder: '例：bench-a、k3-alpha', note: '只能用字母、数字和 . _ -。' },
+            { id: 'name', label: '板名', kind: 'text', required: true, placeholder: '例：bench-a、k3-alpha', note: '只能用字母、数字和 . _ -。nyaterm 里给串口改的名字会显示成槽位，板名由 boardlab 管，两者不冲突。' },
             { id: 'model', label: '型号（可选）', kind: 'text', required: false, placeholder: '例：k3-com260-ifx-8g' },
             { id: 'soc', label: 'SoC（可选）', kind: 'text', required: false, placeholder: '例：k3', note: '板子跑什么系统时填上，列表里会显示。' },
           ],
@@ -427,7 +452,7 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
         if (!detail?.port) throw new Error('不知道这块板子接在哪个串口')
         registry.bind(lab, { name, port: detail.port })
       },
-      async compose(_config, method, values): Promise<{ name: string, message: string }> {
+      async compose(config, method, values): Promise<{ name: string, message: string }> {
         if (method !== 'register') throw new Error(`nyaterm 后端没有手工登记方法 ${method}`)
         const port = values.port?.trim() ?? ''
         const name = values.name?.trim() ?? ''
@@ -435,26 +460,22 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
         if (!name) throw new Error('登记一块板子要给它起个名字')
         if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) throw new Error('板名只能用字母、数字和 . _ -，最长 64')
         if (bonds().bindings.some(binding => binding.name === name && binding.port !== port)) throw new Error(`已经有板子叫 ${name}`)
-        registry.bind(lab, { name, port, model: values.model?.trim() || null, soc: values.soc?.trim() || null })
+        const { ports } = await json<{ ports?: SharedPort[] }>(nyatermOf(config), 'GET', '/v1/ports')
+        const uid = (ports ?? []).find(item => item.id === port)?.uid ?? null
+        registry.bind(lab, { name, port, model: values.model?.trim() || null, soc: values.soc?.trim() || null, uid })
         return { name, message: `登记了 ${name}：串口 ${port}${values.model?.trim() ? `，型号 ${values.model.trim()}` : ''}` }
       },
     },
 
-    // A console lab names the board itself: the bridge's alias shown in the nyaterm window follows the name here.
+    // A console lab names the board here; the alias nyaterm shows for the port is
+    // the port's own name, so a boardlab rename does not overwrite it. The board's
+    // name is boardlab's; a person renaming the port in nyaterm changes the slot.
     rename: {
       async rename(config, target, to) {
-        const nyaterm = nyatermOf(config)
         const binding = bonds().bindings.find(item => item.name === target.device || item.port === target.device)
-        const port = binding?.port ?? target.port ?? target.device
-        // The bridge keeps aliases per port; it takes the whole map back and applies it to a running share.
-        try {
-          await json(nyaterm, 'PUT', '/v1/aliases', { [port]: to })
-        } catch (error) {
-          // A bridge that does not take alias updates yet still needs the board renamed here: say so, do not fail.
-          if (error instanceof BoardError && !/没有|404/.test(error.message)) throw error
-        }
         registry.rename(lab, binding?.name ?? target.device, to)
-        return { device: to, alias: to, message: `${binding?.name ?? target.device} → ${to}（串口 ${port}）` }
+        const port = binding?.port ?? target.port ?? target.device
+        return { device: to, message: `${binding?.name ?? target.device} → ${to}（串口 ${port}）` }
       },
     },
 

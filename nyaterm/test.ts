@@ -134,6 +134,10 @@ describe('nyaterm backend', () => {
     const board = devices.find(device => device.name === 'bench-a')
     expect(board).toBeTruthy()
     expect(board!.serialPort).toBe('/dev/ttyUSB0')
+    // One port is one board: a registered board sits in its port's slot, so the
+    // page shows this lab's ports together.
+    expect(board!.slot).toBe('nyaterm//dev/ttyUSB0')
+    expect(board!.address).toBe('/dev/ttyUSB0')
     expect(board!.serialConnected).toBe(true)
     expect(board!.can).toEqual({ reset: false, download: false })
     const empty = devices.find(device => device.empty)
@@ -223,7 +227,8 @@ describe('nyaterm backend', () => {
     const backend = nyatermBackendFor(bench1.lab)
     await expect(backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'bad name' }, {})).rejects.toThrow(/板名只能/)
     await expect(backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'bench-a' }, {})).rejects.toThrow(/已经有板子叫/)
-    // The bridge does not take alias updates here (the fake answers 404 for them): the rename still lands on this side.
+    // A boardlab rename is boardlab's alone: the port's name in nyaterm (the
+    // slot) is not touched.
     const made = await backend.rename!.rename(config(bench1.base) as never, { board: 'nyaterm-bench-a', device: 'bench-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null }, 'bench-b')
     expect(made.device).toBe('bench-b')
     const devices = await backend.inventory!.devices(config(bench1.base) as never)
