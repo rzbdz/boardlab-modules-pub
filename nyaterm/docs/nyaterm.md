@@ -28,8 +28,8 @@ boardlab lab methods bench                 # 看这个方法要填哪些字段
 boardlab lab compose bench --method register --set port=COM17 --set name=bench-a
 ```
 
-- 一个串口就是一块板子：登记过的板和还没登记的串口都按 `nyaterm/<串口名>` 排在一起，在 nyaterm 里给串口改了名，槽位显示跟着变；板名仍由 boardlab 管。
-- 桥上新共享、还没登记的串口在列表里是**空槽位**，可以先打开它的控制台看，再从「发现板子」里登记。
+- 一个串口就是一块板子：登记过的板和还没登记的串口都按 `<实验室>/nyaterm/<串口名>` 排在一起（实验室那一段由核心按实例拼），在 nyaterm 里给串口改了名，槽位显示跟着变；板名仍由 boardlab 管。
+- 桥上新共享、还没登记的串口也是**一块板子**，不是空槽位：它按串口名出现在列表里，能直接开控制台、能改名（`boardlab rename nyaterm-COM17 dut2`），不用先登记。想给它记型号或 SoC 时再从「发现板子」里登记。
 - 拔插以后串口换了名字（`COM17` → `COM3`），板子还是原来那块：模块按 USB 身份认它，新名字自动记下。
 - `username` 决定对方看到的名字：nyaterm 窗口上会写「boardlab: alice 正在输入／在看这个串口」。
 - 板名改了，nyaterm 窗口上显示的别名跟着改；登记记录跟着模块存在 boardd 的状态目录里。

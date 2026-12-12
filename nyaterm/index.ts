@@ -10,10 +10,14 @@
  * A person does not write the wiring by hand: the module offers a discovery method that
  * lists the ports the bridge shares, and the page asks for a port and a board name. What
  * was registered that way is kept with the module (`ctx.stateDir`), one record per lab,
- * and each later listing shows it. Every port is a board whether or not a person named it:
- * a port with no record is listed under its own name in nyaterm (its alias, else the
- * hardware name), and renaming it there makes its first record — a serial port is a board
- * that reads and types, it just cannot be reset, put in a download mode or flashed.
+ * and each later listing shows it. A boardd can hold more than one nyaterm lab — one per
+ * nyaterm desktop, `lab add <name> --kind nyaterm` — and each keeps its own records and
+ * its own ports: core puts the lab's id in front of the slot, so the labs' ports stay
+ * apart as `<lab1>/nyaterm/<port>` and `<lab2>/nyaterm/<port>`. Every port
+ * is a board whether or not a person named it: a port with no record is listed under its
+ * own name in nyaterm (its alias, else the hardware name), and renaming it there makes its
+ * first record — a serial port is a board that reads and types, it just cannot be reset,
+ * put in a download mode or flashed.
  *
  * A console-only lab: nothing resets a board, puts it in a download mode or flashes it,
  * so `relay` and `download` refuse in words and the page offers no such button.
@@ -386,7 +390,10 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
             // One serial port is one board. The slot is the port as a person sees it
             // in nyaterm (its alias, else the hardware name), so renaming the port in
             // nyaterm changes what the page shows here; the board's name stays
-            // boardlab's, and the hardware id stays the backend's address.
+            // boardlab's, and the hardware id stays the backend's address. The leading
+            // `nyaterm/` is the host segment: core spells a lab's slot as
+            // `<lab>/<slot>`, so the page groups these under `<lab>` with host `nyaterm`,
+            // and two nyaterm labs each keep their own `<lab>/nyaterm/<port>`.
             slot: `nyaterm/${port.alias || port.id}`,
             address: port.id,
             model: binding.model ?? null,

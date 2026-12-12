@@ -138,7 +138,9 @@ describe('nyaterm backend', () => {
     expect(board).toBeTruthy()
     expect(board!.serialPort).toBe('/dev/ttyUSB0')
     // One port is one board: a registered board sits in its port's slot, so the
-    // page shows this lab's ports together.
+    // page shows this lab's ports together. The leading `nyaterm/` is the host
+    // segment; core puts the lab's id in front, so a second nyaterm lab's port is
+    // `desk2/nyaterm/...`, not a collision with this one's `nyaterm/nyaterm/...`.
     expect(board!.slot).toBe('nyaterm//dev/ttyUSB0')
     expect(board!.address).toBe('/dev/ttyUSB0')
     expect(board!.serialConnected).toBe(true)
@@ -265,6 +267,54 @@ describe('nyaterm backend', () => {
     expect(after.some(board => board.name === 'dut2')).toBe(true)
     expect(after.some(board => board.name === 'nyaterm-spare')).toBe(false)
     expect(after.every(board => !board.lab?.empty)).toBe(true)
+  })
+
+  it('lists two nyaterm labs side by side, each port in its own lab slot', async () => {
+    // Two nyaterm desktops, each sharing one port under the same alias. A boardd can
+    // hold both as labs of this kind (`lab add desk2 --kind nyaterm`); their ports
+    // must not collide, because core puts each lab's id in front of the same
+    // `nyaterm/<port>` slot.
+    const desk = (alias: string, id: string) => {
+      const server = createServer((request, response) => {
+        const path = new URL(request.url ?? '/', 'http://bridge').pathname
+        if (path === '/v1/ports') {
+          response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ports: [{ id, device: id, alias, baud: 115200, state: 'open', usb: null, note: null }] }))
+          return
+        }
+        if (path === '/v1/health') { response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, ports: 1 })); return }
+        response.writeHead(404).end('{}')
+      })
+      cleanups.push(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()) }))
+      return server
+    }
+    const one = desk('bench', '/dev/ttyUSB0'), two = desk('bench', 'COM3')
+    await new Promise<void>(resolve => one.listen(0, '127.0.0.1', resolve))
+    await new Promise<void>(resolve => two.listen(0, '127.0.0.1', resolve))
+    const portOf = (server: Server) => `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const state = dir()
+    const lab = new BoardLab({ db: openDatabase(join(state, 'two.sqlite')), stateDir: state })
+    lab.use(nyaterm)
+    lab.kernel.settings('lab.nyaterm').set('enabled', '1')
+    lab.kernel.settings('lab.nyaterm').set('url', portOf(one))
+    lab.backends.add('test', 'desk2', 'nyaterm')
+    lab.kernel.settings('lab.desk2').set('enabled', '1')
+    lab.kernel.settings('lab.desk2').set('url', portOf(two))
+    await lab.backends.sync('nyaterm')
+    await lab.backends.sync('desk2')
+    const boards = lab.boards.list()
+    const mine = boards.find(board => board.lab?.id === 'nyaterm')!
+    const theirs = boards.find(board => board.lab?.id === 'desk2')!
+    expect(mine.name).toBe('nyaterm-bench')
+    expect(theirs.name).toBe('desk2-bench')
+    // Each lab's slot is `<lab>/nyaterm/<port>`: the lab ids keep the same port name
+    // apart, and the page groups each under its own lab with host `nyaterm`.
+    expect(mine.slotRef).toBe('nyaterm/nyaterm/bench')
+    expect(theirs.slotRef).toBe('desk2/nyaterm/bench')
+    // Renaming one lab's board leaves the other lab's board alone.
+    const out = await lab.backends.rename('test', 'desk2-bench', 'dut2', { holder: 'test' })
+    expect(out.board).toBe('dut2')
+    expect(lab.boards.list().some(board => board.name === 'nyaterm-bench')).toBe(true)
+    expect(lab.boards.list().find(board => board.name === 'dut2')!.lab?.id).toBe('desk2')
   })
 
   it('renames a registered board, and refusing an illegal name says why', async () => {
