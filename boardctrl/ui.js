@@ -1,6 +1,6 @@
 // boardctrl/ui.ts
 import { call, stream } from "boardlab/ui";
-import { action, job, notice, open, text } from "boardlab/ui";
+import { action, job, labsView, notice, open, text } from "boardlab/ui";
 var ACCESS = [
   { kind: "text", id: "address", label: "\u4E3B\u673A\u5730\u5740", placeholder: "IP\u3001\u57DF\u540D\u3001ssh \u914D\u7F6E\u91CC\u7684\u540D\u5B57\uFF0C\u6216 localhost\uFF08\u5C31\u662F\u8FD9\u53F0\uFF09", required: true },
   { kind: "text", id: "user", label: "\u767B\u5F55\u7528\u6237", placeholder: "\u9ED8\u8BA4 root\uFF08\u8981\u80FD\u88C5\u7CFB\u7EDF\u670D\u52A1\uFF09", initial: "root" },
@@ -483,49 +483,41 @@ var ui = {
         ]
       }];
     }
-    return [{
+    return [labsView(state, {
+      module: "boardctrl",
       id: "boardctrl-hosts",
-      slot: "settings",
       title: "boardctrl \u677F\u5361\u4E3B\u673A",
       help: "boardctrl/board-hosts",
       order: 10,
       summary: "\u63A5\u7740\u677F\u5B50\u7684\u673A\u5668\uFF08\u4E5F\u53EF\u4EE5\u5C31\u662F\u8FD9\u53F0\uFF09\uFF1A\u7ED9\u5730\u5740\u548C\u767B\u5F55\u65B9\u5F0F\uFF0Cboardd \u8FC7\u53BB\u88C5\u597D\u3002",
-      status: labs.length ? { tone: labs.every((lab) => lab.enabled && lab.verifyOk !== false) ? "ok" : "warn", text: `${labs.length} \u53F0` } : void 0,
-      // Done once there is a host and every one of them is installed and reachable: a host added but not verifying is
-      // not a finished step. Only this module knows which warning means "not set up yet".
-      done: labs.length > 0 && labs.every((lab) => lab.enabled && lab.verifyOk !== false),
-      body: [
-        text("\u63A5\u7740\u677F\u5B50\u7684\u673A\u5668\u3002\u6BCF\u53F0\u88C5\u4E0A boardctrld\uFF0C\u5C31\u662F\u4E00\u4E2A\u5B9E\u9A8C\u5BA4\uFF1A\u5B83\u7684\u590D\u4F4D\u7EBF\u3001\u4E32\u53E3\u548C\u4E0B\u8F7D\u53E3\u7531 boardd \u7BA1\uFF0C\u9501\u548C\u6392\u961F\u5728\u8FD9\u91CC\u3002"),
-        ...labs.length ? [{
-          kind: "list",
-          items: labs.map((lab) => ({
-            key: lab.id,
-            title: lab.id,
-            description: [
-              [lab.url?.replace(/^boardctrld\+/, "") ?? "\u8FD8\u6CA1\u88C5", lab.verifyMessage ? ` \xB7 ${lab.verifyMessage}` : "", hostSite(lab.id)].join(""),
-              // The host's own page (GPIO header, lines, events), through boardd, which adds the token.
-              ...lab.enabled && lab.url ? [" \xB7 ", { link: "GPIO \u9762\u677F", href: gpioLink(lab.url, lab.id) }] : []
-            ],
-            status: lab.busy ? { tone: "neutral", text: lab.busy.line ? `${lab.busy.label}\uFF1A${lab.busy.line.slice(0, 60)}` : `${lab.busy.label}\u2026` } : !lab.enabled ? { tone: "warn", text: "\u8FD8\u6CA1\u88C5\u597D" } : lab.verifyOk === false ? { tone: "error", text: "\u8FDE\u4E0D\u4E0A" } : { tone: "ok", text: "\u5728\u7EBF" },
-            actions: [
-              open("reinstall", "\u91CD\u65B0\u5B89\u88C5", `\u91CD\u65B0\u5B89\u88C5 ${lab.id}`, () => install(lab)),
-              action(
-                "remove",
-                "\u5220\u9664",
-                async () => {
-                  await call("POST", "api/boardctrl/uninstall", { id: lab.id });
-                  return `\u5220\u9664\u4E86 ${lab.id}\uFF1A\u4E3B\u673A\u4E0A\u7684 boardctrld \u5378\u6389\u4E86`;
-                },
-                { intent: "danger", confirm: { title: `\u5220\u9664 ${lab.id}`, body: "\u5378\u6389\u4E3B\u673A\u4E0A\u7684 boardctrld\uFF08\u5B83\u7684\u677F\u5B50\u8BB0\u5F55\u7559\u5728\u4E3B\u673A\u4E0A\uFF09\uFF0C\u5E76\u4ECE boardlab \u5220\u6389\u8FD9\u4E2A\u5B9E\u9A8C\u5BA4\u548C\u5B83\u7684\u677F\u5B50\u3002\u6709\u4EBA\u62FF\u7740\u9501\u65F6\u4E0D\u80FD\u5220\u3002", action: "\u5220\u9664" } }
-              )
-            ]
-          }))
-        }] : [notice("\u8FD8\u6CA1\u6709\u677F\u5361\u4E3B\u673A\u3002\u6DFB\u52A0\u4E00\u53F0\uFF1A\u7ED9\u51FA\u5730\u5740\u548C\u767B\u5F55\u65B9\u5F0F\uFF0Cboardd \u4F1A\u88C5\u597D\u5B83\u3002", "neutral")],
-        // Each host's download cache: read from the host when opened, so a slow host never holds the page up.
-        ...labs.filter((lab) => lab.enabled).map((lab) => ({ kind: "details", summary: `${lab.id} \u7684\u4E3B\u673A\u7F13\u5B58\uFF08\u5237\u673A\u5305\u3001SDK \u4EA7\u7269\uFF09`, load: () => hostCaches(lab.id) })),
-        { kind: "actions", actions: [open("add", "\u6DFB\u52A0\u677F\u5361\u4E3B\u673A", "\u6DFB\u52A0\u677F\u5361\u4E3B\u673A", () => install(null), { intent: "primary" })] }
-      ]
-    }, siteView(labs)];
+      intro: "\u63A5\u7740\u677F\u5B50\u7684\u673A\u5668\u3002\u6BCF\u53F0\u88C5\u4E0A boardctrld\uFF0C\u5C31\u662F\u4E00\u4E2A\u5B9E\u9A8C\u5BA4\uFF1A\u5B83\u7684\u590D\u4F4D\u7EBF\u3001\u4E32\u53E3\u548C\u4E0B\u8F7D\u53E3\u7531 boardd \u7BA1\uFF0C\u9501\u548C\u6392\u961F\u5728\u8FD9\u91CC\u3002",
+      // Adding a host is installing it (ssh, boardctrld, the site), and removing it uninstalls what it put there: this
+      // module's own `install` form and `uninstall` action do both, so the page's generic ones are off.
+      add: false,
+      removal: false,
+      describe: (lab) => [
+        lab.url?.replace(/^boardctrld\+/, "") ?? "\u8FD8\u6CA1\u88C5",
+        lab.verifyMessage ? ` \xB7 ${lab.verifyMessage}` : "",
+        hostSite(lab.id),
+        // The host's own page (GPIO header, lines, events), through boardd, which adds the token.
+        ...lab.enabled && lab.url ? [" \xB7 ", { link: "GPIO \u9762\u677F", href: gpioLink(lab.url, lab.id) }] : []
+      ],
+      actions: (lab) => [
+        open("reinstall", "\u91CD\u65B0\u5B89\u88C5", `\u91CD\u65B0\u5B89\u88C5 ${lab.id}`, () => install(lab)),
+        action(
+          "remove",
+          "\u5220\u9664",
+          async () => {
+            await call("POST", "api/boardctrl/uninstall", { id: lab.id });
+            return `\u5220\u9664\u4E86 ${lab.id}\uFF1A\u4E3B\u673A\u4E0A\u7684 boardctrld \u5378\u6389\u4E86`;
+          },
+          { intent: "danger", confirm: { title: `\u5220\u9664 ${lab.id}`, body: "\u5378\u6389\u4E3B\u673A\u4E0A\u7684 boardctrld\uFF08\u5B83\u7684\u677F\u5B50\u8BB0\u5F55\u7559\u5728\u4E3B\u673A\u4E0A\uFF09\uFF0C\u5E76\u4ECE boardlab \u5220\u6389\u8FD9\u4E2A\u5B9E\u9A8C\u5BA4\u548C\u5B83\u7684\u677F\u5B50\u3002\u6709\u4EBA\u62FF\u7740\u9501\u65F6\u4E0D\u80FD\u5220\u3002", action: "\u5220\u9664" } }
+        )
+      ],
+      details: (lab) => lab.enabled ? [{ kind: "details", summary: `${lab.id} \u7684\u4E3B\u673A\u7F13\u5B58\uFF08\u5237\u673A\u5305\u3001SDK \u4EA7\u7269\uFF09`, load: () => hostCaches(lab.id) }] : [],
+      // Adding a host is an install with its own progress: the form the module keeps for it.
+      footer: [{ kind: "actions", actions: [open("add", "\u6DFB\u52A0\u677F\u5361\u4E3B\u673A", "\u6DFB\u52A0\u677F\u5361\u4E3B\u673A", () => install(null), { intent: "primary" })] }]
+    }), siteView(labs)];
   }
 };
 function bytes(value) {

@@ -94,6 +94,7 @@
         "serial"
       ],
       "entry": "nyaterm/index.ts",
+      "ui": "nyaterm/ui.js",
       "inject": [],
       "provide": [],
       "docs": "nyaterm/docs"

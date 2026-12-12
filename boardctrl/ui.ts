@@ -6,7 +6,7 @@
  * syncing it to every host.
  */
 import { call, stream } from 'boardlab/ui'
-import { action, job, notice, open, text, type Element, type ModuleUi, type View } from 'boardlab/ui'
+import { action, job, labsView, notice, open, text, type Element, type ModuleUi, type View } from 'boardlab/ui'
 import { type Board, type LabSettings } from 'boardlab'
 
 const ACCESS = [
@@ -457,36 +457,29 @@ export const ui: ModuleUi = {
         ],
       }]
     }
-    return [{
-      id: 'boardctrl-hosts', slot: 'settings', title: 'boardctrl 板卡主机', help: 'boardctrl/board-hosts', order: 10,
+    // The hosts live in the section the shared `labsView` builds: one section for every host this module brought,
+    // each a row with its reinstall, its GPIO page and its removal, and the add form that installs a new one.
+    return [labsView(state, {
+      module: 'boardctrl', id: 'boardctrl-hosts', title: 'boardctrl 板卡主机', help: 'boardctrl/board-hosts', order: 10,
       summary: '接着板子的机器（也可以就是这台）：给地址和登录方式，boardd 过去装好。',
-      status: labs.length ? { tone: labs.every(lab => lab.enabled && lab.verifyOk !== false) ? 'ok' : 'warn', text: `${labs.length} 台` } : undefined,
-      // Done once there is a host and every one of them is installed and reachable: a host added but not verifying is
-      // not a finished step. Only this module knows which warning means "not set up yet".
-      done: labs.length > 0 && labs.every(lab => lab.enabled && lab.verifyOk !== false),
-      body: [
-        text('接着板子的机器。每台装上 boardctrld，就是一个实验室：它的复位线、串口和下载口由 boardd 管，锁和排队在这里。'),
-        ...(labs.length ? [{
-          kind: 'list' as const,
-          items: labs.map(lab => ({
-            key: lab.id, title: lab.id,
-            description: [[lab.url?.replace(/^boardctrld\+/, '') ?? '还没装', lab.verifyMessage ? ` · ${lab.verifyMessage}` : '', hostSite(lab.id)].join(''),
-              // The host's own page (GPIO header, lines, events), through boardd, which adds the token.
-              ...(lab.enabled && lab.url ? [' · ', { link: 'GPIO 面板', href: gpioLink(lab.url, lab.id) }] : [])],
-            status: lab.busy ? { tone: 'neutral' as const, text: lab.busy.line ? `${lab.busy.label}：${lab.busy.line.slice(0, 60)}` : `${lab.busy.label}…` }
-              : !lab.enabled ? { tone: 'warn' as const, text: '还没装好' } : lab.verifyOk === false ? { tone: 'error' as const, text: '连不上' } : { tone: 'ok' as const, text: '在线' },
-            actions: [
-              open('reinstall', '重新安装', `重新安装 ${lab.id}`, () => install(lab)),
-              action('remove', '删除', async () => { await call('POST', 'api/boardctrl/uninstall', { id: lab.id }); return `删除了 ${lab.id}：主机上的 boardctrld 卸掉了` },
-                { intent: 'danger', confirm: { title: `删除 ${lab.id}`, body: '卸掉主机上的 boardctrld（它的板子记录留在主机上），并从 boardlab 删掉这个实验室和它的板子。有人拿着锁时不能删。', action: '删除' } }),
-            ],
-          })),
-        }] : [notice('还没有板卡主机。添加一台：给出地址和登录方式，boardd 会装好它。', 'neutral')]),
-        // Each host's download cache: read from the host when opened, so a slow host never holds the page up.
-        ...labs.filter(lab => lab.enabled).map(lab => ({ kind: 'details' as const, summary: `${lab.id} 的主机缓存（刷机包、SDK 产物）`, load: () => hostCaches(lab.id) })),
-        { kind: 'actions', actions: [open('add', '添加板卡主机', '添加板卡主机', () => install(null), { intent: 'primary' })] },
+      intro: '接着板子的机器。每台装上 boardctrld，就是一个实验室：它的复位线、串口和下载口由 boardd 管，锁和排队在这里。',
+      // Adding a host is installing it (ssh, boardctrld, the site), and removing it uninstalls what it put there: this
+      // module's own `install` form and `uninstall` action do both, so the page's generic ones are off.
+      add: false, removal: false,
+      describe: lab => [
+        lab.url?.replace(/^boardctrld\+/, '') ?? '还没装', lab.verifyMessage ? ` · ${lab.verifyMessage}` : '', hostSite(lab.id),
+        // The host's own page (GPIO header, lines, events), through boardd, which adds the token.
+        ...(lab.enabled && lab.url ? [' · ', { link: 'GPIO 面板', href: gpioLink(lab.url, lab.id) }] : []),
       ],
-    }, siteView(labs)]
+      actions: lab => [
+        open('reinstall', '重新安装', `重新安装 ${lab.id}`, () => install(lab)),
+        action('remove', '删除', async () => { await call('POST', 'api/boardctrl/uninstall', { id: lab.id }); return `删除了 ${lab.id}：主机上的 boardctrld 卸掉了` },
+          { intent: 'danger', confirm: { title: `删除 ${lab.id}`, body: '卸掉主机上的 boardctrld（它的板子记录留在主机上），并从 boardlab 删掉这个实验室和它的板子。有人拿着锁时不能删。', action: '删除' } }),
+      ],
+      details: lab => lab.enabled ? [{ kind: 'details', summary: `${lab.id} 的主机缓存（刷机包、SDK 产物）`, load: () => hostCaches(lab.id) }] : [],
+      // Adding a host is an install with its own progress: the form the module keeps for it.
+      footer: [{ kind: 'actions', actions: [open('add', '添加板卡主机', '添加板卡主机', () => install(null), { intent: 'primary' })] }],
+    }), siteView(labs)]
   },
 }
 

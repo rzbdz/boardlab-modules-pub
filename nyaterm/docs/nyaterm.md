@@ -13,13 +13,15 @@ boardlab 和窗口是两个读者。
 boardlab market add pub git@github.com:rzbdz/boardlab-modules-pub.git
 boardlab market show pub                  # 提供 nyaterm 模块
 boardlab module install nyaterm           # 装进 boardd.json，重启 boardd 生效
-boardlab lab add bench --kind nyaterm     # 然后在页面「设置 → bench」里填：
+```
+
+然后在页面「设置 → nyaterm 串口」里添加一台桥（或者命令行 `boardlab lab add bench --kind nyaterm` 加一个），
+点它的「设置」填：
 #   url      http://10.0.91.21:57223     nyaterm 串口面板上显示的共享地址（默认端口 57223）
 #   username alice                       你在 nyaterm 窗口上的名字
 #   password <桥的令牌>                  面板里设的令牌；没设就留空
-```
 
-再打开实验室。板子不手写：页面上每块实验室的「发现板子」里选 **登记一个共享的串口**，
+每台桥是这一节里的一行，不各占一个设置分节；再打开实验室。板子不手写：页面上每块实验室的「发现板子」里选 **登记一个共享的串口**，
 从 nyaterm 共享出来的串口里挑一个、给它起个板名（型号和 SoC 可选），点「登记」。
 也可以命令行：
 

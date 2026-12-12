@@ -27,7 +27,7 @@ describe('the page parts the market carries', () => {
   const withUi = manifest.modules.filter(module => module.ui)
 
   it('has one for every module the page shows, and the file is there', () => {
-    expect(withUi.map(module => module.id).sort()).toEqual(['alerts', 'boardctrl', 'boardtoolset', 'chat', 'clients', 'console-watch', 'feedback', 'home-assistant', 'human', 'jtag-debugger', 'local', 'market', 'script-slots', 'terminal'])
+    expect(withUi.map(module => module.id).sort()).toEqual(['alerts', 'boardctrl', 'boardtoolset', 'chat', 'clients', 'console-watch', 'feedback', 'home-assistant', 'human', 'jtag-debugger', 'local', 'market', 'nyaterm', 'script-slots', 'terminal'])
     for (const module of withUi) expect(existsSync(join(here, module.ui!))).toBe(true)
   })
 
