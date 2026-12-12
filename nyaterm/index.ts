@@ -10,8 +10,10 @@
  * A person does not write the wiring by hand: the module offers a discovery method that
  * lists the ports the bridge shares, and the page asks for a port and a board name. What
  * was registered that way is kept with the module (`ctx.stateDir`), one record per lab,
- * and each later listing shows it. A port on the bridge no record names is an empty slot,
- * so a person can open its console and register it from the same page.
+ * and each later listing shows it. Every port is a board whether or not a person named it:
+ * a port with no record is listed under its own name in nyaterm (its alias, else the
+ * hardware name), and renaming it there makes its first record — a serial port is a board
+ * that reads and types, it just cannot be reset, put in a download mode or flashed.
  *
  * A console-only lab: nothing resets a board, puts it in a download mode or flashes it,
  * so `relay` and `download` refuse in words and the page offers no such button.
@@ -399,15 +401,20 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
             can: { reset: false, download: false },
           })
         }
-        // A port nobody registered is still watchable: an empty slot, so a person can open it and register it from the page.
+        // Every port the bridge shares is a board, named already or not: nyaterm
+        // has a serial port, so it has a board — it can be read and typed on, just
+        // not reset, put in a download mode or flashed. A port nobody named here is
+        // reported under its own name in nyaterm (the alias, else the hardware name,
+        // else a slug), so it is a real, renameable board from the first listing —
+        // never an empty slot a person has to register before it takes a name.
         for (const port of list) {
           if (bound.has(port.id)) continue
           devices.push({
-            // A boardlab name is `[A-Za-z0-9_.-]`: a device path (`/dev/ttyUSB0`) travels as a slug, with the raw id in `address`.
+            // A boardlab name takes no `/`: a device path (`/dev/ttyUSB0`) travels
+            // as a slug, with the raw id in `address`.
             name: port.alias || slotName(port.id),
             address: port.id,
             slot: `nyaterm/${port.alias || port.id}`,
-            empty: true,
             model: null,
             soc: null,
             host: null,
@@ -416,6 +423,7 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
             online: false,
             downloadUsbPath: null,
             ip: null,
+            // Console-only until someone tells it more; the stubs below refuse anyway.
             can: { reset: false, download: false },
           })
         }
@@ -486,9 +494,18 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
     rename: {
       async rename(config, target, to) {
         const binding = bonds().bindings.find(item => item.name === target.device || item.port === target.device)
-        registry.rename(lab, binding?.name ?? target.device, to)
         const port = binding?.port ?? target.port ?? target.device
-        return { device: to, message: `${binding?.name ?? target.device} → ${to}（串口 ${port}）` }
+        if (binding) {
+          registry.rename(lab, binding.name, to)
+          return { device: to, message: `${binding.name} → ${to}（串口 ${port}）` }
+        }
+        // A port nobody named yet is still a board: renaming it makes the first
+        // record, so the new name is where the board lives from now on (it would
+        // otherwise fall back to its auto name on the next listing).
+        const uid = (await json<{ ports?: SharedPort[] }>(nyatermOf(config), 'GET', '/v1/ports'))
+          .ports?.find(item => item.id === port)?.uid ?? null
+        registry.bind(lab, { name: to, port, uid })
+        return { device: to, message: `${target.device} → ${to}（串口 ${port}）` }
       },
     },
 

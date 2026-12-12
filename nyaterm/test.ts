@@ -101,8 +101,11 @@ async function bench(): Promise<Bench> {
   const state = dir()
   const lab = new BoardLab({ db: openDatabase(join(state, 'nyaterm.sqlite')), stateDir: state })
   lab.use(nyaterm)
-  // The bridge has to be switched on, as a person does on the page after filling the address.
+  // The bridge has to be switched on, with its address, as a person does on the page after filling them in.
   lab.kernel.settings('lab.nyaterm').set('enabled', '1')
+  lab.kernel.settings('lab.nyaterm').set('url', `http://127.0.0.1:${address.port}`)
+  lab.kernel.settings('lab.nyaterm').set('username', 'alice')
+  lab.kernel.settings('lab.nyaterm').set('password', 'token-1')
   // One board registered the way the page does it (the discovery method); the tests that care add more.
   await lab.backends.get('nyaterm').backend.discovery!.compose!(
     { url: `http://127.0.0.1:${address.port}`, username: 'alice', password: 'token-1', jump: '' } as never,
@@ -127,7 +130,7 @@ const config = (base: string) => ({
 })
 
 describe('nyaterm backend', () => {
-  it('lists a bound board, and every unbound port as an empty slot', async () => {
+  it('lists a bound board, and every other port as a board of its own', async () => {
     const bench1 = await bench()
     const backend = nyatermBackendFor(bench1.lab)
     const devices = await backend.inventory!.devices(config(bench1.base) as never)
@@ -140,15 +143,17 @@ describe('nyaterm backend', () => {
     expect(board!.address).toBe('/dev/ttyUSB0')
     expect(board!.serialConnected).toBe(true)
     expect(board!.can).toEqual({ reset: false, download: false })
-    const empty = devices.find(device => device.empty)
-    expect(empty).toBeTruthy()
-    expect(empty!.serialPort).toBe('/dev/ttyUSB1')
-    expect(empty!.slot).toBe('nyaterm//dev/ttyUSB1')
+    // Every port is a board, not an empty slot: nyaterm has a serial port, so it has
+    // a board that reads and types — renameable from the first listing.
+    const unnamed = devices.find(device => device.serialPort === '/dev/ttyUSB1')
+    expect(unnamed).toBeTruthy()
+    expect(unnamed!.empty).toBeFalsy()
+    expect(unnamed!.slot).toBe('nyaterm//dev/ttyUSB1')
     // A boardlab name takes no `/`: the device path travels as a slug, its raw id in `address`.
-    expect(empty!.name).toBe('ttyUSB1')
-    expect(empty!.address).toBe('/dev/ttyUSB1')
-    // A port a person named keeps the name: the alias wins over the slug.
-    expect(devices.some(device => device.name === 'spare' && device.empty)).toBe(true)
+    expect(unnamed!.name).toBe('ttyUSB1')
+    expect(unnamed!.address).toBe('/dev/ttyUSB1')
+    // A port a person named in nyaterm takes that alias as its board name.
+    expect(devices.some(device => device.name === 'spare' && !device.empty)).toBe(true)
   })
 
   it('opens a console with history, streams output, types input, and announces presence', async () => {
@@ -220,6 +225,46 @@ describe('nyaterm backend', () => {
     expect(second!.empty).toBeFalsy()
     const [again] = await backend.discovery!.methods(config(bench1.base) as never, {})
     expect(again!.fields!.find(field => field.id === 'port')!.options!.map(option => option.value)).toEqual(['/dev/ttyS9'])
+  })
+
+  it('renaming an unregistered board makes its first record, and the name sticks', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    // `/dev/ttyUSB1` was never registered: it is a board under its auto name, so a
+    // person can rename it to `dut2` straight away, not register-then-rename.
+    const made = await backend.rename!.rename(config(bench1.base) as never, { board: 'nyaterm-ttyUSB1', device: '/dev/ttyUSB1', lease: null, die: 'die0', usbPath: null, port: null, gate: null }, 'dut2')
+    expect(made.device).toBe('dut2')
+    const devices = await backend.inventory!.devices(config(bench1.base) as never)
+    const renamed = devices.find(device => device.serialPort === '/dev/ttyUSB1')
+    expect(renamed!.name).toBe('dut2')
+    expect(renamed!.empty).toBeFalsy()
+    // The old auto name is gone; the slot still shows the port's own nyaterm name.
+    expect(devices.some(device => device.name === 'ttyUSB1')).toBe(false)
+    expect(renamed!.slot).toBe('nyaterm//dev/ttyUSB1')
+  })
+
+  it('renames an unregistered board through boardlab, and it is a board not an empty slot', async () => {
+    const bench1 = await bench()
+    // Sync through boardlab core, the way boardd lists a lab.
+    await bench1.lab.backends.sync('nyaterm')
+    // Every shared port is listed as a real board, none as an empty slot.
+    const listed = bench1.lab.boards.list().filter(board => board.lab?.id === 'nyaterm')
+    const spare = listed.find(board => board.name === 'nyaterm-spare')
+    expect(spare).toBeTruthy()
+    expect(spare!.lab?.empty).toBeFalsy()
+    // Rename it the way a person does — through core, which refuses an empty slot.
+    // A person names the board, so the name they give is the board's name (core
+    // drops the lab prefix it added when it first listed the port); the console
+    // lives on under that name from now on.
+    const out = await bench1.lab.backends.rename('test', 'nyaterm-spare', 'dut2', { holder: 'test' })
+    expect(out.board).toBe('dut2')
+    // The name is the board's, and a resync keeps it rather than putting the lab
+    // prefix (or the port's alias) back.
+    await bench1.lab.backends.sync('nyaterm')
+    const after = bench1.lab.boards.list().filter(board => board.lab?.id === 'nyaterm')
+    expect(after.some(board => board.name === 'dut2')).toBe(true)
+    expect(after.some(board => board.name === 'nyaterm-spare')).toBe(false)
+    expect(after.every(board => !board.lab?.empty)).toBe(true)
   })
 
   it('renames a registered board, and refusing an illegal name says why', async () => {
