@@ -194,3 +194,24 @@ process.stdout.write('ok\\n')
     expect(boardctrl.seen.at(-1)!.env.BSP_TOKEN).toBeUndefined()
   })
 })
+
+describe('`boardlab sdk where`', () => {
+  it('asks for the directory the person is in, not boardd\'s (and passes a given path as typed)', async () => {
+    const { commands } = await import('./cli.ts')
+    const sdk = commands.commands.find(command => command.name === 'sdk')!
+    const streamed: string[][] = []
+    const client = { streamCommand: async (_path: string, body: { args: string[] }) => { streamed.push(body.args); return { code: 0, download: null } } } as any
+    const context = (argv: string[], cwd: string) => ({
+      args: argv, argv, flags: new Map<string, string | true>(), flag: () => undefined, json: false,
+      out: (_value: unknown, text: () => void) => text(), client, holder: 'user:t', remote: true, stateDir: '/tmp', cwd,
+      target: () => { throw new Error('no board') }, token: () => null, keepToken: () => {},
+    }) as any
+    await sdk.run(context(['where'], '/work/k2/uboot-2022.10'))
+    expect(streamed.at(-1)).toEqual(['where', '/work/k2/uboot-2022.10'])
+    // A path given is sent as typed: boardctrl resolves it against the SDK's own tree on the build server.
+    await sdk.run(context(['where', '/data/home2/u/k2'], '/work'))
+    expect(streamed.at(-1)).toEqual(['where', '/data/home2/u/k2'])
+    // A known action gets past the whitelist (SDK_ACTIONS has `where`).
+    expect((await import('./sdk.ts')).SDK_ACTIONS.has('where')).toBe(true)
+  })
+})

@@ -40,7 +40,7 @@ export interface SdkRunner {
 }
 
 /** The `boardctrl sdk` actions boardd runs; everything else boardctrl has stays on this machine. */
-export const SDK_ACTIONS = new Set(['list', 'show', 'status', 'plan', 'acquire', 'release', 'build', 'jobs', 'job', 'exec', 'get', 'put'])
+export const SDK_ACTIONS = new Set(['list', 'show', 'where', 'status', 'plan', 'acquire', 'release', 'build', 'jobs', 'job', 'exec', 'get', 'put'])
 /** The `boardctrl catalog` actions boardd runs (`boardlab registry sdk`); export writes on this machine and is left out. */
 /** What the raw passthrough refuses: commands that change boardd's own machine rather than the lab. */
 export const RAW_REFUSED = new Set(['remote', 'install'])

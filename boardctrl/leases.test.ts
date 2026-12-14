@@ -39,6 +39,8 @@ describe('leases', () => {
 
     svc.locks.unlock('com260', { holder: 'user:dana' })
     expect(svc.boards.get('com260').lease).toMatchObject({ holder: 'user:alice', purpose: '回归测试' })
+    // The grant is announced once the lab's followers have been asked (a microtask at least), not inside unlock().
+    await new Promise(resolve => setTimeout(resolve, 0))
     expect(events).toContainEqual({ type: 'lease-granted', board: 'com260', holder: 'user:alice' })
     // A free board with a queue still goes to the queue, not to whoever asks.
     svc.locks.unlock('com260', { holder: 'user:alice' })

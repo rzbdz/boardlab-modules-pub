@@ -7,7 +7,7 @@
 import { Duplex } from 'node:stream'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { CancelledError, CHANNEL_ACTIONS, noticing, type FlashPlan, type LabConfig, type LabDevice, type BuildMethod, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type Progress, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
+import { CancelledError, CHANNEL_ACTIONS, noticing, type BoardStep, type FlashPlan, type LabConfig, type LabDevice, type BuildMethod, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type Progress, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
 import { muxSession } from '../serial-mux/client.ts'
 import { cliEnv } from './cli-env.ts'
 import { boardctrlDebug } from './debug.ts'
@@ -776,6 +776,16 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
           ...(sdk.bootArgs ? [`--boot-args=${sdk.bootArgs}`] : []),
           ...lease(token), '--timeout', '3600'], 3_600_000 + 60_000, reportingJob(askingProgress(progress), report), undefined, signal, at)
         return (job.lines ?? []).join('\n')
+      },
+      async plan(config, at, sdk) {
+        // What the recipe would run, from the host's own `dut boot --dry-run`: the steps and the fastboot verb each
+        // issues, with artifact paths. Nothing is fetched and the board is untouched; the host reports it, so the steps
+        // are the ones it would actually run, not a reading of the YAML here.
+        const answer = await boardctrlCli<{ steps?: Array<Record<string, unknown>>, dry_run?: boolean }>(config,
+          ['dut', 'boot', at.device, '--sdk', sdk.sdk, '--method', sdk.method,
+           ...(sdk.variant ? ['--variant', sdk.variant] : []), ...(sdk.brk ? ['--break', sdk.brk] : []), '--dry-run'],
+          120_000, undefined, undefined, undefined, at)
+        return (answer.steps ?? []) as unknown as BoardStep[]
       },
       async methods(config, sdk) {
         // The ways boardctrl starts an SDK: two, load (RAM) and download (flash to media); their readiness is the SDK's

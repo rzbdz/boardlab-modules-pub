@@ -77,18 +77,23 @@ async function sdkSkill(client: BoardsClient, raw: string[], json: boolean, out:
  * `boardlab sdk <boardctrl sdk arguments>`: SDK work on the build servers, run by boardd's boardctrl. Local files given to `put` are
  * sent first, and `get -o FILE` comes back into FILE. Global options (--json, --as) go before `sdk`.
  */
-async function sdkCommand({ client, argv, json, out }: RemoteContext) {
+async function sdkCommand({ client, argv, json, out, cwd }: RemoteContext) {
   const args = [...argv]
   if (args[0] === 'skill') return sdkSkill(client, args.slice(1), json, out)
   if (!args.length || args[0] === 'help' || args[0] === '--help') {
     console.log(`用法：boardlab sdk <操作> …，和 boardctrl sdk 一样（由 boardd 那边的 boardctrl 执行）：
-  list | show <sdk> | status <sdk> | plan <sdk> [<组件>] [--boot load|download]
+  list | show <sdk> | where [<目录>] | status <sdk> | plan <sdk> [<组件>] [--boot load|download]
   acquire <sdk> --task <名字> | release <sdk> | build <sdk> <组件> [--clean] [--no-wait] | jobs <sdk> | job <sdk> <id> [--follow]
   exec <sdk> [--cwd DIR] -- <命令> | get <sdk> <路径> [-o 本机文件] | put <sdk> <路径> <本机文件>
                                                        exec 默认在 SDK 第一个开发仓库（如 linux-6.18）；--cwd 是相对 SDK 根的目录，用 --cwd . 在根目录执行
+  where 判断当前目录（或给的目录）属于哪个 SDK、哪个组件；不写目录就用敲命令时所在的工作目录
   skill list | skill <sdk> [--install [--dir <目录>] [-g]]   SDK 自己的 SKILL.md：打印，或装到 agent 读的地方`);
     return
   }
+  // `sdk where` with no path answers for the directory the person is in, which is this CLI's own cwd — never boardd's.
+  // The command runs where boardd runs; carry the path explicitly so the answer is about the tree the person is in. A
+  // path that was given is left as typed (boardctrl resolves it on whatever build server holds it).
+  if (args[0] === 'where' && (args[1] === undefined || args[1].startsWith('-'))) args[1] = cwd ?? process.cwd()
   if (args[0] === 'put' && args[3] && args[3] !== '-') args[3] = `@${await client.sendFile(resolve(args[3]))}`
   const at = args.findIndex((arg, index) => index > 0 && ['-o', '--output'].includes(args[index - 1]!))
   const target = at >= 0 ? resolve(args[at]!) : null
