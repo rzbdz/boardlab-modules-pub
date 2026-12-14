@@ -213,3 +213,29 @@ describe('a late confirmation, on a host from before it settled one itself', () 
     await expect(backend.relay.confirm!(config, { device: 'k3-a' } as never, '', 'wrong-id-when-waiting')).rejects.toThrow(/is not waiting for a person/)
   })
 })
+
+
+describe('a build plan and a boot, as the host is asked', () => {
+  it('asks `dut boot --dry-run` for the steps of a boot plan and keeps the flash plan on its own method', async () => {
+    // One `plan` for both boot and flash cannot exist on the same object (the later one won at runtime, so a boot plan
+    // called the flash one with no progress and failed); each has its own name in the contract.
+    const runs: string[][] = []
+    const run: BoardctrlRunner = async argv => {
+      runs.push(argv)
+      const words = argv.filter(arg => !arg.startsWith('-'))
+      if (words[0] === 'dut' && words[1] === 'boot' && argv.includes('--dry-run')) {
+        return { code: 0, stdout: JSON.stringify({ ok: true, result: { dry_run: true, sdk: 'x', method: 'load', steps: [{ do: 'stage', command: 'fastboot -s usb:1-1 stage FSBL.bin', artifact: 'fsbl' }] } }), stderr: '' }
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+    }
+    const backend = boardctrlLab({ run })
+    const config = { url: 'http://lab.test:8080', username: '', password: 'tok' } as never
+    const at = { device: 'k3-a', lease: 'lease-1' } as never
+    expect(backend.builds?.plan).toBeTypeOf('function')
+    expect(backend.builds?.planPackage).toBeTypeOf('function')
+    const steps = await backend.builds!.plan!(config, at, { sdk: 'x', method: 'load', variant: null, brk: null })
+    expect(steps).toEqual([{ do: 'stage', command: 'fastboot -s usb:1-1 stage FSBL.bin', artifact: 'fsbl' }])
+    expect(runs.at(-1)?.join(' ')).toContain('dut boot k3-a --sdk x --method load --dry-run')
+    expect(runs.at(-1)).not.toContain('flash')
+  })
+})

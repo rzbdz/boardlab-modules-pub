@@ -103,7 +103,7 @@ describe('tunnel: where a command runs', () => {
       if (board.name === 'rack-b1') board.lab = {
         id: 'rack', device: 'dut-1', online: true, ip: 'board.example.com', heldBy: null, leaseError: null, leaseLapsedAt: null,
         attention: null, attentionRequest: null, canConfirm: false, empty: false, slotGone: false, canRefresh: false,
-        mediaBoot: null, sdks: [], progress: null, canFlashPackage: false, packages: null,
+        stale: null, mediaBoot: null, sdks: [], progress: null, canFlashPackage: false, packages: null,
       }
     })
     const seen: Array<{ address: string, jump?: string, command: string }> = []

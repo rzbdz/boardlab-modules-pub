@@ -825,7 +825,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         const lines = job.lines ?? []
         return [...lines, ...(job.flasher ? [`刷机工具：${job.flasher}${job.elapsed_s ? `，用时 ${Math.round(job.elapsed_s)} 秒` : ''}`] : [])].join('\n')
       },
-      async plan(config, at, pkg, progress, signal) {
+      async planPackage(config, at, pkg, progress, signal) {
         const { device, lease: token } = at
         // The host fetches and unpacks the package and reads its partition tables, then says what flashing it would write: no board is touched.
         const answer = await boardctrlCli<{ plan?: FlashPlan }>(config, ['dut', 'flash', device,
