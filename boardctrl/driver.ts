@@ -581,14 +581,14 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         return (await boardctrlCli<{ present: boolean }>(config, ['dut', 'present', target.device])).present
       },
 
-      async boot(config, at, files, timing, signal, noReset) {
+      async boot(config, at, files, timing, signal, noReset, progress, report) {
         const { device, lease: token } = at
         // A file boot resets the board into download mode first, as boardd's own boot does; `noReset` (`boardlab boot
         // --no-reset`) continues into a board a person left waiting there, and the host refuses one it cannot see.
         const refs = files.map(file => file.source === 'backend' && !/^https?:\/\//.test(file.path) ? `host:${file.path}` : file.path)
         const job = await boardctrlCli<{ lines?: string[], elapsed_s?: number }>(config, ['dut', 'boot', device, '--files', ...refs, ...(noReset ? ['--no-reset'] : []),
           '--first-wait', String(timing.firstMs / 1000), '--later-wait', String(timing.laterMs / 1000), '--port-timeout', String(timing.waitMs / 1000),
-          ...lease(token), '--timeout', '1800'], BOOT_TIMEOUT_MS, undefined, undefined, signal, at)
+          ...lease(token), '--timeout', '1800'], BOOT_TIMEOUT_MS, progress ? reportingJob(askingProgress(progress), report) : undefined, undefined, signal, at)
         return (job.lines ?? []).join('\n')
       },
     },
@@ -756,8 +756,8 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
     // What it stops by telling the host: the host's job ends before its next step, and boardd follows it to its end.
     cancels: ['reset', 'download', 'stage', 'boot', 'build', 'flash', 'refresh', 'discover'],
     // A run boardd lost (it restarted) is followed by the host job its progress named.
-    follow: (config, at, handle, progress, signal) =>
-      followJob(handle, progress, (args, timeoutMs, host) => boardctrlCli(config, args, timeoutMs, undefined, host, signal, at), { signal }),
+    follow: (config, at, handle, progress, signal, report) =>
+      followJob(handle, progress, (args, timeoutMs, host) => boardctrlCli(config, args, timeoutMs, undefined, host, signal, at), { signal, report }),
     async cancel(config, { device, lease: token }) {
       let done: { cancelled?: string[] }
       try { done = await boardctrlCli<{ cancelled?: string[] }>(config, ['dut', 'cancel', device, ...lease(token)], 60_000) }

@@ -29,11 +29,27 @@ export function reportingJob(progress: Progress, report?: RunReport): Progress {
     const job = reported ? null : jobIn(line)
     if (job) { reported = true; report?.handle(JSON.stringify({ job: job.id, host: job.host } satisfies JobHandle)) }
     progress(line)
+    reportLog(report, line)
   }, progress.notice)
 }
 
 /** A host job's state as `job get` reports it. */
-interface JobView { status: 'running' | 'succeeded' | 'failed' | 'cancelled', lines?: string[], next?: number, error?: { message?: string } | null }
+interface JobView { status: 'running' | 'succeeded' | 'failed' | 'cancelled', lines?: string[], next?: number, error?: { message?: string } | null, flasher?: string | null }
+
+/**
+ * A progress line into the run's complete log (`RunReport.line`), and the tool it comes from when a backend job's
+ * output names one (`flash/<name>: `, a hook's prefix, or `goflash (...)`): the source is the backend's own name.
+ */
+export function reportLog(report: RunReport | undefined, line: string, source?: string | null): void {
+  if (!report?.line) return
+  if (source === undefined) {
+    // A hook's line is prefixed with the hook it came from (`flash/<name>: `), and the job's first line names the tool.
+    const found = /^\s*(?:flash|boot)\/([^\s:]+):\s/.exec(line) ?? /^\s*\[[^\]]*\]\s*flash\s+\S+\s+with\s+([A-Za-z0-9_.-]+)/.exec(line)
+      ?? /^\S+\s+@\s+\S+:\s+(?:flash|plan)\s.*\swith\s+([A-Za-z0-9_.-]+)/.exec(line)
+    if (found) { report.source?.(found[1]!); report.line(line); report.source?.(null); return }
+  } else if (source !== null) report.source?.(source)
+  report.line(line)
+}
 
 /**
  * Follow the job `handle` names to its end: its lines go to `progress`, and it ends as the job did (its lines when
@@ -43,7 +59,8 @@ interface JobView { status: 'running' | 'succeeded' | 'failed' | 'cancelled', li
  */
 export async function followJob(handle: string, progress: Progress,
   get: (args: string[], timeoutMs: number, host: string | undefined) => Promise<JobView>,
-  options: { retryMs?: readonly number[], awayMs?: number, signal?: AbortSignal } = {}): Promise<string> {
+  options: { retryMs?: readonly number[], awayMs?: number, signal?: AbortSignal, report?: RunReport } = {}): Promise<string> {
+  const report = options.report
   let parsed: JobHandle
   try { parsed = JSON.parse(handle) } catch { throw new Error(`认不出这个主机任务：${handle}`) }
   if (!parsed?.job) throw new Error(`认不出这个主机任务：${handle}`)
@@ -61,7 +78,11 @@ export async function followJob(handle: string, progress: Progress,
       continue
     }
     misses = 0; away = 0
-    for (const line of view.lines ?? []) { lines.push(line); progress(line) }
+    if (view.flasher) report?.source?.(view.flasher)
+    for (const line of view.lines ?? []) {
+      lines.push(line); progress(line)
+      report?.line?.(line)
+    }
     since = view.next ?? since + (view.lines?.length ?? 0)
     if (view.status === 'running') continue
     if (view.status === 'succeeded') return lines.join('\n')
