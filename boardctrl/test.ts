@@ -239,3 +239,13 @@ describe('a build plan and a boot, as the host is asked', () => {
     expect(runs.at(-1)).not.toContain('flash')
   })
 })
+
+describe('a host log query', () => {
+  it('asks a meta query with --meta and names an unknown parameter as an older host', async () => {
+    const { logArgs, newerQuery, olderHost } = await import('./logs.ts')
+    expect(logArgs('d1', { meta: true })).toEqual(['dut', 'logs', 'd1', '--meta'])
+    expect(newerQuery({ meta: true })).toBe(true)
+    expect(olderHost(new Error("boardctrl dut logs: dut.logs: unknown parameter(s) ['meta']"))).toBe(true)
+    expect(olderHost(new Error('connection refused'))).toBe(false)
+  })
+})

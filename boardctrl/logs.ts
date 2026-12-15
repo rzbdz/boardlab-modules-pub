@@ -74,7 +74,7 @@ export function newerQuery(query: LogQuery): boolean {
 
 /** A host's refusal of flags it does not know: one installed before it indexed its logs. */
 export function olderHost(error: unknown): boolean {
-  return /unrecognized arguments|invalid choice|no such option/i.test((error as Error)?.message ?? '')
+  return /unknown parameter|unrecognized arguments|invalid choice|no such option/i.test((error as Error)?.message ?? '')
 }
 
 /**
