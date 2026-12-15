@@ -248,7 +248,7 @@ describe('a host log query', () => {
     expect(olderHost(new Error("boardctrl dut logs: dut.logs: unknown parameter(s) ['meta']"))).toBe(true)
     expect(olderHost(new Error('connection refused'))).toBe(false)
     const { logMetaOf, oldMetaQuery } = await import('./logs.ts')
-    expect(oldMetaQuery('k1-a')).toEqual(['dut', 'logs', 'k1-a', '--at', 'start', '--before', '0', '--after', '0'])
+    expect(oldMetaQuery('k1-a')).toEqual(['dut', 'logs', 'k1-a', '--at', 'line:0', '--before', '0', '--after', '0'])
     expect(logMetaOf({ lines: ['first line'], positions: ['2026-12-15:0'], numbers: [0], total: 237_786, origin: '2026-12-15:0' }))
       .toMatchObject({ total: 237_786, base: 0, origin: '2026-12-15:0', matched: 237_786 })
   })

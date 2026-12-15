@@ -85,7 +85,7 @@ interface RpcWorker {
 }
 
 const workers = new Map<string, RpcWorker[]>()
-const RPC_LIMIT = 4
+const RPC_LIMIT = 6
 const rpcMissing = new Set<string>()
 
 function rpcKey(bin: string, env: NodeJS.ProcessEnv): string {
@@ -154,7 +154,7 @@ export function runRpc(bin: string, args: string[], options: { env: NodeJS.Proce
     worker = startWorker(bin, env, key) ?? undefined
     if (worker) pool.push(worker)
   }
-  if (!worker) worker = pool.find(item => !item.dead && item.pending.length < 2)
+  if (!worker) worker = pool.find(item => !item.dead && item.pending.length < 1)
   if (!worker) return Promise.resolve(null)
   const used = worker
   const id = used.next++

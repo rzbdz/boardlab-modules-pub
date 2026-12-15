@@ -84,10 +84,11 @@ export function olderHost(error: unknown): boolean {
 /**
  * A query for a host that indexes its logs but predates `--meta` (installed before the meta flag existed, still
  * answering indexed windows): its shape from the indexed index, not from reading twenty thousand lines as the last
- * lines of an ancient host. `at=start&after=0` names the log's first line, whose position is its origin.
+ * lines of an ancient host. `at=line:0&after=0` names the log's first line (a window at `start` reads `after` lines
+ * past it, so `after=0` returns none), whose position is its origin.
  */
 export function oldMetaQuery(device: string): string[] {
-  return ['dut', 'logs', device, '--at', 'start', '--before', '0', '--after', '0']
+  return ['dut', 'logs', device, '--at', 'line:0', '--before', '0', '--after', '0']
 }
 
 /** A host's answer to that meta window, as a log's shape: its true size, long numbering and origin. */
