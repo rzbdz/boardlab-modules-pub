@@ -8,12 +8,14 @@ import { readLog, type LabConfig, type LogQuery, type BootMark, type LogRange } 
 /** A board host's answer to `boardctrl dut logs`: its lines, numbered and placed (an older host gives only the lines). */
 export interface HostLog {
   lines: string[], matched?: number, truncated?: boolean, positions?: Array<string | null>, numbers?: number[], total?: number
-  hits?: number[], hits_truncated?: boolean, marks?: Array<{ line: number, id: string, text: string }>, marks_truncated?: boolean
+  origin?: string | null
+  hits?: number[], hits_truncated?: boolean, marks?: Array<{ line: number, id: string, text: string, position?: string }>, marks_truncated?: boolean
   at?: string | null, more_before?: boolean, more_after?: boolean, snapped?: boolean
 }
 
 /** The `boardctrl dut logs <device>` arguments for a query: a window around `at`, or a search with what it also asks for. */
 export function logArgs(device: string, query: LogQuery): string[] {
+  if (query.meta) return ['dut', 'logs', device, '--meta']
   if (query.at != null) return ['dut', 'logs', device, '--at', query.at, '--before', String(query.before ?? 0), '--after', String(query.after ?? 0)]
   return ['dut', 'logs', device,
     ...(query.since ? ['--since', query.since] : []), ...(query.until ? ['--until', query.until] : []),
@@ -31,6 +33,7 @@ export function logRange(found: HostLog, window: boolean): LogRange {
     lines: found.lines, matched: found.matched ?? found.lines.length, truncated: found.truncated ?? false,
     ...(found.positions ? { positions: found.positions.map(position => position ?? '') } : {}), ...(found.numbers ? { numbers: found.numbers } : {}),
     ...(found.total !== undefined ? { total: found.total, base: 0 } : {}),
+    ...(found.origin !== undefined ? { origin: found.origin } : {}),
     ...(found.hits ? { hits: found.hits, hitsTruncated: !!found.hits_truncated } : {}),
     ...(found.marks ? { marks: found.marks, marksTruncated: !!found.marks_truncated } : {}),
     ...(window ? { at: found.at ?? null, moreBefore: !!found.more_before, moreAfter: !!found.more_after, snapped: !!found.snapped } : {}),
@@ -66,7 +69,7 @@ export const OLD_HOST_LINES = 20_000
 
 /** Whether a query asks for what only a host that indexes its logs answers. */
 export function newerQuery(query: LogQuery): boolean {
-  return query.at != null || !!query.hits || !!query.marks || query.fromLine !== undefined
+  return query.at != null || !!query.hits || !!query.marks || query.fromLine !== undefined || !!query.meta
 }
 
 /** A host's refusal of flags it does not know: one installed before it indexed its logs. */

@@ -64,6 +64,8 @@ export function boardctrl(options: BoardctrlOptions = {}): Module<BoardctrlApi> 
       }
       const cli = () => cliAt(options.bin, treePart)
       for (const id of options.instances ?? ['boardctrl']) lab.backends.register(id, boardctrlLab({ bin: options.bin, treeCli: treePart, sshKey, stateDir: options.stateDir }))
+      // Boot records: the backend this board sits on, added through the core's extension point.
+      ctx.bootInfo(() => ({ backend: 'boardctrl' }))
       // A boardctrl lab is one board host: added on the page, set up there by installing boardctrld on the host over ssh.
       lab.backends.offer({ kind: 'boardctrl', title: 'boardctrl 板卡主机', about: '一台接着板子的 Linux 机器（复位线、串口、下载口）：boardd 用 ssh 给它装上 boardctrld 并接入', create: () => boardctrlLab({ bin: options.bin, treeCli: treePart, sshKey, stateDir: options.stateDir }) })
       const access = (body: Record<string, unknown>) => {
