@@ -29,11 +29,15 @@ export function logArgs(device: string, query: LogQuery): string[] {
 
 /** What the host answered, as a log range: its line numbers start at 0 (its oldest kept line), its positions its own. */
 export function logRange(found: HostLog, window: boolean): LogRange {
+  // A host from before `origin` (installed before the log's shape named it) still numbers its lines from 0: its first
+  // line's position, when this answer is the window at the start of the log, is the origin.
+  const origin = found.origin !== undefined ? found.origin
+    : window && found.numbers?.[0] === 0 && found.positions?.[0] ? found.positions[0] : undefined
   return {
     lines: found.lines, matched: found.matched ?? found.lines.length, truncated: found.truncated ?? false,
     ...(found.positions ? { positions: found.positions.map(position => position ?? '') } : {}), ...(found.numbers ? { numbers: found.numbers } : {}),
     ...(found.total !== undefined ? { total: found.total, base: 0 } : {}),
-    ...(found.origin !== undefined ? { origin: found.origin } : {}),
+    ...(origin !== undefined ? { origin } : {}),
     ...(found.hits ? { hits: found.hits, hitsTruncated: !!found.hits_truncated } : {}),
     ...(found.marks ? { marks: found.marks, marksTruncated: !!found.marks_truncated } : {}),
     ...(window ? { at: found.at ?? null, moreBefore: !!found.more_before, moreAfter: !!found.more_after, snapped: !!found.snapped } : {}),
@@ -76,6 +80,29 @@ export function newerQuery(query: LogQuery): boolean {
 export function olderHost(error: unknown): boolean {
   return /unknown parameter|unrecognized arguments|invalid choice|no such option/i.test((error as Error)?.message ?? '')
 }
+
+/**
+ * A query for a host that indexes its logs but predates `--meta` (installed before the meta flag existed, still
+ * answering indexed windows): its shape from the indexed index, not from reading twenty thousand lines as the last
+ * lines of an ancient host. `at=start&after=0` names the log's first line, whose position is its origin.
+ */
+export function oldMetaQuery(device: string): string[] {
+  return ['dut', 'logs', device, '--at', 'start', '--before', '0', '--after', '0']
+}
+
+/** A host's answer to that meta window, as a log's shape: its true size, long numbering and origin. */
+export function logMetaOf(found: HostLog): LogRange {
+  const total = found.total ?? found.matched ?? 0
+  const origin = found.origin ?? (Array.isArray(found.positions) && found.positions[0] && found.numbers?.[0] === 0 ? found.positions[0] : null)
+  return {
+    lines: [], matched: total, truncated: false, total, base: 0,
+    ...(origin !== undefined ? { origin } : {}),
+    ...(found.positions && found.positions.length ? { positions: found.positions.map(position => position ?? ''), numbers: found.numbers ?? [0] } : {}),
+  }
+}
+
+/** Whether a query is a metadata-only read. */
+export const isMeta = (query: LogQuery): boolean => query.meta === true
 
 /**
  * A query answered from the last lines of a host too old to index its logs, numbered from the first of them: the same

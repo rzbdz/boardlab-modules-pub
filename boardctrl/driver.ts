@@ -12,9 +12,9 @@ import { muxSession } from '../serial-mux/client.ts'
 import { cliEnv } from './cli-env.ts'
 import { boardctrlDebug } from './debug.ts'
 import { hostUrl, isHostUrl, statePath } from './address.ts'
-import { bootMarksOf, logArgs, logRange, newerQuery, OLD_HOST_LINES, oldHostLog, olderHost, type HostLog } from './logs.ts'
+import { bootMarksOf, isMeta, logArgs, logMetaOf, logRange, newerQuery, OLD_HOST_LINES, oldHostLog, olderHost, oldMetaQuery, type HostLog } from './logs.ts'
 import { openRaw } from './console.ts'
-import { cancellable, EXIT_CANCELLED, runCli, spawnPipe } from './process.ts'
+import { cancellable, EXIT_CANCELLED, runCli, runRpc, spawnPipe } from './process.ts'
 import { nothingToCancel } from './cancel.ts'
 import { followJob, reportingJob } from './follow.ts'
 import { debugOf, DEVICE_NAME, isSlot, SLOT_LEASE, type BoardctrlDut, type BoardctrlPin, type BoardctrlSlot, type BoardctrlSpec } from './records.ts'
@@ -132,6 +132,8 @@ export interface BoardctrlBackend extends Backend {
 }
 
 export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
+  /** Hosts known to predate `dut logs --meta` (refused once): their meta is read from an indexed window instead. */
+  const noMeta = new Set<string>()
   // The board controller CLI; `bsp` is its old name, still installed on machines set up before the rename.
   const bin = () => cliAt(options.bin, options.treeCli)
   const run: BoardctrlRunner = options.run ?? ((args, options) => runCli(bin(), args, options))
@@ -157,9 +159,17 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
     ...cliEnv({ config, site, sshKey: options.sshKey, direct: direct(config), url: registryUrl(config) }), ...(target?.lease ? { BOARDCTRL_LEASE: target.lease } : {}),
   })
   /** Run a boardctrl command; `signal` stops it as `cancellable` says (`dut`/`job cancel` under the lease of `on`, the board). */
+  /** Short read commands reuse an `rpc` worker when the CLI has one; anything else runs the CLI as before. */
+  const runOnce = async (config: LabConfig, args: string[], host: string | undefined, options: { env: NodeJS.ProcessEnv, timeoutMs: number, onStderr?: (line: string) => void, signal?: AbortSignal }): Promise<BoardctrlResult> => {
+    if (!options.onStderr && !options.signal && args[0] === 'dut' && (args[1] === 'logs' || args[1] === 'boot-marks')) {
+      const quick = await runRpc(bin(), [...global(config, host), ...args], { env: options.env, timeoutMs: Math.min(options.timeoutMs, 120_000) }).catch(() => null)
+      if (quick) return quick
+    }
+    return run([...global(config, host), ...args], options)
+  }
   const boardctrlCli = async <T>(config: LabConfig, args: string[], timeoutMs = TIMEOUT_MS, onStderr?: (line: string) => void, host?: string, signal?: AbortSignal, on?: { readonly device: string, readonly lease: string | null }): Promise<T> => {
     const result = await cancellable(
-      (onLine, kill) => run([...global(config, host), ...args], { env: env(config, on), timeoutMs, onStderr: onLine, signal: kill }),
+      (onLine, kill) => runOnce(config, args, host, { env: env(config, on), timeoutMs, onStderr: onLine, signal: kill }),
       (what, at) => boardctrlCli(config, what, 60_000, undefined, at ?? host),
       { onStderr, signal, stop: on ? () => ['dut', 'cancel', on.device, ...lease(on.lease)] : undefined, jobArgs: on ? () => lease(on.lease) : undefined, graceMs: cancelGraceMs })
     let envelope: { ok: boolean, result?: T, warnings?: string[], error?: { code?: string, message?: string, hint?: string, details?: Record<string, unknown> } } | null = null
@@ -537,10 +547,23 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
       // The board host keeps each console's log by day; boardctrl reads a range of it there and searches it, or reads a
       // window of it around a line, each line numbered and named by its place in the day's file.
       async logs(config, { device }, query) {
+        // A host that refused `--meta` once (an indexed host from before that flag) is not asked for it again.
+        const metaKey = `${config.url}\0${config.username ?? ''}`
+        if (isMeta(query) && noMeta.has(metaKey)) {
+          try { return logMetaOf(await boardctrlCli<HostLog>(config, oldMetaQuery(device), 120_000)) }
+          catch (again) { if (!olderHost(again)) throw again }
+        }
         try { return logRange(await boardctrlCli<HostLog>(config, logArgs(device, query), 120_000), query.at != null) }
         catch (error) {
-          // A host installed before it indexed its logs refuses the new flags: its last lines, numbered here.
           if (!olderHost(error) || !newerQuery(query)) throw error
+          // A host from before `--meta` still indexes its log and answers an indexed window: its shape (size, numbering,
+          // origin) comes from the log's first line, not from reading its last twenty thousand lines.
+          if (isMeta(query)) {
+            try { const shape = logMetaOf(await boardctrlCli<HostLog>(config, oldMetaQuery(device), 120_000)); noMeta.add(metaKey); return shape }
+            catch (again) { if (!olderHost(again)) throw again }
+          }
+          // A host too old to index its logs at all: its last lines, numbered here (the same answer for a meta read
+          // and a window read of it, so the numbering agrees between them).
           return oldHostLog(await boardctrlCli<HostLog>(config, ['dut', 'logs', device, '--limit', String(OLD_HOST_LINES)], 120_000), query)
         }
       },

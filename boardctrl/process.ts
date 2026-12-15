@@ -68,6 +68,135 @@ export function runCli(bin: string, args: string[], options: { env: NodeJS.Proce
   })
 }
 
+/**
+ * A pool of long-lived `boardctrl rpc` workers: one Python process imports the CLI once (about a second, the bulk of
+ * a short command's cost) and then answers each request as one JSON line. Used for the repeated short reads (log
+ * windows, meta, boot marks); anything long or job-following keeps `runCli`. An older tree without `rpc` exits at
+ * once and the call falls back to `runCli`, remembered for that binary.
+ */
+interface RpcWorker {
+  child: ChildProcess
+  key: string
+  pending: Array<{ id: number, resolve: (value: BoardctrlResult) => void, timer: ReturnType<typeof setTimeout> }>
+  buffer: string
+  stderr: string
+  next: number
+  dead: boolean
+}
+
+const workers = new Map<string, RpcWorker[]>()
+const RPC_LIMIT = 4
+const rpcMissing = new Set<string>()
+
+function rpcKey(bin: string, env: NodeJS.ProcessEnv): string {
+  // One pool per CLI binary and the environment that says which site/config it reads; a request's own lease, token
+  // and registry address travel inside the request, not the worker's environment (see rpc.py).
+  const keep = ['BOARDCTRL_SITE', 'BSP_SITE', 'HOME', 'XDG_CONFIG_HOME', 'PATH']
+  return `${bin}\0${keep.map(key => `${key}=${env[key] ?? ''}`).join('\0')}`
+}
+
+const RPC_ENV_NAMES = ['BOARDCTRL_TOKEN', 'BSP_TOKEN', 'BOARDCTRL_LEASE', 'BSP_LEASE', 'BOARDCTRL_REGISTRY', 'BSP_REGISTRY', 'BOARDCTRL_URL', 'BSP_URL', 'BOARDCTRL_SSH_OPTIONS', 'BSP_SSH_OPTIONS']
+
+function startWorker(bin: string, env: NodeJS.ProcessEnv, key: string): RpcWorker | null {
+  let child: ChildProcess
+  try { child = spawn(bin, ['rpc'], { env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] }) }
+  catch { return null }
+  const worker: RpcWorker = { child, key, pending: [], buffer: '', stderr: '', next: 1, dead: false }
+  child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+    worker.buffer += chunk
+    for (;;) {
+      const at = worker.buffer.indexOf('\n')
+      if (at < 0) break
+      const line = worker.buffer.slice(0, at)
+      worker.buffer = worker.buffer.slice(at + 1)
+      let answer: { id?: number, code?: number, stdout?: string, stderr?: string }
+      try { answer = JSON.parse(line) } catch { continue }
+      const position = worker.pending.findIndex(item => item.id === answer.id)
+      if (position < 0) continue
+      const [item] = worker.pending.splice(position, 1)
+      clearTimeout(item!.timer)
+      item!.resolve({ code: typeof answer.code === 'number' ? answer.code : 1, stdout: answer.stdout ?? '', stderr: answer.stderr ?? '' })
+    }
+  })
+  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => { worker.stderr = (worker.stderr + chunk).slice(-2000) })
+  const fail = () => {
+    if (worker.dead) return
+    worker.dead = true
+    const list = workers.get(key)
+    if (list) { const at = list.indexOf(worker); if (at >= 0) list.splice(at, 1) }
+    // A CLI from before `rpc` prints its usage and exits: remember it, so the next call goes straight to `runCli`.
+    if (!worker.pending.length || /usage:|unrecognized|invalid choice|unknown command/i.test(worker.stderr)) rpcMissing.add(key)
+    for (const item of worker.pending.splice(0)) {
+      clearTimeout(item.timer)
+      item.resolve({ code: null, stdout: '', stderr: worker.stderr || 'boardctrl rpc ended' })
+    }
+    try { killGroup(child) } catch {}
+  }
+  child.on('error', fail)
+  child.on('close', fail)
+  return worker
+}
+
+/**
+ * Run one short command in a reusable RPC worker; null when RPC is unavailable or the worker could not take it (the
+ * caller then runs the command once with `runCli`). `signal` aborts by killing that worker: a request already running
+ * in Python cannot be retracted, and a killed worker is replaced on the next call.
+ */
+export function runRpc(bin: string, args: string[], options: { env: NodeJS.ProcessEnv, timeoutMs: number, onStderr?: (line: string) => void, signal?: AbortSignal }): Promise<BoardctrlResult | null> {
+  const { env, timeoutMs, signal } = options
+  if (signal?.aborted) return Promise.resolve(null)
+  const key = rpcKey(bin, env)
+  if (rpcMissing.has(key)) return Promise.resolve(null)
+  const pool = workers.get(key) ?? []
+  workers.set(key, pool)
+  let worker = pool.find(item => !item.dead && item.pending.length === 0)
+  if (!worker && pool.length < RPC_LIMIT) {
+    worker = startWorker(bin, env, key) ?? undefined
+    if (worker) pool.push(worker)
+  }
+  if (!worker) worker = pool.find(item => !item.dead && item.pending.length < 2)
+  if (!worker) return Promise.resolve(null)
+  const used = worker
+  const id = used.next++
+  const requestEnv: Record<string, string | null> = {}
+  for (const name of RPC_ENV_NAMES) requestEnv[name] = typeof env[name] === 'string' ? String(env[name]) : null
+  return new Promise<BoardctrlResult | null>(resolve => {
+    const aborted = () => {
+      const at = used.pending.findIndex(item => item.id === id)
+      if (at < 0) return
+      const [item] = used.pending.splice(at, 1)
+      clearTimeout(item!.timer)
+      used.dead = true
+      try { killGroup(used.child) } catch {}
+      const list = workers.get(key)
+      if (list) { const pos = list.indexOf(used); if (pos >= 0) list.splice(pos, 1) }
+      resolve(null)
+    }
+    const timer = setTimeout(() => {
+      const at = used.pending.findIndex(item => item.id === id)
+      if (at < 0) return
+      const [item] = used.pending.splice(at, 1)
+      clearTimeout(item!.timer)
+      used.dead = true
+      try { killGroup(used.child, 'SIGKILL') } catch {}
+      const list = workers.get(key)
+      if (list) { const pos = list.indexOf(used); if (pos >= 0) list.splice(pos, 1) }
+      resolve({ code: null, stdout: '', stderr: `boardctrl rpc timed out after ${timeoutMs}ms` })
+    }, timeoutMs)
+    timer.unref?.()
+    signal?.addEventListener('abort', aborted, { once: true })
+    used.pending.push({ id, timer, resolve: result => { signal?.removeEventListener('abort', aborted); resolve(result) } })
+    try { used.child.stdin!.write(JSON.stringify({ id, argv: args, env: requestEnv }) + '\n') }
+    catch { resolve(null) }
+  })
+}
+
+/** Stop every RPC worker (boardd shutdown, tests). */
+export function stopRpcWorkers(): void {
+  for (const pool of workers.values()) for (const worker of pool) { worker.dead = true; try { killGroup(worker.child) } catch {} }
+  workers.clear(); rpcMissing.clear()
+}
+
 /** A job a boardctrl command started, as its progress names it (`[h1] probing (job probe-17-3)`, `k3-a @ h1: … job boot-17-4`). */
 export function jobIn(line: string): { id: string, host: string | null } | null {
   const found = line.match(/\bjob ([a-z][a-z_]*-\d+-\d+)\b/)
