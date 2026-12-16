@@ -161,9 +161,13 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
   /** Run a boardctrl command; `signal` stops it as `cancellable` says (`dut`/`job cancel` under the lease of `on`, the board). */
   /** Short read commands reuse an `rpc` worker when the CLI has one; anything else runs the CLI as before. */
   const runOnce = async (config: LabConfig, args: string[], host: string | undefined, options: { env: NodeJS.ProcessEnv, timeoutMs: number, onStderr?: (line: string) => void, signal?: AbortSignal }): Promise<BoardctrlResult> => {
-    if (!options.onStderr && !options.signal && args[0] === 'dut' && (args[1] === 'logs' || args[1] === 'boot-marks')) {
-      const quick = await runRpc(bin(), [...global(config, host), ...args], { env: options.env, timeoutMs: Math.min(options.timeoutMs, 120_000) }).catch(() => null)
+    if (!options.onStderr && args[0] === 'dut' && (args[1] === 'logs' || args[1] === 'boot-marks')) {
+      // A request signal (a cancelled download) kills this worker, which closes its connection; the host stops its
+      // read when the client disconnects. A worker is replaced on the next call.
+      const quick = await runRpc(bin(), [...global(config, host), ...args], { env: options.env, timeoutMs: Math.min(options.timeoutMs, 120_000), signal: options.signal }).catch(() => null)
       if (quick) return quick
+      // The abort killed the worker: never start another CLI just to kill it too.
+      if (options.signal?.aborted) return { code: null, stdout: '', stderr: 'aborted' }
     }
     return run([...global(config, host), ...args], options)
   }
@@ -546,25 +550,26 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
       bootMarks: (config, { device }) => bootMarks(config, device),
       // The board host keeps each console's log by day; boardctrl reads a range of it there and searches it, or reads a
       // window of it around a line, each line numbered and named by its place in the day's file.
-      async logs(config, { device }, query) {
+      async logs(config, { device }, query, signal) {
         // A host that refused `--meta` once (an indexed host from before that flag) is not asked for it again.
         const metaKey = `${config.url}\0${config.username ?? ''}`
         if (isMeta(query) && noMeta.has(metaKey)) {
-          try { return logMetaOf(await boardctrlCli<HostLog>(config, oldMetaQuery(device), 120_000)) }
+          try { return logMetaOf(await boardctrlCli<HostLog>(config, oldMetaQuery(device), 120_000, undefined, undefined, signal)) }
           catch (again) { if (!olderHost(again)) throw again }
         }
-        try { return logRange(await boardctrlCli<HostLog>(config, logArgs(device, query), 120_000), query.at != null) }
+        try { return logRange(await boardctrlCli<HostLog>(config, logArgs(device, query), 120_000, undefined, undefined, signal), query.at != null) }
         catch (error) {
+          if (signal?.aborted) throw error
           if (!olderHost(error) || !newerQuery(query)) throw error
           // A host from before `--meta` still indexes its log and answers an indexed window: its shape (size, numbering,
           // origin) comes from the log's first line, not from reading its last twenty thousand lines.
           if (isMeta(query)) {
-            try { const shape = logMetaOf(await boardctrlCli<HostLog>(config, oldMetaQuery(device), 120_000)); noMeta.add(metaKey); return shape }
+            try { const shape = logMetaOf(await boardctrlCli<HostLog>(config, oldMetaQuery(device), 120_000, undefined, undefined, signal)); noMeta.add(metaKey); return shape }
             catch (again) { if (!olderHost(again)) throw again }
           }
           // A host too old to index its logs at all: its last lines, numbered here (the same answer for a meta read
           // and a window read of it, so the numbering agrees between them).
-          return oldHostLog(await boardctrlCli<HostLog>(config, ['dut', 'logs', device, '--limit', String(OLD_HOST_LINES)], 120_000), query)
+          return oldHostLog(await boardctrlCli<HostLog>(config, ['dut', 'logs', device, '--limit', String(OLD_HOST_LINES)], 120_000, undefined, undefined, signal), query)
         }
       },
       async open(config, { device }) {
