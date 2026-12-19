@@ -11,7 +11,7 @@ import {
   EXAM_FAILURE, EXAM_SUCCESS, SESSION, TMUX_DIR, gdbBinaryName, isUnavailable, logVerdict, parseTargets, quote,
   shellHost, shellRun, sshRun, stripAnsi, tcl, targetUsable, type Target,
 } from './shell.ts'
-import { diagnoseLog, POWER_CYCLE_ADVICE, type CommDiagnosis } from './diagnose.ts'
+import { diagnoseGdbOutput, diagnoseLog, POWER_CYCLE_ADVICE, type CommDiagnosis } from './diagnose.ts'
 export { SESSION, shellCommand } from './shell.ts'
 export { diagnoseLog, diagnoseGdbOutput, POWER_CYCLE_ADVICE } from './diagnose.ts'
 export type { CommDiagnosis } from './diagnose.ts'
@@ -410,7 +410,7 @@ export async function bringupOpenocd(host: HostSetting, timings: BringupTimings)
 
 /**
  * Whether a gdb screen shows a real connection: `target remote` printed `Remote debugging using`, no disconnect
- * message came after it, and gdb is back at its `(gdb)` prompt.
+ * message and no fatal communication error (`E0E`, DM busy …) came after it, and gdb is back at its `(gdb)` prompt.
  */
 export function gdbConnected(screen: string): boolean {
   const text = stripAnsi(screen).replace(/\r/g, '')
@@ -419,6 +419,7 @@ export function gdbConnected(screen: string): boolean {
   if (!connected) return false
   const after = text.slice(connected.index)
   if (gdbLostInOutput(after)) return false
+  if (diagnoseGdbOutput(after).fatal) return false
   return /\(gdb\)\s*$/.test(text.trimEnd())
 }
 

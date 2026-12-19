@@ -23,11 +23,12 @@ export interface Shell {
   ended: Set<(why: string) => void>
   rows: number
   cols: number
-  /** How many times an attach that ended at once has been retried, and whether it ever stayed up. */
-  retries: number
-  lived: boolean
-  /** Set when this attach is dropped on purpose (a new one for the same debugger replaces it). */
+  /** Set when this attach is dropped on purpose (a new one for the same debugger replaces it, or 「重开调试」 replaces it). */
   detaching?: boolean
+  /** Set when 「重开调试」 is killing this screen to make a new gdb: pages wait for the restart, not a reconnect. */
+  restarting?: boolean
+  /** Set when the attach failed in a way that retrying cannot fix (a fatal communication error, a missing session, …). */
+  fatal?: boolean
   /** gdb has lost its target (`Remote communication error` …) and has not come back since: offer 「重开 gdb」. */
   lost?: boolean
   /** Why, in the tool's own words (a gdb line, or OpenOCD's `not examined`), for the page to show. */
