@@ -70,11 +70,14 @@ function manager(boards, here) {
     const attached = item.attached;
     const offline = snap?.probe === "gone";
     const lost = attached && item.gdb === "lost";
+    const unexamined = snap?.examined === false;
+    const lostText = item.lostReason || snap?.lostReason || "Remote communication error / Target disconnected".trim();
     body.push({
       kind: "group",
       title: item.title || item.id,
       body: [
         ...offline ? [text(`\u68C0\u6D4B\u5230\u8C03\u8BD5\u5668\u5DF2\u6389\u7EBF\uFF1A${item.ssh} \u4E0A\u7684 OpenOCD \u8FD8\u5728\uFF0C\u4F46 JTAG \u76EE\u6807\u5168\u90E8\u662F tap-disabled\uFF08${snap?.probeReason ?? "probe gone"}\uFF09\u2014\u2014\u63A2\u9488\u88AB\u62D4\u4E0B\u6216\u65AD\u7535\u4E86\u3002\u63D2\u56DE\u53BB\u540E\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D\u3002`, "warn")] : [],
+        ...!offline && unexamined ? [text(`\u76EE\u6807\u6CA1\u6709\u901A\u8FC7 examination\uFF08${snap?.lostReason || item.lostReason || "not examined / Examination failed"}\uFF09\uFF1A\u677F\u5B50\u53EF\u80FD\u521A\u590D\u4F4D\u6216\u8FD8\u6CA1\u4E0A\u7535\u3002\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D\u4F1A\u91CD\u542F OpenOCD \u5E76\u8F6E\u8BE2 examination\uFF0C\u76F4\u5230\u76EE\u6807\u771F\u7684\u88AB\u8BC6\u522B\u3001gdb \u8FDE\u4E0A\u4E3A\u6B62\u3002`, "warn")] : [],
         {
           kind: "facts",
           items: [
@@ -83,8 +86,9 @@ function manager(boards, here) {
             { label: "\u63A5\u7EBF", value: attached ? { strong: `\u5DF2\u63A5\u5728 ${attached}` } : { muted: "\u672A\u63A5" } },
             ...attached ? [{ label: "\u6807\u8BB0\u8005", value: { code: item.holder || "\u2014" } }] : [],
             ...offline ? [{ label: "\u8C03\u8BD5\u5668", value: { warn: "\u5DF2\u6389\u7EBF\uFF08tap-disabled\uFF09\uFF1A\u68C0\u67E5 JTAG \u7EBF\uFF0C\u7136\u540E\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D" } }] : [],
+            ...!offline && unexamined ? [{ label: "\u76EE\u6807", value: { warn: `\u672A\u901A\u8FC7 examination\uFF1A${snap?.lostReason || item.lostReason || "not examined"}\uFF08\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D\uFF09` } }] : [],
             // gdb lost its target (the board was reset, OpenOCD restarted): a button, not a hidden recovery.
-            ...lost ? [{ label: "gdb", value: { warn: "\u5DF2\u65AD\u5F00\uFF08\u76EE\u6807\u6CA1\u4E86\uFF09\uFF1A\u70B9\u300C\u91CD\u5F00 gdb\u300D" } }] : []
+            ...lost && !unexamined ? [{ label: "gdb", value: { warn: `\u5DF2\u65AD\u5F00\uFF08${lostText}\uFF09\uFF1A\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D` } }] : []
           ]
         },
         // The state tab's material lives here too, so the window is useful before attaching. A K3 has sixteen harts, so
@@ -103,6 +107,9 @@ function manager(boards, here) {
             rows: [...snap.targets].sort((a, b) => badness(a.state) - badness(b.state) || a.name.localeCompare(b.name)).map((target) => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === "halted" ? "warn" : "neutral" }))
           }]
         }] : [],
+        // Most harts were not examined (a K3 that only brings one core online): a 1x1 host is the fix, said where the
+        // target list is read rather than left for someone to guess from fifteen `unavailable` rows.
+        ...snap?.hint ? [text(snap.hint, "warn")] : [],
         // OpenOCD's own log: the errors a page needs to explain "tap-disabled", "scan chain all ones" are only in it.
         // Collapsed, so the window stays readable; it is read only while it is open.
         ...attached ? [{ kind: "details", summary: "OpenOCD \u65E5\u5FD7\uFF08\u5F00\u7740\u7684\u8C03\u8BD5\u5668\u81EA\u5DF1\u6253\u5370\u7684\uFF09", load: async () => [logView(item.id)] }] : [],
@@ -119,7 +126,10 @@ function manager(boards, here) {
               run: async () => {
                 const done = await call("POST", "api/jtag/shell/reset", { debugger: item.id });
                 refresh();
-                return { message: done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09" };
+                if (!done.ok) throw new Error(`${done.note || "\u91CD\u5F00\u5931\u8D25"}${done.logTail ? `
+OpenOCD \u65E5\u5FD7\u5C3E\u90E8\uFF1A
+${done.logTail.split("\n").slice(-6).join("\n")}` : ""}`);
+                return { message: done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09\uFF1A\u76EE\u6807\u5DF2\u901A\u8FC7 examination\uFF0Cgdb \u5DF2\u8FDE\u4E0A" };
               }
             },
             {
@@ -179,20 +189,24 @@ var ui = {
     const body = manager(boards, here);
     const title = "\u8C03\u8BD5\u5668";
     const offline = attached ? snapOf(attached.id)?.probe === "gone" : false;
-    const broken = attached && (offline || attached.gdb === "lost");
+    const unexamined = attached ? snapOf(attached.id)?.examined === false : false;
+    const broken = attached && (offline || unexamined || attached.gdb === "lost");
     const toolbar = attached ? [{
       kind: "actions",
       actions: [{
         kind: "action",
         id: "restart-bar",
-        label: offline ? "\u8C03\u8BD5\u5668\u6389\u7EBF \xB7 \u91CD\u5F00" : attached.gdb === "lost" ? "\u5DF2\u65AD\u5F00 \xB7 \u91CD\u5F00" : "\u91CD\u5F00\u8C03\u8BD5",
+        label: offline ? "\u8C03\u8BD5\u5668\u6389\u7EBF \xB7 \u91CD\u5F00" : unexamined ? "\u76EE\u6807\u672A\u8BC6\u522B \xB7 \u91CD\u5F00" : attached.gdb === "lost" ? "\u5DF2\u65AD\u5F00 \xB7 \u91CD\u5F00" : "\u91CD\u5F00\u8C03\u8BD5",
         intent: broken ? "primary" : "neutral",
-        confirm: { title: "\u91CD\u5F00\u8C03\u8BD5\uFF1F", body: "\u677F\u5B50\u590D\u4F4D\u540E\uFF0C\u65E7\u7684 gdb \u8FDE\u4E0D\u4E0A\u3001OpenOCD \u4E5F\u4E0D\u518D\u8BA4\u76EE\u6807\uFF1A\u4F1A\u5148\u505C\u6389 OpenOCD \u91CD\u65B0\u8D77\uFF08\u914D\u7F6E\u4E86\u542F\u52A8\u547D\u4EE4\u65F6\uFF09\uFF0C\u518D\u5F00\u4E00\u4E2A\u65B0\u7684 gdb\u3002", action: "\u91CD\u5F00" },
+        confirm: { title: "\u91CD\u5F00\u8C03\u8BD5\uFF1F", body: "\u677F\u5B50\u590D\u4F4D\u540E\uFF0C\u65E7\u7684 gdb \u8FDE\u4E0D\u4E0A\u3001OpenOCD \u4E5F\u4E0D\u518D\u8BA4\u76EE\u6807\uFF1A\u4F1A\u5148\u505C\u6389 OpenOCD \u91CD\u65B0\u8D77\uFF08\u914D\u7F6E\u4E86\u542F\u52A8\u547D\u4EE4\u65F6\uFF09\uFF0C\u7B49\u76EE\u6807\u771F\u6B63\u901A\u8FC7 examination\u3001\u65B0\u7684 gdb \u771F\u6B63\u8FDE\u4E0A\u624D\u7B97\u91CD\u5F00\u6210\u529F\u3002", action: "\u91CD\u5F00" },
         extra: { panel: "jtag-debugger.panel", veil: "\u6B63\u5728\u91CD\u5F00\u8C03\u8BD5\uFF08OpenOCD \u4E0E gdb\uFF09\u2026" },
         run: async () => {
           const done = await call("POST", "api/jtag/shell/reset", { debugger: attached.id });
           refresh();
-          return { message: done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09" };
+          if (!done.ok) throw new Error(`${done.note || "\u91CD\u5F00\u5931\u8D25"}${done.logTail ? `
+OpenOCD \u65E5\u5FD7\u5C3E\u90E8\uFF1A
+${done.logTail.split("\n").slice(-6).join("\n")}` : ""}`);
+          return { message: done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09\uFF1A\u76EE\u6807\u5DF2\u901A\u8FC7 examination\uFF0Cgdb \u5DF2\u8FDE\u4E0A" };
         }
       }]
     }] : [];

@@ -98,8 +98,14 @@ const jtag: RemoteCommand = {
     if (what === 'reset') {
       const [, id] = args
       if (!id) throw new Error('用法：boardlab jtag reset <debugger>')
-      const done = await call<{ ok: boolean, openocd: boolean, note?: string }>('POST', '/api/jtag/shell/reset', { debugger: id })
-      console.log(done.openocd ? `${id}：OpenOCD 与 gdb 都已重开` : `${id}：${done.note || 'gdb 已重开，OpenOCD 没动'}`)
+      const done = await call<{ ok: boolean, openocd: boolean, gdb?: boolean, stage?: string, note?: string, logTail?: string }>('POST', '/api/jtag/shell/reset', { debugger: id })
+      if (!done.ok) {
+        console.error(`${id}：${done.note || '重开失败'}`)
+        if (done.logTail) console.error(done.logTail.split('\n').slice(-8).join('\n'))
+        if (!done.gdb && done.openocd === false) console.error('（可以稍后再试一次 boardlab jtag reset）')
+        throw new Error(`重开调试失败：${done.note || '未通过验证'}`)
+      }
+      console.log(done.openocd ? `${id}：OpenOCD 与 gdb 都已重开（目标已通过 examination，gdb 已连上）` : `${id}：gdb 已重开并连上；${done.note || 'OpenOCD 没动'}`)
       return
     }
 

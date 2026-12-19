@@ -6,7 +6,7 @@
 import { execFile, type ChildProcess } from 'node:child_process'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { BoardError } from 'boardlab'
-import type { HostSetting } from './index.ts'
+import type { HostSetting } from './settings.ts'
 
 export const DEFAULT_TIMEOUT = 12_000
 export const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`
@@ -29,6 +29,10 @@ export interface Shell {
   detaching?: boolean
   /** gdb has lost its target (`Remote communication error` …) and has not come back since: offer 「重开 gdb」. */
   lost?: boolean
+  /** Why, in the tool's own words (a gdb line, or OpenOCD's `not examined`), for the page to show. */
+  lostReason?: string
+  /** Stops the watcher of OpenOCD's log bound to this session, when the session ends. */
+  stopLog?: () => void
   /**
    * How many streams are watching this screen. The ssh is shared by every page: while one is still open it is not
    * killed and replaced (that closes the other page's view of the session), and when the last one closes it is.
@@ -37,14 +41,14 @@ export interface Shell {
 }
 
 /** A small python client for OpenOCD's TCL port: `\x1a` ends a command and each reply. */
-function tclScript(address: string, command: string): string {
+function tclScript(address: string, command: string, connectTimeout = 6): string {
   // `[addr]:port` (an IPv6 literal) and `host:port`; a value without a colon is a bare port on loopback.
   const found = /^(\[[0-9A-Fa-f:.]+\]|[^\s:[\]/]*):(\d+)$/.exec(address)
   const host = found ? (found[1]!.replace(/^\[(.*)\]$/, '$1')) : '127.0.0.1'
   const port = found ? Number(found[2]) : Number(address)
   return [
     'import socket,sys',
-    `s=socket.create_connection((${JSON.stringify(host)}, ${port}),timeout=6)`,
+    `s=socket.create_connection((${JSON.stringify(host)}, ${port}),timeout=${Math.max(0.2, connectTimeout)})`,
     `s.sendall(${JSON.stringify(command)}.encode()+b'\\x1a')`,
     'buf=b""',
     'while True:',
@@ -99,10 +103,19 @@ export const shellHost = (host: HostSetting) => host.shellOn ?? host.ssh
 export const shellRun = (host: HostSetting, command: string, timeoutMs = DEFAULT_TIMEOUT) => sshTo(shellHost(host), command, timeoutMs)
 
 /** One TCL command on the host's OpenOCD, its reply with the framing removed. */
-export const tcl = (host: HostSetting, command: string, timeoutMs = DEFAULT_TIMEOUT) =>
-  sshRun(host, `python3 -c ${quote(tclScript(host.tcl, command))}`, timeoutMs + 4000)
+export const tcl = (host: HostSetting, command: string, timeoutMs = DEFAULT_TIMEOUT, connectTimeout = 6) =>
+  sshRun(host, `python3 -c ${quote(tclScript(host.tcl, command, connectTimeout))}`, timeoutMs + 4000)
 
 export interface Target { name: string, state: string }
+
+/**
+ * Whether a target is in a state that means it is there: halted, running or debugging. `unknown` and `examination
+ * failed` are a target OpenOCD could not examine; `tap-disabled` is a probe that went away.
+ */
+export const targetUsable = (state: string) => /^(halted|running|debug)$/i.test(state)
+
+/** Targets OpenOCD lists that it could not examine (unknown, examination failed, unavailable, tap-disabled). */
+export const isUnavailable = (state: string) => !targetUsable(state) && state !== 'reset'
 
 /** `targets`' table as names and states. */
 export function parseTargets(text: string): Target[] {
@@ -127,6 +140,13 @@ export interface Snapshot {
   probe?: 'gone' | null
   /** Why the probe is gone, in OpenOCD's own words (`tap-disabled`): what the page shows a person at the bench. */
   probeReason?: string | null
+  /** Targets OpenOCD lists but could not examine: the board is reset, unpowered, or too many harts are offline. */
+  examined?: boolean
+  unavailable?: number
+  /** What OpenOCD's log last said about a failed examination (the target is not examined), for `lost`. */
+  lostReason?: string | null
+  /** Hint shown when most targets are unavailable: a 1x1 host may be what this board needs. */
+  hint?: string | null
   /** How many targets this snapshot halted to read (and restarted after it): a board that was running when it was asked. */
   halts: number
   registers: Array<{ label: string, value: string }>
@@ -153,6 +173,15 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
     // halted or read. That is the probe, not the board — say so rather than as sixteen broken harts.
     const gone = targets.length > 0 && targets.every(target => target.state === 'tap-disabled')
     if (!targets.length || gone) return { host: host.id, reachable: true, targets, ...(gone ? { probe: 'gone' as const, probeReason: 'tap-disabled' } : {}), halts: 0, registers: [], at }
+    // A board OpenOCD could not examine (reset in progress, not powered, `not examined` / `examination failed`): say
+    // so instead of a table of `unknown`, and read no registers from a target that is not there.
+    const unavailable = targets.filter(target => isUnavailable(target.state)).length
+    const hint = targets.length >= 4 && unavailable >= targets.length - 1
+      ? `多数目标未识别（${unavailable}/${targets.length}）：板子可能还没上电/复位完；若这块板只 online 一个核，hosts 项配 cores: "1x1" 可避免其余 hart examination failed`
+      : null
+    if (unavailable === targets.length) {
+      return { host: host.id, reachable: true, targets, examined: false, unavailable, hint, halts: 0, registers: [], at }
+    }
     // A board that is running is halted for the read: an empty register set reads as a debugger that found nothing, and
     // what a person asking for a snapshot wants to see is where the board is. It is started again afterwards, so the
     // snapshot leaves a running board running.
@@ -175,10 +204,62 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
       }
     }
     if (halts && stopped) { try { await tcl(host, `targets ${stopped.name}\nresume`) } catch {} }
-    return { host: host.id, reachable: true, targets, halts, registers, at }
+    return { host: host.id, reachable: true, targets, examined: true, unavailable, hint, halts, registers, at }
   } catch (error) {
     return { host: host.id, reachable: false, reason: (error as Error).message, targets: [], halts: 0, registers: [], at }
   }
+}
+
+/** OpenOCD's own words for a failed examination, and for a success that supersedes them. */
+export const EXAM_FAILURE = /Examination failed|not examined|Could not read dtmcontrol|Polling failed, trying to reexamine|DM didn't acknowledge reset/i
+export const EXAM_SUCCESS = /Examination succeed/i
+/** A bare `Examination failed` says less than the line that explains it (`not examined`, `dtmcontrol`). */
+const EXAM_GENERIC = /^\s*(?:Error:\s*)?Examination failed\s*$/i
+
+/**
+ * What OpenOCD's log last said about examination: a failure to surface as `lost`, or a success that clears it. A
+ * generic `Examination failed` does not replace a more specific failure line before it, so the reason a person sees
+ * stays `not examined` / `Could not read dtmcontrol` rather than the summary.
+ */
+export function logVerdict(text: string): { lost?: string, ok?: boolean } {
+  let lost: string | undefined
+  let ok = false
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (EXAM_FAILURE.test(trimmed)) {
+      if (!(EXAM_GENERIC.test(trimmed) && lost)) lost = trimmed
+      ok = false
+    } else if (EXAM_SUCCESS.test(trimmed)) { lost = undefined; ok = true }
+  }
+  return lost ? { lost } : ok ? { ok: true } : {}
+}
+
+/**
+ * A snapshot that also consults OpenOCD's log when TCL cannot name a healthy target: `Examination failed` / `not
+ * examined` is the target gone even if the table still carries a stale state, and a later `Examination succeed` clears
+ * it. The log tail read here is the host's OpenOCD log file (the default or `openocdLog`).
+ */
+export async function readSnapshotOf(host: HostSetting): Promise<Snapshot> {
+  const snap = await snapshot(host)
+  if (!host.openocd) return snap
+  // OpenOCD's log is the authority on examination: a stale TCL table may still say `running` after
+  // `Examination failed`, and a later `Examination succeed` says the target came back.
+  const path = host.openocdLog || '~/.local/state/boardlab/openocd.log'
+  const file = path.startsWith('~/') ? `"$HOME"/${quote(path.slice(2))}` : quote(path)
+  const tail = (await sshRun(host, `tail -n 30 ${file} 2>/dev/null || true`, 8000).catch(() => '')).trim()
+  if (!tail) return snap
+  const verdict = logVerdict(tail)
+  if (verdict.lost) {
+    snap.lostReason = verdict.lost
+    // A failed examination is the target gone even if the table still carries a state for it.
+    if (snap.targets.length > 0) snap.examined = false
+  } else if (verdict.ok && snap.examined === false) {
+    // The log says a target was examined: clear the log's lost mark, but the TCL table still has to show a usable
+    // target — an old success does not make an all-`unknown` table healthy.
+    snap.lostReason = null
+  }
+  return snap
 }
 
 /** The registers a stopped hart is shown with: where it is, and the trap it is in. */
@@ -239,6 +320,12 @@ export const SESSION = (host: HostSetting) =>
 
 /** The name the sessions had before `shellOn`: killed on both machines so its gdb stops holding the probe. */
 export const LEGACY = (host: HostSetting) => `boardlab-jtag-${host.id.replace(/[^A-Za-z0-9_-]/g, '-')}`
+
+/** `LEGACY` under another name (a caller naming what it kills, not the history). */
+export const legacySession = LEGACY
+
+/** The gdb binary a host's session runs, without the `-ex` options. */
+export const gdbBinaryName = (host: HostSetting) => (shellCommand(host).trim().split(/\s+/)[0] ?? 'gdb-multiarch')
 
 /**
  * What gdb's line for one command in the pane says: the reply is between the echoed command and the prompt after it. The

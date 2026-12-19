@@ -135,6 +135,23 @@ describe('a debugger whose probe went away', () => {
   })
 })
 
+describe('a target OpenOCD could not examine', () => {
+  it('says so with the OpenOCD reason, makes 重开 primary, and offers 1x1 when most harts are unavailable', async () => {
+    const { view } = await draw({
+      debuggers: [{ id: 'k3-75', title: 'J-Link', ssh: 'root@h', state: 'attached', attached: 'board-2', holder: 'u', shell: true, gdb: 'lost', lostReason: 'Error: [k3.x100.0] not examined' }],
+      snapshots: [{ host: 'k3-75', reachable: true, examined: false, unavailable: 4, hint: '多数目标未识别（4/4）：若这块板只 online 一个核，hosts 项配 cores: "1x1"', lostReason: 'Error: [k3.x100.0] not examined',
+        targets: [{ name: 'k3.x100.0', state: 'unknown' }, { name: 'k3.x100.1', state: 'unavailable' }], registers: [] }],
+    })
+    const manager = managerOf(view)
+    expect(JSON.stringify(manager)).toContain('目标没有通过 examination')
+    expect(JSON.stringify(manager)).toContain('not examined')
+    expect(JSON.stringify(manager)).toContain('cores: \\"1x1\\"')
+    const button = ((panelOf(view).data.toolbar as Element[])[0] as any).actions[0]
+    expect(button.label).toContain('目标未识别')
+    expect(button.intent).toBe('primary')
+  })
+})
+
 describe('two debuggers, two boards', () => {
   it('opens the one wired to *this* board, so its 重开 does not reset the other board', async () => {
     const { view } = await draw({
