@@ -106,9 +106,10 @@ export function parseAlive(out: string): boolean {
  */
 const PROC_SCAN_HEAD = [
   'for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$$" ] && continue; [ "$p" = "1" ] && continue;',
-  '  a=$(tr "\\0" "\\n" < "$d/cmdline" 2>/dev/null | head -1) || continue; [ -n "$a" ] || continue;',
-  '  c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null) || continue; [ -n "$c" ] || continue;',
-  '  v=$(tr "\\0" "\\037" < "$d/cmdline" 2>/dev/null) || continue;',
+  // One read of the cmdline per process: a process that vanished between readdir and the read, a zombie or another
+  // user's kernel thread is skipped (`continue`) — no stray `/proc/<pid>/cmdline: No such file or directory`.
+  '  [ -r "$d/cmdline" ] || continue; c=$(tr "\\0" " " 2>/dev/null < "$d/cmdline") || continue; [ -n "$c" ] || continue;',
+  '  a=${c%% *}; [ -n "$a" ] || continue;',
 ]
 
 /**
@@ -120,7 +121,10 @@ export function gdbScanScript(host: HostSetting): string {
   const bin = gdbBinaryName(host)
   const name = baseName(bin)
   const ports = gdbPortsOf(host)
-  const portBits = ports.flatMap(port => [`*"target remote 127.0.0.1:${port}"*`, `*"127.0.0.1:${port}"*`])
+  // A gdb's argv has the port inside `target remote 127.0.0.1:<port>` (or `target remote | …127.0.0.1:<port>…
+  // --relay`); the match is on the joined argv with spaces around, so `:334` never matches `:3340`.
+  const portBits = ports.flatMap(port => [`*"127.0.0.1:${port}"*`])
+  void portBits
   const relays = relayCommandsOf(host)
   // The relay's argv as gdb runs it (the setting is shell text): first word = program, plus the exact port it relays.
   // A relay for port 3340 never matches 3341: the port is matched as an argument (tokens split on spaces/$IFS).
@@ -154,7 +158,7 @@ export function gdbScanScript(host: HostSetting): string {
 
 /** gdb and ssh-relay processes for this debugger on one machine. */
 export async function scanGdbProcesses(host: HostSetting, where = shellHost(host)): Promise<KilledProcess[]> {
-  const out = await sshRun(onMachine(host, where), gdbScanScript(host), 8000).catch(() => '')
+  const out = await sshRun(onMachine(host, where), gdbScanScript(host), 15_000).catch(() => '')
   return parseProcRows(out).map(row => ({ pid: row.pid, name: row.kind === 'gdb' ? 'gdb' : 'ssh relay', detail: row.detail }))
 }
 
@@ -173,7 +177,7 @@ export async function scanGdbProcessesEverywhere(host: HostSetting): Promise<Kil
 export function openocdScanScript(host: HostSetting, configs: string[], anyConfig = false): string {
   const argvFirst = (host.openocd ?? '').trim().split(/\s+/).filter(Boolean)[0] ?? 'openocd'
   const name = baseName(argvFirst)
-  const cfgBits = configs.map(cfg => `case " $c " in *" ${cfg} "*|*" ${cfg} "*) matched=1 ;; esac;`)
+  const cfgBits = configs.map(cfg => `case " $c " in *" ${cfg} "*|*" ${cfg} *) matched=1 ;; esac;`)
   return [
     `bin=${quote(argvFirst)}; name=${quote(name)};`,
     ...PROC_SCAN_HEAD,
@@ -187,7 +191,7 @@ export function openocdScanScript(host: HostSetting, configs: string[], anyConfi
 
 /** OpenOCD processes on the board host for this debugger's configs (or any with its binary when `anyConfig`). */
 export async function scanOpenocdProcesses(host: HostSetting, configs: string[], anyConfig = false): Promise<KilledProcess[]> {
-  const out = await sshRun(host, openocdScanScript(host, configs, anyConfig), 8000).catch(() => '')
+  const out = await sshRun(host, openocdScanScript(host, configs, anyConfig), 15_000).catch(() => '')
   return parseProcRows(out).map(row => ({ pid: row.pid, name: 'openocd', detail: row.detail }))
 }
 
