@@ -178,18 +178,24 @@ export function openocdScanScript(host: HostSetting, configs: string[], anyConfi
   const argvFirst = (host.openocd ?? '').trim().split(/\s+/).filter(Boolean)[0] ?? 'openocd'
   const name = baseName(argvFirst)
   const cfgBits = configs.map(cfg => `case " $c " in *" ${cfg} "*|*" ${cfg} *) matched=1 ;; esac;`)
+  // With the host's `openocd` configured, a process is this debugger's when it runs that binary (or a process named
+  // `openocd`); without it, any `openocd`. That covers a manual instance of the same binary with another config (e.g.
+  // an isolated-port k3-sleep.cfg beside the configured k3.cfg) — a different program is never matched.
   return [
     `bin=${quote(argvFirst)}; name=${quote(name)};`,
     ...PROC_SCAN_HEAD,
     '  b=${a##*/};',
-    `  [ "$a" = "$bin" ] || [ "$b" = "$name" ] || [ "$b" = "openocd" ] || continue;`,
+    host.openocd ? `  [ "$a" = "$bin" ] || [ "$b" = "$name" ] || [ "$b" = "openocd" ] || continue;` : '  [ "$b" = "openocd" ] || continue;',
     anyConfig || !cfgBits.length ? `  printf '%s\\t%s\\t%s\\n' "$p" openocd "$c";` : `  matched=0; ${cfgBits.join(' ')} [ "$matched" = 1 ] && printf '%s\\t%s\\t%s\\n' "$p" openocd "$c";`,
     'done',
     'true',
   ].join('\n')
 }
 
-/** OpenOCD processes on the board host for this debugger's configs (or any with its binary when `anyConfig`). */
+/**
+ * OpenOCD processes on the board host: when `anyConfig` is false, only those running this host's configured `-f`
+ * configs; when true, any OpenOCD started with the configured binary (a manual instance on another config too).
+ */
 export async function scanOpenocdProcesses(host: HostSetting, configs: string[], anyConfig = false): Promise<KilledProcess[]> {
   const out = await sshRun(host, openocdScanScript(host, configs, anyConfig), 15_000).catch(() => '')
   return parseProcRows(out).map(row => ({ pid: row.pid, name: 'openocd', detail: row.detail }))

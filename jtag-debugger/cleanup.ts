@@ -46,10 +46,12 @@ const errText = (error: unknown) => (error instanceof Error ? error.message : St
 async function foreignOpenocd(host: HostSetting, listening: OccupiedPort[], configs: string[]): Promise<{ pids: number[], names: string[] }> {
   const pids = [...new Set(listening.flatMap(entry => entry.pids))]
   if (!pids.length) return { pids: [], names: [] }
-  const own = new Set((await scanOpenocdProcesses(host, configs)).map(item => item.pid))
+  // OpenOCDs running the host's configured command/config are ours to restart; any other OpenOCD on the port (a
+  // manual instance with a different cfg, e.g. k3-sleep.cfg on an isolated port) is left alone by reset.
+  const own = new Set((await scanOpenocdProcesses(host, openocdConfigFiles(host))).map(item => item.pid))
   const foreign = pids.filter(pid => !own.has(pid))
   const outside = listening.filter(entry => entry.pids.some(pid => foreign.includes(pid)))
-  return { pids: foreign, names: outside.map(entry => (`${entry.name ?? 'process'} pid ${entry.pids.join(',')} 占着 ${entry.port}`)) }
+  return { pids: foreign, names: [...new Set(outside.map(entry => (`${entry.name ?? 'process'} pid ${entry.pids.join(',')} 占着 ${entry.port}`)))] }
 }
 
 /**
@@ -114,13 +116,16 @@ export async function cleanupDebugger(host: HostSetting, options: CleanupOptions
   if (options.mode === 'detach' || resetWithOpenocd) {
     const portPids = [...new Set(listening.flatMap(entry => entry.pids))].filter(pid => !foreign.pids.includes(pid))
     let byConfig: KilledProcess[] = []
-    try { byConfig = await scanOpenocdProcesses(host, configs, configs.length === 0) } catch (error) { failures.push(`查 ${host.ssh} 上的 OpenOCD 进程失败：${errText(error)}`) }
+    // detach: any OpenOCD (by name/config/binary, also a manual instance on another config such as an isolated port).
+    // reset: only the host's own config (a different config on the port was put in `foreign` and is left alone).
+    const scanAll = options.mode === 'detach'
+    try { byConfig = await scanOpenocdProcesses(host, configs, scanAll) } catch (error) { failures.push(`查 ${host.ssh} 上的 OpenOCD 进程失败：${errText(error)}`) }
     const namedOnPort = new Set(listening.flatMap(entry => entry.pids.filter(() => entry.name?.includes('openocd') === true)))
     const candidates = [...new Set([...portPids, ...byConfig.map(proc => proc.pid)])]
       // A PID the port owner lists is only killed when we know it is OpenOCD: named by `ss`, or found by our `/proc`
-      // scan as an OpenOCD running this host's config (or any OpenOCD on a detach). An unknown listener is left alone
-      // and reported.
-      .filter(pid => byConfig.some(proc => proc.pid === pid) || namedOnPort.has(pid) || (options.mode === 'detach' && listening.some(entry => entry.pids.includes(pid) && entry.name === undefined)))
+      // scan as an OpenOCD with this host's binary (detach) or config (reset). An unknown listener is left alone and
+      // reported: never a guessed kill.
+      .filter(pid => byConfig.some(proc => proc.pid === pid) || namedOnPort.has(pid))
     const unknown = listening.filter(entry => entry.pids.length && !entry.pids.some(pid => candidates.includes(pid)) && !entry.pids.every(pid => foreign.pids.includes(pid)))
     for (const entry of unknown) failures.push(`端口 ${entry.port} 被未知进程占着（${entry.name ?? '?'} pid ${entry.pids.join(',')}），不杀它，请手工确认`)
     openocdPids = candidates

@@ -233,7 +233,6 @@ describe('detach releases the whole chain (fake ssh)', () => {
       await call(made, 'POST', '/api/jtag/attach', { debugger: 'k3-75', board: 'board-1', purpose: 't' })
       const done = await call(made, 'POST', '/api/jtag/detach', { debugger: 'k3-75' })
       const names = done.cleanup.killed.map((item: any) => `${item.name}:${item.pid}`).sort()
-      if (names.join(',') !== 'gdb:700,ssh relay:701') console.error('CALLS\n' + fake.calls() + '\nSTATE ' + JSON.stringify(fake.stateNow()))
       expect(names, fake.calls() + JSON.stringify(fake.stateNow())).toEqual(['gdb:700', 'ssh relay:701'])
       expect(fake.calls()).toContain('tmux -L boardlab-jtag kill-server')
       expect(fake.calls()).toContain('-O exit')
@@ -310,6 +309,27 @@ describe('reset and detach share the same rule, conservatively (fake ssh)', () =
       // The reset still fails (the fake host has no real TCL), but the old manual instance was killed by PID 5000.
       expect(fake.calls()).toContain('for p in 5000; do kill')
       expect(done.openocd).toBe(false)
+    } finally { fake.restore() }
+  })
+})
+
+describe('detach cleans a manual OpenOCD with another config on the host extraPorts too (fake ssh)', () => {
+  it('kills by PID an OpenOCD running k3-sleep.cfg on extraPorts even though the host config names k3.cfg', async () => {
+    const fake = host({
+      listeners: ['16664:675004:openocd', '3341:675004:openocd'],
+      procs: { 'root@board-host': [[675004, 'openocd', '/opt/jtag/openocd-fac47a2/bin/openocd -f /opt/jtag/run/k3-sleep.cfg']] },
+    })
+    try {
+      const made = new BoardLab({ db: openDatabase(join(dir(), 'detach-extra-cfg.sqlite')), stateDir: dir(), now: () => Date.parse('2026-12-03T10:00:00Z') })
+      made.boards.add('user:dana', { name: 'board-1', slot: 1 } as never)
+      made.use(jtagDebugger({ hosts: [{ ...HOST, ssh: 'root@board-host', shellOn: 'root@board-host', extraPorts: ['127.0.0.1:16664', '127.0.0.1:3341'] }], timings: { stopTimeoutMs: 40, pollMs: 15 } } as never))
+      const url = new URL('/api/jtag/detach', 'http://boardd')
+      const found = made.api.match('POST', url.pathname)!
+      const done = await found.endpoint.handle({ query: url.searchParams, params: found.params, body: { debugger: 'k3-75' }, caller: { holder: 'user:dana', local: true } } as never) as any
+      expect(done.cleanup.ok).toBe(true)
+      expect(done.cleanup.killed.map((item: any) => item.pid)).toEqual([675004])
+      expect(fake.stateNow().listeners).toEqual([])
+      expect(fake.calls()).not.toContain('pkill')
     } finally { fake.restore() }
   })
 })
