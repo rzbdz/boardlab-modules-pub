@@ -117,7 +117,7 @@ OpenOCD 的 `-f` 配置和 `openocdLog` **不要放在 `/tmp`**：主机清理 `
 
 板子复位之后有两层麻烦：旧的 gdb 已经和目标断开，而 OpenOCD 自己也不再把目标认成可调试状态（它会一直停在 `not examined`）。「重开调试」（`boardlab jtag reset <debugger>`）不是“把进程重启一下”就报成功，而是**每一步都验证**：
 
-0. **暂停 TCL 轮询**：reset 期间该主机的周期快照暂停，只返回 `tclPaused` 的上次状态，不往 OpenOCD 发 `targets`/`reg`（避免在 OpenOCD 启动/未 examine 时把它搅坏，或触发 `riscv_reg_get` 断言）。有 gdb 会话开着时，周期快照也只读 `targets`，不发 `halt`/`reg`/`resume`。
+0. **暂停 TCL 轮询**：reset 期间该主机的周期快照暂停，只返回 `tclPaused` 的上次状态，不往 OpenOCD 发 `targets`/`reg`（避免在 OpenOCD 启动/未 examine 时把它搅坏，或触发 `riscv_reg_get` 断言）。有 gdb 会话（屏幕或 tmux 会话里的 gdb）开着时，周期/后台快照也只读 `targets`，不发 `halt`/`reg`/`resume`。
 1. **停旧 gdb/tmux**：结束那个 debugger 的 tmux 会话并 `tmux -L boardlab-jtag kill-server`，清理残留 gdb 进程（`/proc` 按 argv[0]+GDB 端口找 PID，不用会匹配调用者的 `pkill -f`），并确认 GDB 端口上没有 client（有就再清；仍不行报 `gdb-client`）。
 2. **停旧 OpenOCD**：从 TCL/GDB 端口找 owner PID（`ss -ltnp`，外加上次启动记下的 `.pid`），先 TERM，停不掉再 KILL；**确认端口确实释放**才算停掉；停不掉会明确报错而不是硬起新的。
 3. **启动 OpenOCD**：先检查 `-f` 配置存在（配了 `openocdConfig` 时先写到持久路径）；`nohup setsid` 脱离 ssh 会话后台启动，日志重定向到持久日志文件，并把自身 PID 写进 `<log>.pid`。
@@ -132,7 +132,7 @@ OpenOCD 的 `-f` 配置和 `openocdLog` **不要放在 `/tmp`**：主机清理 `
 - gdb 屏幕出现 `Remote communication error` / `Remote connection closed` / `Target disconnected` → 该 debugger 标 `lost`，直到看到新的 `Remote debugging using`。`boardlab jtag send` 的输出里出现 DM busy / `E0E` / `Failed to read memory` / `no more connections allowed` 同样标 `lost` 并带处理建议（不会自动重发该命令）。
 - OpenOCD 日志出现 `Examination failed` / `not examined` / `Could not read dtmcontrol` / `Polling failed, trying to reexamine` / `abstractcs` busy / `dmstatus=0x0` / `dtmcs` / `LIBUSB_ERROR_NO_DEVICE` / `E0E`，或 TCL 的 `targets` 全部是 `unknown` 等不可用状态 → 快照 `examined: false`，`/api/jtag/debuggers` 也把 gdb 标 `lost` 并附上 OpenOCD 的原因（`lostReason`）、错误分类（`diagnosis`）和处理建议（`advice`，通信类错误为「请断电重上电…」）；之后日志出现 `Examination succeed` 会清除。
 - 快照不再向未 examine 的目标发 `halt` / `reg`（只对 halted/running/debug 目标读寄存器），避免 `not examined` 刷屏和 `riscv_reg_get` 断言。
-- 调试会话占用期间（有 gdb 屏打开）：周期快照只读目标表、不发 `halt`/`reg`/`resume`；`jtag reset` 重启 OpenOCD 的整个临界期暂停该主机的 TCL 轮询（页面/接口看到 `tclPaused`）。如果不想让 boardd 的任何快照碰到你的调试，可以给 hosts 再配一个隔离端口的调试器项（例如 TCL `127.0.0.1:16664`、GDB `127.0.0.1:3341`，OpenOCD 第二个实例用这些端口），在调试会话里用它。
+- 调试会话占用期间（有 gdb 屏打开，或在 shell 主机上存在该调试器的 gdb tmux 会话——attach / `jtag reset` / `jtag send` 都会建会话，即使没有页面打开 Shell 标签）：周期/后台快照只读目标表、不发 `halt`/`reg`/`resume`；`jtag reset` 重启 OpenOCD 的整个临界期暂停该主机的 TCL 轮询（页面/接口看到 `tclPaused`）。显式 `GET /api/jtag/snapshot` / `boardlab jtag regs` 在没有页面屏时仍会读寄存器（调试中要看当前寄存器）；不想让任何快照碰到你的调试，可以给 hosts 再配一个隔离端口的调试器项（例如 TCL `127.0.0.1:16664`、GDB `127.0.0.1:3341`，OpenOCD 第二个实例用这些端口），在调试会话里用它。
 - 快照接口（`/api/jtag/snapshot`）和状态 watch 每次都走 TCL，不返回旧缓存；`/api/jtag/debuggers` 在异常时也会重读而不是拿缓存里的 `running`。
 - 页面上：`lost` / 未通过 examination 时标题栏和调试器卡片的主按钮变为「已断开 · 重开」/「目标未识别 · 重开」，并显示原因；gdb 停在 lost（含自动重连次数用完）时「重开调试」会把旧 gdb 彻底 kill 后重建（不会复用卡死的会话），清除停止状态后等待中的 Shell 会自动接上新屏幕。
 
