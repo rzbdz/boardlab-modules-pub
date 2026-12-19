@@ -18,10 +18,11 @@ import { describe, expect, it, afterEach } from 'vitest'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import { module as jtagDebugger, cleanupReportLine, parseEstablished, parseListening } from './index.ts'
-import { parseProcRows } from './procs.ts'
+import { parseProcRows, openocdScanScript, gdbScanScript } from './procs.ts'
 
 const dirs: string[] = []
 function dir(): string {
@@ -158,6 +159,58 @@ describe('cleanup helpers: pure parsing', () => {
       .toContain('openocd pid 9、gdb pid 10')
     expect(cleanupReportLine({ killed: [], stopped: [], occupied: [{ port: '3341', pids: [9], name: 'openocd' }], clients: 0, failures: ['端口仍被占用：3341（openocd pid 9）'], openocd: true, ok: false }))
       .toContain('未清干净')
+  })
+
+  it('generates scan scripts that a real sh parses (balanced quotes, no syntax error)', () => {
+    // The fake ssh in these tests parsed the command in JS and never ran it through `sh`; an unbalanced quote in the
+    // generated `case` pattern made the whole scan fail with "Unterminated quoted string", so it returned empty and
+    // every running OpenOCD looked foreign to `reset` (reported as 配置不符). `sh -n` is the check the fake ssh lacked.
+    const scripts = [
+      openocdScanScript(HOST as never, ['/opt/jtag/run/k3.cfg']),
+      openocdScanScript(HOST as never, ['/opt/jtag/run/k3.cfg', '/opt/jtag/run/other config.cfg'], true),
+      openocdScanScript({ ...HOST, openocd: undefined } as never, ['/opt/jtag/run/k3.cfg']),
+      gdbScanScript(HOST as never),
+    ]
+    for (const script of scripts) {
+      const checked = spawnSync('/bin/sh', ['-n'], { input: script, encoding: 'utf8' })
+      expect(checked.stderr, script).toBe('')
+      expect(checked.status, script).toBe(0)
+    }
+    // And the config match is one balanced pattern per config, not an unbalanced alternative.
+    expect(openocdScanScript(HOST as never, ['/opt/jtag/run/k3.cfg'])).toContain('case " $c " in *" /opt/jtag/run/k3.cfg "*)')
+  })
+
+  it('the OpenOCD scan run by sh finds a process by its -f config and skips another config (live /proc)', () => {
+    // A real child whose argv[0] basename is `openocd` and whose argv names the config: the script is executed by sh
+    // against the real /proc, exactly as it is sent over ssh. Skipped where bash's `exec -a` is unavailable.
+    const cfg = join(dir(), 'k3.cfg')
+    const other = join(dir(), 'k3-sleep.cfg')
+    writeFileSync(cfg, '')
+    writeFileSync(other, '')
+    const argv0 = join(dir(), 'openocd')
+    const spawnOne = (config: string) => spawn('/bin/bash', ['-c', `exec -a ${argv0} ${JSON.stringify(process.execPath)} -e "setTimeout(()=>{},20000)" -- -f ${config} zzz`], { stdio: 'ignore', detached: true })
+    const matched = spawnOne(cfg)
+    const unmatched = spawnOne(other)
+    matched.unref(); unmatched.unref()
+    try {
+      // Give the children a moment to appear in /proc with their argv.
+      const poll = () => {
+        for (let i = 0; i < 40; i++) {
+          const out = spawnSync('/bin/sh', ['-c', openocdScanScript(HOST as never, [cfg])], { encoding: 'utf8' }).stdout
+          if (out.includes(String(matched.pid))) return out
+          spawnSync(process.execPath, ['-e', 'setTimeout(()=>{},50)'])
+        }
+        return ''
+      }
+      const out = poll()
+      expect(out).toContain(`${matched.pid}\topenocd\t`)
+      expect(out).not.toContain(`${unmatched.pid}\topenocd\t`)
+      expect(parseProcRows(out).some(row => row.pid === matched.pid)).toBe(true)
+    } finally {
+      for (const child of [matched, unmatched]) {
+        if (child.pid) { try { process.kill(child.pid, 'SIGKILL') } catch { /* gone */ } }
+      }
+    }
   })
 })
 
