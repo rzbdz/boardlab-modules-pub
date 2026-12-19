@@ -9,8 +9,8 @@
  */
 import { call, custom, text, type ModuleUi, type PageState, type Values, type ViewContext, type View } from 'boardlab/ui'
 
-interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'starting' | 'idle' }
-interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, probe?: 'gone' | null, probeReason?: string | null, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
+interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'starting' | 'idle', lostReason?: string }
+interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, probe?: 'gone' | null, probeReason?: string | null, examined?: boolean, unavailable?: number, hint?: string | null, lostReason?: string | null, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
 
 let debuggers: Debugger[] = []
 let snapshots: Snapshot[] = []
@@ -104,10 +104,15 @@ function manager(boards: string[], here: string | undefined): any[] {  const bod
     // with the button that brings it back, rather than as a board whose harts are all broken.
     const offline = snap?.probe === 'gone'
     const lost = attached && item.gdb === 'lost'
+    // OpenOCD could not examine the target (board reset, examination failed, dtmcontrol unreadable): the debugger is
+    // lost and needs a verified `重开调试`, even if the old gdb screen is still on screen.
+    const unexamined = snap?.examined === false
+    const lostText = item.lostReason || snap?.lostReason || 'Remote communication error / Target disconnected'.trim()
     body.push({
       kind: 'group', title: item.title || item.id,
       body: [
         ...(offline ? [text(`检测到调试器已掉线：${item.ssh} 上的 OpenOCD 还在，但 JTAG 目标全部是 tap-disabled（${snap?.probeReason ?? 'probe gone'}）——探针被拔下或断电了。插回去后点「重开调试」。`, 'warn')] : []),
+        ...(!offline && unexamined ? [text(`目标没有通过 examination（${snap?.lostReason || item.lostReason || 'not examined / Examination failed'}）：板子可能刚复位或还没上电。点「重开调试」会重启 OpenOCD 并轮询 examination，直到目标真的被识别、gdb 连上为止。`, 'warn')] : []),
         {
           kind: 'facts', items: [
             { label: '主机', value: { code: item.ssh } },
@@ -115,8 +120,9 @@ function manager(boards: string[], here: string | undefined): any[] {  const bod
             { label: '接线', value: attached ? { strong: `已接在 ${attached}` } : { muted: '未接' } },
             ...(attached ? [{ label: '标记者', value: { code: item.holder || '—' } }] : []),
             ...(offline ? [{ label: '调试器', value: { warn: '已掉线（tap-disabled）：检查 JTAG 线，然后点「重开调试」' } }] : []),
+            ...(!offline && unexamined ? [{ label: '目标', value: { warn: `未通过 examination：${snap?.lostReason || item.lostReason || 'not examined'}（点「重开调试」）` } }] : []),
             // gdb lost its target (the board was reset, OpenOCD restarted): a button, not a hidden recovery.
-            ...(lost ? [{ label: 'gdb', value: { warn: '已断开（目标没了）：点「重开 gdb」' } }] : []),
+            ...(lost && !unexamined ? [{ label: 'gdb', value: { warn: `已断开（${lostText}）：点「重开调试」` } }] : []),
           ],
         },
         // The state tab's material lives here too, so the window is useful before attaching. A K3 has sixteen harts, so
@@ -133,6 +139,9 @@ function manager(boards: string[], here: string | undefined): any[] {  const bod
               .map(target => ({ key: target.name, cells: { t: target.name, s: target.state }, tone: target.state === 'halted' ? 'warn' : 'neutral' })),
           }],
         }] : []),
+        // Most harts were not examined (a K3 that only brings one core online): a 1x1 host is the fix, said where the
+        // target list is read rather than left for someone to guess from fifteen `unavailable` rows.
+        ...(snap?.hint ? [text(snap.hint, 'warn')] : []),
         // OpenOCD's own log: the errors a page needs to explain "tap-disabled", "scan chain all ones" are only in it.
         // Collapsed, so the window stays readable; it is read only while it is open.
         ...(attached ? [{ kind: 'details', summary: 'OpenOCD 日志（开着的调试器自己打印的）', load: async () => [logView(item.id)] }] : []),
@@ -143,7 +152,12 @@ function manager(boards: string[], here: string | undefined): any[] {  const bod
                   kind: 'action', id: `restart-${item.id}`, label: '重开调试', intent: 'neutral',
                   confirm: { title: '重开调试？', body: '板子复位后，旧的 gdb 连不上、OpenOCD 也不再认目标：配置了启动命令时先停掉 OpenOCD 重新起，再开一个新的 gdb；没配置就只重开 gdb。', action: '重开' },
                   extra: { panel: 'jtag-debugger.panel', veil: '正在重开调试（OpenOCD 与 gdb）…' },
-                  run: async () => { const done = await call<{ note?: string }>('POST', 'api/jtag/shell/reset', { debugger: item.id }); refresh(); return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },
+                  run: async () => {
+                    const done = await call<{ ok: boolean, openocd?: boolean, gdb?: boolean, note?: string, logTail?: string }>('POST', 'api/jtag/shell/reset', { debugger: item.id })
+                    refresh()
+                    if (!done.ok) throw new Error(`${done.note || '重开失败'}${done.logTail ? `\nOpenOCD 日志尾部：\n${done.logTail.split('\n').slice(-6).join('\n')}` : ''}`)
+                    return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）：目标已通过 examination，gdb 已连上' }
+                  },
                 },
                 {
                   kind: 'action', id: `detach-${item.id}`, label: '拔下', intent: 'danger',
@@ -196,13 +210,19 @@ export const ui: ModuleUi = {
     // Whether this board's debugger lost its probe or its gdb: the title bar then leads with 「重开调试」, the one action
     // that brings it back — a person whose probe was unplugged should not have to hunt for it in the manager.
     const offline = attached ? snapOf(attached.id)?.probe === 'gone' : false
-    const broken = attached && (offline || attached.gdb === 'lost')
+    const unexamined = attached ? snapOf(attached.id)?.examined === false : false
+    const broken = attached && (offline || unexamined || attached.gdb === 'lost')
     const toolbar = attached ? [{
       kind: 'actions', actions: [{
-        kind: 'action', id: 'restart-bar', label: offline ? '调试器掉线 · 重开' : attached.gdb === 'lost' ? '已断开 · 重开' : '重开调试', intent: broken ? 'primary' : 'neutral',
-        confirm: { title: '重开调试？', body: '板子复位后，旧的 gdb 连不上、OpenOCD 也不再认目标：会先停掉 OpenOCD 重新起（配置了启动命令时），再开一个新的 gdb。', action: '重开' },
+        kind: 'action', id: 'restart-bar', label: offline ? '调试器掉线 · 重开' : unexamined ? '目标未识别 · 重开' : attached.gdb === 'lost' ? '已断开 · 重开' : '重开调试', intent: broken ? 'primary' : 'neutral',
+        confirm: { title: '重开调试？', body: '板子复位后，旧的 gdb 连不上、OpenOCD 也不再认目标：会先停掉 OpenOCD 重新起（配置了启动命令时），等目标真正通过 examination、新的 gdb 真正连上才算重开成功。', action: '重开' },
         extra: { panel: 'jtag-debugger.panel', veil: '正在重开调试（OpenOCD 与 gdb）…' },
-        run: async () => { const done = await call<{ note?: string }>('POST', 'api/jtag/shell/reset', { debugger: attached.id }); refresh(); return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）' } },
+        run: async () => {
+          const done = await call<{ ok: boolean, openocd?: boolean, gdb?: boolean, note?: string, logTail?: string }>('POST', 'api/jtag/shell/reset', { debugger: attached.id })
+          refresh()
+          if (!done.ok) throw new Error(`${done.note || '重开失败'}${done.logTail ? `\nOpenOCD 日志尾部：\n${done.logTail.split('\n').slice(-6).join('\n')}` : ''}`)
+          return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）：目标已通过 examination，gdb 已连上' }
+        },
       }],
     }] : []
     return [{

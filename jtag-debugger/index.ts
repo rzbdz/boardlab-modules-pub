@@ -18,53 +18,25 @@ import { StringDecoder } from 'node:string_decoder'
 import { join } from 'node:path'
 import { BoardError, EventStream, isHuman, type Module } from 'boardlab'
 import {
-  LEGACY, SESSION, SSH, TMUX_DIR, quote, replyOf, sendKeys, shellCommand, shellHost, shellRun, snapshot, sshRun,
-  stripAnsi, useControl, type Shell, type Snapshot,
+  LEGACY, SESSION, SSH, TMUX_DIR, quote, readSnapshotOf, replyOf, sendKeys, shellCommand, shellHost, shellRun,
+  sshRun, stripAnsi, useControl, type Shell, type Snapshot,
 } from './shell.ts'
+import {
+  bringupOpenocd, gdbLostInOutput, killLeftoverGdb, logVerdict, openocdLogPath, openocdLogTail, waitForGdb,
+  type BringupResult, type BringupTimings,
+} from './openocd.ts'
+import { readHosts, readTimings, type HostSetting, type JtagSettings } from './settings.ts'
 
 export { parseTargets, sendKeys, shellCommand, shellHost, shellRun, sshRun, tcl, useControl, DEFAULT_TIMEOUT } from './shell.ts'
 export type { Snapshot } from './shell.ts'
-
-/** One host's OpenOCD, as the settings name it. */
-export interface HostSetting {
-  /** What the page calls it (`k3-75`); also the debugger's id, unique across the settings. */
-  id: string
-  /** `user@host` for `ssh`. */
-  ssh: string
-  /** A name the page shows (`板卡主机上的 J-Link`). */
-  title?: string
-  /** The OpenOCD TCL port on that machine (`127.0.0.1:16663`), for the state snapshot. */
-  tcl: string
-  /** The OpenOCD GDB port on that machine (`127.0.0.1:3340`), where the shell's gdb attaches. */
-  gdb: string
-  /**
-   * Where the gdb shell runs, when it is not on the board host: `user@host` with the kernel's symbols and source (a
-   * build server). Its gdb reaches the probe's GDB server over a remote pipe (`ssh -W`, see `relay`), so no
-   * port is opened anywhere. Unset: the shell runs on the board host, beside OpenOCD.
-   */
-  shellOn?: string
-  /** The gdb binary on the shell's machine (`gdb-multiarch`; `gdb` on a build server whose gdb speaks RISC-V). */
-  gdbBin?: string
-  /**
-   * The command gdb pipes the probe's RSP through on the shell's machine, `{port}` standing for the GDB port
-   * (`ssh -o BatchMode=yes -W 127.0.0.1:{port} root@board-host`). Unset: `ssh -o BatchMode=yes -W 127.0.0.1:{port} <ssh>`,
-   * which needs nothing installed on the board host.
-   */
-  relay?: string
-  /** The target to select when the shell starts (`k3.x100.0`); the hwthread composite when unset. */
-  target?: string
-  /** The architecture gdb is told (`riscv:rv64` when unset). */
-  arch?: string
-  /**
-   * How to start OpenOCD on the board host, e.g. `/opt/jtag/openocd -f /tmp/k3.cfg`. Set, and `重开 gdb` also restarts
-   * OpenOCD — a board that was reset leaves the running OpenOCD unexamined for good, and only a fresh process recovers.
-   */
-  openocd?: string
-  /** Where OpenOCD's own log goes on the board host (default `/tmp/boardlab-openocd.log`). */
-  openocdLog?: string
-}
-
-export interface JtagSettings { hosts: HostSetting[], timeoutMs?: number }
+export {
+  DEFAULT_OPENOCD_LOG, DEFAULT_BRINGUP, bringupOpenocd, configFilesOf, coresSets, gdbConnected, killLeftoverGdb,
+  logVerdict, missingOpenocdConfigs, openocdArgv, openocdCommand, openocdConfigFiles, openocdLogPath, openocdLogTail,
+  openocdPorts, openocdSetsOf, shellWords, stopOpenocd, summarizeLog, waitForGdb,
+} from './openocd.ts'
+export type { BringupTimings } from './openocd.ts'
+export type { HostSetting, JtagSettings, JtagTimings } from './settings.ts'
+export { addressOk } from './settings.ts'
 
 /** Where a debugger stands: being carried around, or strapped to a board. */
 export interface Attachment {
@@ -75,13 +47,6 @@ export interface Attachment {
   since: string
 }
 
-/** `host:port`, with a bracketed IPv6 address allowed: what a TCL or GDB port has to look like. */
-export const addressOk = (value: string) => {
-  const found = /^(?:\[[0-9A-Fa-f:.]+\]|[^\s:[\]]+):(\d{1,5})$/.exec(value)
-  const port = found ? Number(found[1]) : 0
-  return !!found && port > 0 && port < 65536
-}
-
 export function module(settings: JtagSettings = { hosts: [] }): Module {
   return {
     id: 'jtag-debugger',
@@ -90,6 +55,11 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
     tags: ['debug', 'jtag'],
     setup(lab, ctx) {
       const hosts = readHosts(settings, ctx.config, ctx.log)
+      /** The bring-up timings: the module settings' `timings` (a test shrinks them) over the defaults. */
+      const configRecord = (ctx.config ?? {}) as Record<string, unknown>
+      const timings = readTimings(settings, configRecord)
+      /** Per-host overrides of the timings: a test host is faster (or fails sooner) than the bench's board. */
+      const timingsOf = (host: HostSetting): BringupTimings => ({ ...timings, ...(host.timings ?? {}) })
       // One ssh connection per machine, reused: the page polls every few seconds and each draw runs several commands.
       useControl(ctx.stateDir ? join(ctx.stateDir, 'jtag-ssh') : '')
       const find = (id: string) => {
@@ -108,11 +78,17 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       const SNAP_TTL = 2500
       const reading = new Set<string>()
       const generation = new Map<string, number>()
+      /**
+       * A snapshot plus what OpenOCD's log last said about examination when TCL could not name a healthy target: the
+       * log is the only place `Examination failed` / `not examined` appears; the `targets` table alone may still carry
+       * a stale `running` for a hart whose examination has since failed.
+       */
+      const readSnapshot = (host: HostSetting): Promise<Snapshot> => readSnapshotOf(host)
       const requery = (host: HostSetting) => {
         if (reading.has(host.id)) return
         const seen = generation.get(host.id) ?? 0
         reading.add(host.id)
-        snapshot(host)
+        readSnapshot(host)
           .then(snap => { if ((generation.get(host.id) ?? 0) === seen) cache.set(host.id, { at: Date.now(), snap }) })
           .catch(() => {})
           .finally(() => reading.delete(host.id))
@@ -120,7 +96,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       const snapshots = async (list: HostSetting[], force = false): Promise<Snapshot[]> => Promise.all(list.map(async host => {
         if (force) {
           generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
-          const snap = await snapshot(host)
+          const snap = await readSnapshot(host)
           cache.set(host.id, { at: Date.now(), snap })
           return snap
         }
@@ -160,6 +136,45 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       const timers = new Set<NodeJS.Timeout>()
       /** A restart in flight for a debugger: a page that lost its screen waits for it instead of taking the old one. */
       const restarts = new Map<string, Promise<unknown>>()
+      /**
+       * One shell per debugger while a start is in flight: two pages opening the screen at once (or a page opening
+       * while `command` starts the session) must not race two ssh attaches on the same tmux session.
+       */
+      const picking = new Map<string, Promise<Shell>>()
+      const pick = async (host: HostSetting, rows: number, cols: number): Promise<Shell> => {
+        const known = shells.get(host.id)
+        if (known && known.child.exitCode === null) return known
+        const flight = picking.get(host.id)
+        if (flight) return flight
+        const run = Promise.resolve().then(() => shell(host, rows, cols)).finally(() => picking.delete(host.id))
+        picking.set(host.id, run)
+        return run
+      }
+      /**
+       * Watch a host's OpenOCD log file for new text, polling it (no ssh held open). Returns a stop function. Used
+       * where the gdb screen cannot say what happened (a `lost` session whose target was unexamined, a snapshot that
+       * should not answer from a cache an examination failure has invalidated).
+       */
+      const watchLog = (host: HostSetting, onText: (text: string) => void) => {
+        let seen = -1
+        let stopped = false
+        let timer: NodeJS.Timeout | undefined
+        const poll = async () => {
+          if (stopped) return
+          try {
+            if (seen < 0) {
+              seen = (await logTail(host, 0)).size
+            } else {
+              const next = await logTail(host, seen)
+              if (next.reset) { seen = next.size; if (next.text) onText(next.text) }
+              else { seen = next.size; if (next.text) onText(next.text) }
+            }
+          } catch { /* the next tick tries again */ }
+          if (!stopped) timer = setTimeout(poll, 1500)
+        }
+        void poll()
+        return () => { stopped = true; if (timer) clearTimeout(timer) }
+      }
       const sessionAlive = async (host: HostSetting) => {
         try { await shellRun(host, `tmux -L ${TMUX_DIR} has-session -t ${SESSION(host)} 2>/dev/null`); return true } catch { return false }
       }
@@ -172,44 +187,6 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         await killSessions(host)
         await shellRun(host, `tmux -L ${TMUX_DIR} new-session -d -s ${SESSION(host)} -x 200 -y 50 ${quote(shellCommand(host))}; tmux -L ${TMUX_DIR} set-option -t ${SESSION(host)} status off`)
       }
-      /**
-       * Restart OpenOCD on the board host: the process listening on the debugger's TCL port is stopped by its PID
-       * (never by a command-line pattern, which would also match the caller), then the configured command starts a new
-       * one, and we wait for the TCL port to answer. Truthfully: a port the old process still holds, or a start that did
-       * not listen, is reported as not restarted instead of being called success.
-       */
-      const restartOpenocd = async (host: HostSetting) => {
-        if (!host.openocd) return { restarted: false, why: '没有配置 OpenOCD 的启动命令（hosts[].openocd），只重开了 gdb' }
-        const port = host.tcl.slice(host.tcl.lastIndexOf(':') + 1)
-        const log = host.openocdLog ?? '/tmp/boardlab-openocd.log'
-        const listening = async () => (await sshRun(host, `if ss -ltn 2>/dev/null | grep -q ':${port} '; then echo yes; else echo no; fi`, 8000).catch(() => 'no')).trim() === 'yes'
-        const pids = (await sshRun(host, `ss -ltnp 2>/dev/null | grep -o ':${port} .*' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u`).catch(() => ''))
-          .split(/\s+/).filter(pid => /^\d+$/.test(pid))
-        if (pids.length) await sshRun(host, `for p in ${pids.join(' ')}; do kill "$p" 2>/dev/null || true; done`).catch(() => {})
-        const stopped = Date.now()
-        while (await listening()) {
-          if (Date.now() - stopped > 5000) {
-            return { restarted: false, why: `老的 OpenOCD 还占着 ${port} 端口，停不掉（${pids.length ? `pid ${pids.join(', ')}` : '看不到进程 PID'}）：先手动停掉它再试（看 ${log}）` }
-          }
-          await new Promise(resolve => setTimeout(resolve, 500))
-        }
-        try { await sshRun(host, `nohup ${host.openocd} > ${quote(log)} 2>&1 &`) }
-        catch (error) { return { restarted: false, why: `OpenOCD 没有起来：${(error as Error).message}（看 ${log}）` } }
-        // Starting OpenOCD examines the whole tap chain, which takes seconds. A process that dies while starting (a probe
-        // that is not there, a config error) is said so, with the tail of its own log, instead of being waited out.
-        const deadline = Date.now() + 40_000
-        while (Date.now() < deadline) {
-          await new Promise(resolve => setTimeout(resolve, 1000))
-          if (await listening()) return { restarted: true, why: '' }
-          const alive = (await sshRun(host, `ss -ltnp 2>/dev/null | grep -q ':${port} ' && echo yes; pgrep -f ${quote(host.openocd)} >/dev/null && echo run`, 8000).catch(() => '')).trim()
-          if (!alive.includes('run')) {
-            const tail = (await sshRun(host, `tail -n 12 ${quote(log)} 2>/dev/null || true`, 8000).catch(() => '')).trim()
-            return { restarted: false, why: `OpenOCD 起来后立刻退出了：${tail.split('\n').slice(-3).join(' / ') || '日志里没有原因'}（看 ${log}）` }
-          }
-        }
-        return { restarted: false, why: `OpenOCD 起了，但 ${port} 端口 40 秒内没有开始监听（看 ${log}）` }
-      }
-
       /**
        * The session, started if the host lost it (reboot, a tmux server that went away). Idempotent and serialized per
        * host: two debuggers are two machines and must not wait on each other's ssh. A restart in flight is waited for,
@@ -225,6 +202,20 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         const run = startShell(host).finally(() => starting.delete(host.id))
         starting.set(host.id, run)
         return run
+      }
+      /**
+       * Give a host's gdb a fresh session and wait until it has really connected (`Remote debugging using` and a
+       * prompt): a session that is merely started is not a debugger. Returns what the session said when it did not
+       * connect within the timeout.
+       */
+      const startConnected = async (host: HostSetting) => {
+        await killLeftoverGdb(host)
+        await startShell(host)
+        const waited = await waitForGdb(host, timingsOf(host))
+        if (waited.ok) return { ok: true as const, session: true, note: '' }
+        // A screen that is up but failed to attach is still a session a page can look at (and see the reason in).
+        const alive = await sessionAlive(host).catch(() => false)
+        return { ok: false as const, session: alive, note: waited.note }
       }
       /**
        * A page's size, as tmux's: the session's window is this size, so gdb wraps and draws for the page that is open.
@@ -275,7 +266,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         child.stdout!.on('end', () => { if (process.env.JTAG_DEBUG) process.stderr.write(`[jtag ${host.id}] stdout ended, exit=${child.exitCode}\n`) })
         child.stderr!.on('data', data => { if (process.env.JTAG_DEBUG) process.stderr.write(`[jtag ${host.id}] stderr: ${data.toString()}`) })
         child.on('exit', code => {
-          clearTimeout(alive); timers.delete(alive)
+          clearTimeout(alive); timers.delete(alive); made.stopLog?.()
           if (shells.get(host.id) === made) shells.delete(host.id)
           // What was watching this screen hears it ended: a page whose shell was killed from under it (a reset, a host
           // reboot) is taken to a new screen, rather than left on the old one's last frame with a dead input. Not when
@@ -300,10 +291,17 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         // marked `lost` and the page offers 「重开 gdb」. A marker back to `live` on any gdb prompt.
         child.stdout!.on('data', (data: Buffer) => {
           const text = stripAnsi(data.toString('utf8'))
-          if (/Remote communication error|Remote connection closed|Target disconnected/i.test(text)) made.lost = true
+          if (gdbLostInOutput(text)) made.lost = true
           // Only a re-established connection clears it: a prompt after a failed read is still a dead target.
           else if (/Remote debugging using|Reading symbols from/i.test(text)) made.lost = false
         })
+        // OpenOCD's own log is watched too while a session is up: examination failed / not examined is the target gone,
+        // which the gdb screen may not say until the next command. Only gdb's own `Remote debugging using` clears it
+        // (a log `Examination succeed` alone does not mean the gdb's RSP connection survived).
+        made.stopLog = host.openocd ? watchLog(host, text => {
+          const verdict = logVerdict(text)
+          if (verdict.lost) { made.lost = true; made.lostReason = verdict.lost }
+        }) : undefined
         return made
       }
       const type = (host: HostSetting, data: string) => {
@@ -356,9 +354,9 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
        * pty or tmux is involved. A page gets the tail it has not seen yet, then polls the file's growth; a restart of
        * OpenOCD (a shorter file, or one starting over) replays it from the top.
        */
-      const logFile = (host: HostSetting) => host.openocdLog ?? '/tmp/boardlab-openocd.log'
+      const logFile = (host: HostSetting) => host.openocdLog || openocdLogPath(host)
       const logTail = async (host: HostSetting, last: number) => {
-        const file = quote(logFile(host))
+        const file = openocdLogPath(host).startsWith('~/') ? `"$HOME"/${quote(openocdLogPath(host).slice(2))}` : quote(openocdLogPath(host))
         const size = Number((await sshRun(host, `stat -c %s ${file} 2>/dev/null || echo 0`, 8000).catch(() => '0')).trim()) || 0
         // Started over (a restart truncates it): read from the beginning again, and say so rather than dropping the gap.
         const from = size < last ? 0 : last
@@ -408,11 +406,17 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         {
           method: 'GET', path: '/api/jtag/debuggers',
           about: '调试器（一台主机上的 OpenOCD）：接在哪块板、谁标的、有没有在跑的 gdb，以及各自的目标与寄存器',
-          handle: async () => ({
+          handle: async () => {
+            const list = await snapshots(hosts)
+            return {
             debuggers: await Promise.all(hosts.map(async host => {
               const attachment = attachmentOf(host.id)
               const running = attachment ? shells.get(host.id) : undefined
               const usable = attachment ? await sessionAlive(host) : false
+              const snap = list.find(item => item.host === host.id)
+              // A target OpenOCD could not examine (board reset, examination failed): the debugger is lost even if
+              // its gdb screen is still up, and the reason OpenOCD said is handed along to the page.
+              const lostReason = running?.lost && running.lostReason ? running.lostReason : snap?.examined === false ? snap.lostReason ?? '目标 Examination failed / 未识别' : undefined
               return {
                 id: host.id, title: host.title ?? host.id, ssh: host.ssh, shellOn: shellHost(host),
                 state: attachment ? 'attached' : 'idle',
@@ -420,16 +424,20 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
                 shell: usable,
                 // `live` is a gdb screen that is really there: an attached debugger whose shell nobody opened yet is
                 // `starting`, not `live`, so the page does not offer `重开` for a session that is only not started.
-                gdb: !attachment ? 'idle' : running?.lost ? 'lost' : running && usable ? 'live' : 'starting',
+                gdb: !attachment ? 'idle' : running?.lost || snap?.examined === false ? 'lost' : running && usable ? 'live' : 'starting',
+                ...(lostReason ? { lostReason } : {}),
               }
             })),
-            snapshots: await snapshots(hosts),
-          }),
+            snapshots: list,
+            }
+          },
         },
         {
           method: 'GET', path: '/api/jtag/snapshot',
           about: '一台主机的目标与寄存器（?debugger=）',
-          handle: ({ query }) => snapshot(find(String(query.get('debugger') ?? ''))),
+          // Always asked of TCL, never the cache: a caller that asks for the snapshot wants the state now (the page
+          // polls `/debuggers`, which is cached; a `lost` answer must not be papered over with a cached `running`).
+          handle: ({ query }) => readSnapshot(find(String(query.get('debugger') ?? ''))),
         },
         {
           method: 'POST', path: '/api/jtag/attach',
@@ -449,8 +457,8 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
             return new EventStream(async (emit, end) => {
               let last = ''
               while (!signal.aborted) {
-                const now = await snapshot(host).catch(error => ({ host: host.id, reachable: false, reason: (error as Error).message, targets: [], registers: [], at: new Date().toISOString() }))
-                const key = JSON.stringify({ t: now.targets, r: now.registers, e: 'reason' in now ? now.reason : null })
+                const now: Snapshot = await readSnapshot(host).catch(error => ({ host: host.id, reachable: false, reason: String((error as Error).message ?? error), targets: [], halts: 0, registers: [], at: new Date().toISOString() }))
+                const key = JSON.stringify({ t: now.targets, r: now.registers, e: 'reason' in now ? now.reason : null, l: now.lostReason ?? null, x: now.examined ?? null })
                 if (key !== last) {
                   last = key
                   const counts = new Map<string, number>()
@@ -458,7 +466,9 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
                   const summary = now.reachable
                     ? ('probe' in now && now.probe === 'gone'
                       ? `调试器已掉线：${now.targets.length} 个目标全部 tap-disabled（探针被拔下或断电了）`
-                      : now.targets.length
+                      : now.lostReason
+                        ? `目标未通过 examination：${now.lostReason}（板子复位后请点「重开调试」）`
+                        : now.targets.length
                         ? `目标 ${now.targets.length} 个（${[...counts].map(([state, n]) => `${state} ${n}`).join(' · ')}）${now.registers.length ? ' · ' + now.registers.map(r => `${r.label}=${r.value}`).join(' ') : ''}`
                         : '没有目标（板子还没进入可调试状态？）')
                     : `连不上：${'reason' in now ? now.reason : ''}`
@@ -541,7 +551,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
                     // Checked again after every await: the page may have gone while this was in flight, and a screen
                     // taken for it would then have no one to release it.
                     if (signal.aborted) return
-                    watch(shell(host, rows, cols))
+                    watch(await pick(host, rows, cols))
                     await replay()
                   } catch (error) {
                     if (signal.aborted) return
@@ -556,7 +566,8 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
               // viewer, and the ssh it opened must be let go (a listener added after an abort never runs).
               const stop = () => { clearInterval(ping); release() }
               signal.addEventListener('abort', stop, { once: true })
-              watch(shell(host, rows, cols))
+              watch(await pick(host, rows, cols))
+              if (signal.aborted) { stop(); return }
               emit('ready', { debugger: host.id, board: attached.board })
               await replay()
               if (signal.aborted) stop()
@@ -628,20 +639,61 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
           handle: async ({ body, caller }) => {
             const host = find(String(body.debugger ?? ''))
             const attachment = attachedTo(host)
+            // Concurrent resets of one debugger share one run: the page's click, a CLI `jtag reset` and a second click
+            // all wait for the same bring-up and get the same verified result.
+            const known = restarts.get(host.id)
+            if (known) return known
             const run = (async () => {
-              // The gdb holding OpenOCD's single RSP client goes first: a new session is a new gdb. Its pages hear
-              // it ended and are taken to the new screen (the restart below is what they wait for) rather than left
-              // on the old one. The tmux sessions go before OpenOCD is touched, so nothing in between can attach to a
-              // gdb whose target is already gone.
+              // 1. The old gdb goes first, completely: its tmux sessions on the shell host, any leftover gdb process
+              // holding this debugger's RSP port, and the screen boardd was attached to. Its pages hear it ended and
+              // are taken to the new screen (they wait for this restart) instead of keeping a dead gdb.
               const before = shells.get(host.id)
               shells.delete(host.id)
               before?.child.kill()
               await killSessions(host)
-              const openocd = await restartOpenocd(host).catch((error: Error) => ({ restarted: false, why: `OpenOCD 重启失败：${error.message}` }))
-              await startShell(host)
-              await snapshots([host], true).catch(() => {})
-              lab.kernel.record(caller.holder, attachment.board, 'jtag-reset', `${host.id} 重开（${openocd.restarted ? '含 OpenOCD' : '只 gdb'}）`, true, null)
-              return { ok: true, openocd: openocd.restarted, note: openocd.why }
+              await killLeftoverGdb(host)
+              // 2–3. OpenOCD: config checked, old process stopped by the PID owning its ports, new one started detached
+              // from this ssh into a persistent log, then examination verified (with retry/backoff and restarts).
+              const openocd = await bringupOpenocd(host, timingsOf(host))
+                .catch((error: Error): BringupResult => ({ ok: false, restarted: false, note: `OpenOCD 重启失败：${error.message}`, logTail: '' }))
+              if (!openocd.ok) {
+                // OpenOCD did not come up examined: no fresh gdb can reach it. Say why, with OpenOCD's log tail, and
+                // leave the debugger retryable (nothing marks it live). The snapshot is read as it is now, so the page
+                // shows the unexamined/lost state (not an old cached `running`).
+                generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
+                cache.delete(host.id)
+                const snap = await readSnapshot(host).catch(() => undefined)
+                if (snap) cache.set(host.id, { at: Date.now(), snap })
+                lab.kernel.record(caller.holder, attachment.board, 'jtag-reset', `${host.id} 重开失败：${openocd.note}`, false, null)
+                const done = {
+                  ok: false, openocd: false, gdb: false, stage: openocd.stage ?? 'examine', note: openocd.note,
+                  logTail: openocd.logTail ?? '', ...(snap ? { snapshot: snap } : {}),
+                }
+                return done
+              }
+              // 4–5. A fresh gdb, and only `live` once `target remote` really connected; if OpenOCD was not configured
+              // (restarted: false) the old gdb is still replaced, as before — `重开 gdb`.
+              const started = await startConnected(host).catch((error: Error) => ({ ok: false as const, session: false, note: `gdb 没有起来：${error.message}` }))
+              const gdb = started.ok
+              // 6. Snapshots of this host are cleared (not left to a TTL) and read afresh; only the real state is returned.
+              generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
+              cache.delete(host.id)
+              const snap = await readSnapshot(host).catch(() => undefined)
+              if (snap) cache.set(host.id, { at: Date.now(), snap })
+              const targetsOk = snap ? snap.examined !== false : false
+              const ok = gdb && targetsOk
+              const note = !gdb
+                ? started.note
+                : !targetsOk
+                  ? `OpenOCD 已重开、gdb 已起来，但目标仍未识别：${snap?.lostReason ?? 'examination 未通过'}`
+                  : ''
+              lab.kernel.record(caller.holder, attachment.board, 'jtag-reset', `${host.id} 重开（${openocd.restarted ? '含 OpenOCD' : '只 gdb'}）：${ok ? '已连上' : note}`, ok, null)
+              const done = {
+                ok, openocd: openocd.restarted, gdb,
+                note,
+                ...(snap ? { snapshot: snap } : {}),
+              }
+              return done
             })()
             restarts.set(host.id, run)
             try { return await run } finally { restarts.delete(host.id) }
@@ -691,47 +743,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
 /** Ctrl-C as the one key tmux turns into an interrupt. */
 const sendKeysForKey = (session: string) => sendKeys(session, '\x03')
 
-/** Settings may come from `boardd.json` or from the module's own defaults. */
-export function readHosts(settings: JtagSettings | undefined, config: Record<string, unknown>, warn: (line: string) => void = () => {}): HostSetting[] {
-  // The market loader calls a module's factory with no argument (`typeof exported === 'function' ? exported() : …`), so
-  // this may arrive undefined; the configuration is then the only source. Defaulting here keeps that ordinary path —
-  // a market installed and not yet configured — from failing setup and taking the page's instructions with it.
-  const raw = (Array.isArray(config.hosts) ? config.hosts : settings?.hosts ?? []) as Array<Record<string, unknown>>
-  // An entry without a name or an address cannot be reached or chosen: it is left out, and said so, rather than made
-  // into a debugger the page offers and every action on which fails with a puzzling ssh error.
-  const usable = raw.flatMap((item, index) => {
-    const at = index + 1
-    const missing = ['id', 'ssh'].filter(key => !String((item as Record<string, unknown> | null)?.[key] ?? '').trim())
-    if (missing.length) { warn(`jtag-debugger：第 ${at} 个 hosts 项没有 ${missing.join('、')}，跳过`); return [] }
-    return [{ item, at }]
-  })
-  // One id is one debugger: a second entry under the same id would never be listed, and both would answer to the same
-  // actions. Ports have to be `host:port` (a bracketed IPv6 address allowed) or nothing can connect to them.
-  const seen = new Set<string>()
-  const hosts: HostSetting[] = []
-  for (const { item, at } of usable) {
-    const id = String(item.id)
-    if (seen.has(id)) { warn(`jtag-debugger：第 ${at} 个 hosts 项的 id ${id} 和前面重复，跳过（一个 id 只能是一台调试器）`); continue }
-    const tcl = String(item.tcl || '127.0.0.1:16663')
-    const gdb = String(item.gdb || '127.0.0.1:3340')
-    const bad = [['tcl', tcl], ['gdb', gdb]].filter(([, value]) => !addressOk(String(value)))
-    if (bad.length) { warn(`jtag-debugger：第 ${at} 个 hosts 项的 ${bad.map(([key]) => key).join('、')} 不是 host:port（${bad.map(([, value]) => value).join('、')}），跳过`); continue }
-    seen.add(id)
-    hosts.push({
-      id, ssh: String(item.ssh), title: item.title ? String(item.title) : undefined, tcl, gdb,
-      shellOn: item.shellOn ? String(item.shellOn) : undefined,
-      gdbBin: item.gdbBin ? String(item.gdbBin) : undefined,
-      relay: item.relay ? String(item.relay) : undefined,
-      openocd: item.openocd ? String(item.openocd) : undefined,
-      openocdLog: item.openocdLog ? String(item.openocdLog) : undefined,
-      target: item.target ? String(item.target) : undefined,
-      arch: item.arch ? String(item.arch) : undefined,
-    })
-  }
-  // No hosts is not an error: the module still loads, and its page says what to add. Throwing here would make a
-  // market that was installed but not yet configured disappear altogether, taking the instructions with it.
-  return hosts
-}
+export { readHosts, readTimings } from './settings.ts'
 
 /** The module boardd loads: `jtag-debugger`, made with its defaults. */
 export default module()

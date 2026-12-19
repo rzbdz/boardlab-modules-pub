@@ -44,7 +44,7 @@ function fakeSsh(): { log: () => string[], dir: string } {
     '#!/bin/sh',
     `printf '%s\n' "$*" >> '${log}'`,
     'case "$*" in',
-    '  *capture-pane*) printf "The target architecture is set to \\"riscv:rv64\\".\\n0xffffffff80e56de8 in ?? ()\\n(gdb) \\n" ;;',
+    '  *capture-pane*) printf "The target architecture is set to \\"riscv:rv64\\".\\nRemote debugging using 127.0.0.1:3340\\n0xffffffff80e56de8 in ?? ()\\n(gdb) \\n" ;;',
     'esac',
     'exit 0',
   ].join('\n'))
@@ -57,11 +57,11 @@ let fake = fakeSsh()
 const SSH = { id: 'k3-75', ssh: 'root@board-host', tcl: '127.0.0.1:16663', gdb: '127.0.0.1:3340' }
 let savedPath = ''
 
-function lab(name: string, hosts: unknown[] = [{ ...SSH, shellOn: 'pan@build' }]): BoardLab {
+function lab(name: string, hosts: unknown[] = [{ ...SSH, shellOn: 'pan@build' }], timings?: Record<string, number>): BoardLab {
   const made = new BoardLab({ db: openDatabase(join(dir(), `${name}.sqlite`)), now: () => Date.parse('2026-12-03T10:00:00Z') })
   made.boards.add('user:dana', { name: 'board-1', slot: 1 } as never)
   made.boards.add('user:dana', { name: 'board-2', slot: 2 } as never)
-  made.use(jtagDebugger({ hosts } as never))
+  made.use(jtagDebugger({ hosts, ...(timings ? { timings } : {}) } as never))
   return made
 }
 
