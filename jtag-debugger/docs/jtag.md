@@ -27,7 +27,7 @@ boardlab jtag send k3-75 'p/x $pc'        # 发一句 gdb 命令，返回它打�
 boardlab jtag interrupt k3-75             # 等于在 gdb 里按 Ctrl-C，打断卡住的 continue
 boardlab jtag regs k3-75                  # 目标和寄存器（走 OpenOCD 的 TCL，不占用 gdb）
 boardlab jtag reset k3-75                 # 重开调试：板子复位后旧的 gdb/OpenOCD 都连不上，这里一起重开（不用拿锁）
-boardlab jtag detach k3-75                # 拔下，结束它的 gdb 会话
+boardlab jtag detach k3-75                # 拔下：结束 gdb/tmux，停掉它端口上的 OpenOCD，等端口释放并报告清理结果
 ```
 
 在任意一块板子的详情页（Modern 前端）上，串口的左下角有一个插头的悬浮按钮，点开就是这个调试器的管理窗口：「管理」里标记接上/拔下，接上后多一个「Shell」标签，就是一个完整的 gdb；「管理」里还有一个折叠着的 **OpenOCD 日志**。窗口可以拖动、拉大；标题栏上只有一个 ×，关掉它窗口就消失（Shell 的连接不断，点插头再开就回来了），位置记在这个浏览器里。离开板子详情页，插头和窗口一起收起。重开调试时窗口会被一层进度遮罩盖住，期间不能往里打字。
@@ -38,7 +38,7 @@ boardlab jtag detach k3-75                # 拔下，结束它的 gdb 会话
 - **人**在页面上操作调试器直接生效，不检查板子锁：探针是夹具，接上一块板本来就要把这块板停下来看（attach 时通常会打断当前系统），站在台子前的人就是要做这件事。
 - **agent** 用 `boardlab jtag send/interrupt` 驱动时会停核、改 PC、下断点、继续跑，动到板子的运行状态：先 `boardlab lock <板子>`，用完 `unlock`，别在别人用这块板子时动它。boardd 检查这把锁，不是持有人就拒绝并说是谁在用。只看 Shell 输出不用锁。
 - `jtag reset`（重开调试、重启 OpenOCD）**不需要锁**：那是重新插一次探针，不是驱动板子。
-- `detach` 会结束那个 gdb：人可以直接拔；agent 只有在自己标的、或拿着这块板子的锁时才能拔别人的。
+- `detach` 会结束那个 gdb 并清理整条链（见下）：人可以直接拔；agent 只有在自己标的、或拿着这块板子的锁时才能拔别人的。
 - 测试只用假硬件；别在真板子上跑会复位所有槽位的扫描。
 
 ## OpenOCD 日志
@@ -65,7 +65,8 @@ gdb 加载符号表、看源码读的是**它自己所在机器**上的文件。
   "cores": "1x1",                                                        // 可选：单核板，见下
   "openocdSets": { "CLUSTERS": "{0}", "CLUSTER0_COREIDS": "{0}" },       // 可选：直接给 OpenOCD 配置设 TCL 变量
   "gdbVirt2Phys": "off",                                                 // 可选：默认 off（关 virt2phys）；none 跳过
-  "gdbMemAccess": "sysbus"                                               // 可选：默认 sysbus；progbuf/abstract/none
+  "gdbMemAccess": "sysbus",                                              // 可选：默认 sysbus；progbuf/abstract/none
+  "extraPorts": ["127.0.0.1:16664", "127.0.0.1:3341"]                     // 可选：该调试器的隔离端口实例（detach 一并清理）
 }
 ```
 
@@ -101,6 +102,16 @@ OpenOCD 的 `-f` 配置和 `openocdLog` **不要放在 `/tmp`**：主机清理 `
 - 不写 `shellOn`：gdb 就在板卡主机上，`target remote 127.0.0.1:3340`。
 - 写了 `shellOn`：gdb 在构建服务器上，用 remote pipe 经 ssh 的 `-W`（`ssh -W 127.0.0.1:3340 <板卡主机>`）拿探针的 RSP。`relay` 里 `{port}` 会替换成 gdb 端口。
 - 进了 gdb 以后照常用 `file <vmlinux>`、`directory <源码>`；`boardlab jtag send` 发的就是同一会话里的命令。
+
+## 拔下（detach）会清理整条链（feedback #127）
+
+`boardlab jtag detach <debugger>` / 页面「拔下」不再只是删记录、停 gdb，而是把该调试器占用的东西全部释放，并**如实报告**结果（接口返回 `{ detached, cleanup: { ok, killed, stopped, occupied, clients, failures } }`，记录 `jtag-detach`、CLI 和页面都带上它）：
+
+1. **gdb / tmux / ssh relay**：先结束这个调试器的 tmux 会话（`tmux -L boardlab-jtag`），再在 shell 主机（`shellOn`，没配就是板卡主机）和板卡主机上按 `/proc/<pid>/cmdline` 找残留的 gdb（gdb 二进制 + argv 里带该调试器的 GDB 端口）和它的 ssh relay（`-W 127.0.0.1:<端口>` / 配置的 `relay` 命令），TERM 后 KILL；不会用会误伤调用者或别的调试器的 `pkill -f` 模式。最后关闭该主机的 ssh control master。
+2. **OpenOCD**：按 `hosts[].tcl` / `hosts[].gdb` / `extraPorts` 的监听 owner PID（`ss -ltnp`）和命令行里带该主机 `openocd` 二进制 / 配置的 OpenOCD 进程清理——**包括用户在主机上手工起的同一 OpenOCD**（例如隔离端口的 `k3-sleep.cfg` 第二实例）。TERM 后端口仍被占才 KILL，并等待端口与 GDB 端口上的客户端都清空；超时则把残留端口 + PID 报出来。
+3. **保守**：端口上不是 OpenOCD 的未知进程不会被杀，只在 `failures` 里报告；`reset` 遇到端口上跑着**另一份配置**的 OpenOCD（比如手工的隔离实例）时也不杀它，直接报「配置不符」让人确认。
+4. **临时状态**：attachments 记录、gdb screen/`shells`、snapshot 缓存、停止状态（`stopped`）、重连预算、ssh control master 都清掉；即使调试器本来就没接在板子上，`detach` 也会清理残留的 OpenOCD/gdb。拔下后再次 `attach` 从干净状态开始。
+5. `jtag reset`（重开）走同一套清理规则：先释放旧 gdb/relay 和属于本调试器的 OpenOCD，再重新 bring-up。
 
 ## 重开调试（验证过的端到端 bringup）
 
