@@ -9,8 +9,8 @@
  */
 import { call, custom, text, type ModuleUi, type PageState, type Values, type ViewContext, type View } from 'boardlab/ui'
 
-interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'starting' | 'idle', lostReason?: string }
-interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, probe?: 'gone' | null, probeReason?: string | null, examined?: boolean, unavailable?: number, hint?: string | null, lostReason?: string | null, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
+interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'starting' | 'idle', lostReason?: string, advice?: string, diagnosis?: string }
+interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, probe?: 'gone' | null, probeReason?: string | null, examined?: boolean, unavailable?: number, hint?: string | null, lostReason?: string | null, advice?: string | null, tclPaused?: boolean, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
 
 let debuggers: Debugger[] = []
 let snapshots: Snapshot[] = []
@@ -108,11 +108,16 @@ function manager(boards: string[], here: string | undefined): any[] {  const bod
     // lost and needs a verified `重开调试`, even if the old gdb screen is still on screen.
     const unexamined = snap?.examined === false
     const lostText = item.lostReason || snap?.lostReason || 'Remote communication error / Target disconnected'.trim()
+    // What to do about a fatal communication error (DM busy / LIBUSB / dmstatus / dtmcontrol / not examined): usually
+    // "power-cycle the board, power it first then attach JTAG" — shown prominently, not left for the log.
+    const advice = item.advice || snap?.advice || undefined
     body.push({
       kind: 'group', title: item.title || item.id,
       body: [
         ...(offline ? [text(`检测到调试器已掉线：${item.ssh} 上的 OpenOCD 还在，但 JTAG 目标全部是 tap-disabled（${snap?.probeReason ?? 'probe gone'}）——探针被拔下或断电了。插回去后点「重开调试」。`, 'warn')] : []),
-        ...(!offline && unexamined ? [text(`目标没有通过 examination（${snap?.lostReason || item.lostReason || 'not examined / Examination failed'}）：板子可能刚复位或还没上电。点「重开调试」会重启 OpenOCD 并轮询 examination，直到目标真的被识别、gdb 连上为止。`, 'warn')] : []),
+        ...(!offline && unexamined ? [text(`目标没有通过 examination（${snap?.lostReason || item.lostReason || 'not examined / Examination failed'}）：板子可能刚复位或还没上电。点「重开调试」会重启 OpenOCD 并等目标真的被识别、gdb 连上为止。`, 'warn')] : []),
+        ...(!offline && advice ? [text(`处理建议：${advice}`, 'warn')] : []),
+        ...(snap?.tclPaused ? [text('调试会话占用中：周期性快照只读目标表，不发 halt/reg（不会打扰 gdb 和 OpenOCD）。', 'neutral')] : []),
         {
           kind: 'facts', items: [
             { label: '主机', value: { code: item.ssh } },
@@ -156,7 +161,7 @@ function manager(boards: string[], here: string | undefined): any[] {  const bod
                     const done = await call<{ ok: boolean, openocd?: boolean, gdb?: boolean, note?: string, logTail?: string }>('POST', 'api/jtag/shell/reset', { debugger: item.id })
                     refresh()
                     if (!done.ok) throw new Error(`${done.note || '重开失败'}${done.logTail ? `\nOpenOCD 日志尾部：\n${done.logTail.split('\n').slice(-6).join('\n')}` : ''}`)
-                    return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）：目标已通过 examination，gdb 已连上' }
+                    return { message: done.note ? `已重开；${done.note}` : '已重开（含 OpenOCD）：目标已通过 examination，gdb 已连上' }
                   },
                 },
                 {
@@ -221,7 +226,7 @@ export const ui: ModuleUi = {
           const done = await call<{ ok: boolean, openocd?: boolean, gdb?: boolean, note?: string, logTail?: string }>('POST', 'api/jtag/shell/reset', { debugger: attached.id })
           refresh()
           if (!done.ok) throw new Error(`${done.note || '重开失败'}${done.logTail ? `\nOpenOCD 日志尾部：\n${done.logTail.split('\n').slice(-6).join('\n')}` : ''}`)
-          return { message: done.note ? `gdb 已重开；${done.note}` : '已重开（含 OpenOCD）：目标已通过 examination，gdb 已连上' }
+          return { message: done.note ? `已重开；${done.note}` : '已重开（含 OpenOCD）：目标已通过 examination，gdb 已连上' }
         },
       }],
     }] : []

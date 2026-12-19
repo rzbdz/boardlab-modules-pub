@@ -7,6 +7,7 @@ import { execFile, type ChildProcess } from 'node:child_process'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { BoardError } from 'boardlab'
 import type { HostSetting } from './settings.ts'
+import { diagnoseLog } from './diagnose.ts'
 
 export const DEFAULT_TIMEOUT = 12_000
 export const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`
@@ -31,6 +32,8 @@ export interface Shell {
   lost?: boolean
   /** Why, in the tool's own words (a gdb line, or OpenOCD's `not examined`), for the page to show. */
   lostReason?: string
+  /** What the person should do about a lost target / fatal communication error (`请断电重上电…`). */
+  advice?: string
   /** Stops the watcher of OpenOCD's log bound to this session, when the session ends. */
   stopLog?: () => void
   /**
@@ -145,12 +148,26 @@ export interface Snapshot {
   unavailable?: number
   /** What OpenOCD's log last said about a failed examination (the target is not examined), for `lost`. */
   lostReason?: string | null
-  /** Hint shown when most targets are unavailable: a 1x1 host may be what this board needs. */
+  /** What the person should do (`请断电重上电…`), from the log's error class; null when healthy. */
+  advice?: string | null
+  /** Hint shown when several targets are unavailable: a 1x1 host may be what this board needs. */
   hint?: string | null
+  /** Error class from the log (`dm-busy`, `probe`, `dm`, `examine`, `timeout`, `config`). */
+  diagnosis?: string
   /** How many targets this snapshot halted to read (and restarted after it): a board that was running when it was asked. */
   halts: number
   registers: Array<{ label: string, value: string }>
+  /** TCL register reads were skipped: a debug session (gdb screen) is open, or OpenOCD is being restarted. */
+  tclPaused?: boolean
   at: string
+}
+
+export interface SnapshotOptions {
+  /**
+   * Read registers (halting a running target for it). False while a debug session is open: the periodic snapshot then
+   * reads only `targets`, never `halt`/`reg`/`resume` against a target gdb or OpenOCD is using (feedback #126 §3).
+   */
+  registers?: boolean
 }
 
 /**
@@ -165,8 +182,9 @@ export interface Snapshot {
  * register), and it reads a bare word (`mcause`) as a command that does not exist, failing the whole reply. Each
  * register is caught on its own, so a target that does not know one CSR still answers for the others.
  */
-export async function snapshot(host: HostSetting): Promise<Snapshot> {
+export async function snapshot(host: HostSetting, options: SnapshotOptions = {}): Promise<Snapshot> {
   const at = new Date().toISOString()
+  const readRegisters = options.registers !== false
   try {
     const targets = parseTargets(await tcl(host, 'targets'))
     // OpenOCD keeps listing the targets of a probe that was unplugged: every one of them is disabled, and nothing can be
@@ -176,19 +194,31 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
     // A board OpenOCD could not examine (reset in progress, not powered, `not examined` / `examination failed`): say
     // so instead of a table of `unknown`, and read no registers from a target that is not there.
     const unavailable = targets.filter(target => isUnavailable(target.state)).length
-    const hint = targets.length >= 4 && unavailable >= targets.length - 1
+    const multipleUnavailable = targets.length >= 2 && unavailable >= 2
+    const hint = multipleUnavailable
       ? `多数目标未识别（${unavailable}/${targets.length}）：板子可能还没上电/复位完；若这块板只 online 一个核，hosts 项配 cores: "1x1" 可避免其余 hart examination failed`
       : null
     if (unavailable === targets.length) {
       return { host: host.id, reachable: true, targets, examined: false, unavailable, hint, halts: 0, registers: [], at }
     }
+    // Only a target that is really examined is halted or has its registers read: sending `halt`/`reg` to an unexamined
+    // target is what produced `not examined` spam and OpenOCD's `riscv_reg_get` assertion (feedback #126 §3). A usable
+    // target (halted/running) is the one to look at; an `unknown`/`examination failed` one is skipped, never poked.
+    const usable = targets.filter(target => targetUsable(target.state))
+    if (!usable.length) {
+      return { host: host.id, reachable: true, targets, examined: false, unavailable, hint, halts: 0, registers: [], at }
+    }
+    // A debug session is occupying the target (gdb screen open): only the target table was read, never halt/reg.
+    if (!readRegisters) {
+      return { host: host.id, reachable: true, targets, examined: true, unavailable, hint, halts: 0, registers: [], tclPaused: true, at }
+    }
     // A board that is running is halted for the read: an empty register set reads as a debugger that found nothing, and
     // what a person asking for a snapshot wants to see is where the board is. It is started again afterwards, so the
     // snapshot leaves a running board running.
     let halts = 0
-    let stopped = targets.find(target => target.state === 'halted')
-    if (!stopped && targets[0]) {
-      try { await tcl(host, `targets ${targets[0].name}\nhalt`); halts = 1; stopped = { ...targets[0], state: 'halted' } } catch { stopped = undefined }
+    let stopped = usable.find(target => target.state === 'halted')
+    if (!stopped && usable[0]) {
+      try { await tcl(host, `targets ${usable[0].name}\nhalt`); halts = 1; stopped = { ...usable[0], state: 'halted' } } catch { stopped = undefined }
     }
     const registers: Array<{ label: string, value: string }> = []
     if (stopped) {
@@ -211,7 +241,7 @@ export async function snapshot(host: HostSetting): Promise<Snapshot> {
 }
 
 /** OpenOCD's own words for a failed examination, and for a success that supersedes them. */
-export const EXAM_FAILURE = /Examination failed|not examined|Could not read dtmcontrol|Polling failed, trying to reexamine|DM didn't acknowledge reset/i
+export const EXAM_FAILURE = /Examination failed|not examined|Could not read dtmcontrol|Polling failed, trying to reexamine|DM didn't acknowledge reset|LIBUSB_ERROR_NO_DEVICE|abstractcs=0x|waiting for busy to go low|OpenOCD only supports Debug Module version|dtmcs\.version changed|Failed to send data to device|E0E|riscv_reg_get/i
 export const EXAM_SUCCESS = /Examination succeed/i
 /** A bare `Examination failed` says less than the line that explains it (`not examined`, `dtmcontrol`). */
 const EXAM_GENERIC = /^\s*(?:Error:\s*)?Examination failed\s*$/i
@@ -240,8 +270,8 @@ export function logVerdict(text: string): { lost?: string, ok?: boolean } {
  * examined` is the target gone even if the table still carries a stale state, and a later `Examination succeed` clears
  * it. The log tail read here is the host's OpenOCD log file (the default or `openocdLog`).
  */
-export async function readSnapshotOf(host: HostSetting): Promise<Snapshot> {
-  const snap = await snapshot(host)
+export async function readSnapshotOf(host: HostSetting, options: SnapshotOptions = {}): Promise<Snapshot> {
+  const snap = await snapshot(host, options)
   if (!host.openocd) return snap
   // OpenOCD's log is the authority on examination: a stale TCL table may still say `running` after
   // `Examination failed`, and a later `Examination succeed` says the target came back.
@@ -254,10 +284,15 @@ export async function readSnapshotOf(host: HostSetting): Promise<Snapshot> {
     snap.lostReason = verdict.lost
     // A failed examination is the target gone even if the table still carries a state for it.
     if (snap.targets.length > 0) snap.examined = false
+    // Classify the log's failure: DM busy / dmstatus / LIBUSB / not examined get the "power cycle" advice, a config
+    // error gets the config advice (feedback #126 §4–5).
+    const diag = diagnoseLog(tail)
+    if (diag.fatal) { snap.advice = diag.advice ?? null; (snap as Snapshot & { diagnosis?: string }).diagnosis = diag.kind }
   } else if (verdict.ok && snap.examined === false) {
     // The log says a target was examined: clear the log's lost mark, but the TCL table still has to show a usable
     // target — an old success does not make an all-`unknown` table healthy.
     snap.lostReason = null
+    snap.advice = null
   }
   return snap
 }
@@ -280,8 +315,16 @@ export function shellCommand(host: HostSetting): string {
   const remote = host.shellOn
     ? `target remote | ${(host.relay ?? `ssh -o BatchMode=yes -o ConnectTimeout=8 -W 127.0.0.1:{port} ${host.ssh}`).replaceAll('{port}', port)}`
     : `target remote 127.0.0.1:${port}`
+  // Peripheral registers / BROM by default: virtual-to-physical translation off, memory access through the DM's system
+  // bus rather than the program buffer (progbuf). Writing an MMIO register through progbuf hangs the DM (`abstractcs`
+  // busy → target not examined → gdb E0E); `sysbus` writes 32-bit MMIO reliably (feedback #126 §8). A kernel-debug host
+  // can set `gdbVirt2Phys: 'on'` / `gdbMemAccess: 'progbuf'` to get the other behaviour back.
+  const monitors: string[] = []
+  if (host.gdbVirt2Phys !== 'none') monitors.push(`monitor riscv virt2phys_mode ${host.gdbVirt2Phys ?? 'off'}`)
+  if (host.gdbMemAccess !== 'none') monitors.push(`monitor riscv set_mem_access ${host.gdbMemAccess ?? 'sysbus'}`)
+  const init = monitors.map(item => ` -ex ${quote(item)}`).join('')
   return `${gdb} -q -nx -ex ${quote('set pagination off')} -ex ${quote('set confirm off')} -ex ${quote('set width 0')} ` +
-    `-ex ${quote(`set architecture ${host.arch ?? 'riscv:rv64'}`)} -ex ${quote(remote)}${select}`
+    `-ex ${quote(`set architecture ${host.arch ?? 'riscv:rv64'}`)} -ex ${quote(remote)}${init}${select}`
 }
 
 /**

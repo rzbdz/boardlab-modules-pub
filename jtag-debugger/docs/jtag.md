@@ -4,6 +4,20 @@
 
 人和 agent 用的是**同一个 gdb 会话**——OpenOCD 只给一个 gdb 客户端连，第二个会被拒。页面上的 Shell 和 `boardlab jtag send` 发的命令进的是同一条会话，所以你能看着 agent 在 gdb 里做什么，也能随时接一句。
 
+## robust 流程（feedback #126 现场验证）
+
+JTAG 的可靠不靠自动重试更多次，而在这几条：
+
+1. **先上电、后接 JTAG**：先给板子上电、等串口进入目标阶段（BROM 的 `ROM: usb download handler` 或 Linux shell），再启动/重启 OpenOCD。反过来（板子电源不稳或复位中）会出现 `abstractcs=0x2001002` busy、`dmstatus=0x0`、`dtmcs.version changed`、`LIBUSB_ERROR_NO_DEVICE`。
+2. **配置和日志放持久目录**：不要用 `/tmp`（会被清掉）；用 `openocdConfig` 由模块生成到 `~/.local/state/boardlab/jtag/<id>.cfg` 就更不依赖人工拷贝。
+3. **单核板用 `cores: "1x1"`**：只建 `k3.x100.0` 一个 target，避免 15 个 `unavailable` 刷屏。
+4. **出现通信异常立即停**（examination failed、DM busy、E0E、dmstatus/dtcmcs 异常、`LIBUSB_ERROR_NO_DEVICE`、sbbusy/5s 超时）：**不要**再 retry / halt / resume / interrupt；模块会快速失败并返回「请断电重上电」的建议。操作者断电重上电（必要时重插 JTAG），从第 1 步重来。配置错误（`Can't find …cfg`）是例外：改配置即可，不需要断电。
+5. **gdb 默认走 sysbus + 物理地址**：启动参数自动加 `monitor riscv virt2phys_mode off` 和 `monitor riscv set_mem_access sysbus`，外设寄存器（如 `0xd428285c`）/BROM 的读写不经 program buffer，不会把 DM 卡 busy。
+6. **严格单次操作**：大范围 dump 按区间分段、读前可调 `riscv set_command_timeout_sec`；一旦 OpenOCD 日志出现 `Timed out` / `Failed` / `Error` 就停，kill OpenOCD 并请求断电重来。gdb 连接时读 `0x0–0x62` 附近的半字会报 `unsupported access size`，这是良性噪声，不影响 32 位读写。
+7. **不要用 systemd 自启 OpenOCD**：由 boardlab 自己负责 bringup（`jtag reset`）。
+
+本模块已按这套流程调整：`jtag reset` 先清掉旧 gdb/tmux（`tmux -L boardlab-jtag kill-server` + `/proc` 按 PID 清理残留 gdb，确认 GDB 端口无 client），再按端口 owner PID 停 OpenOCD，启动新的 OpenOCD 并等 `targets` 有 halted/running；日志里出现上面的通信异常就**立刻**失败并给出「请断电重上电」，不再循环重启。页面和 `boardlab jtag list/regs/reset` 都会显示 `lostReason` 与处理建议（`advice`）。
+
 ## 快速上手
 
 ```sh
@@ -46,9 +60,12 @@ gdb 加载符号表、看源码读的是**它自己所在机器**上的文件。
   "gdbBin": "/opt/riscv/bin/riscv64-unknown-linux-gnu-gdb",  // 可选：那台机器上的 gdb
   "relay": "ssh -o BatchMode=yes -W 127.0.0.1:{port} root@<板卡主机>",  // 可选，默认就是这个形状
   "openocd": "/opt/openocd/bin/openocd -f /opt/jtag/run/k3.cfg",         // 可选：重开时也重启 OpenOCD
+  "openocdConfig": "source /opt/jtag/run/spacemit-k3.cfg\ninit\n",       // 可选：由模块写到持久路径并作为 -f（命令里没写 -f 时）
   "openocdLog": "/var/log/openocd-k3.log",                               // 可选：默认 ~/.local/state/boardlab/openocd.log
   "cores": "1x1",                                                        // 可选：单核板，见下
-  "openocdSets": { "CLUSTERS": "{0}", "CLUSTER0_COREIDS": "{0}" }        // 可选：直接给 OpenOCD 配置设 TCL 变量
+  "openocdSets": { "CLUSTERS": "{0}", "CLUSTER0_COREIDS": "{0}" },       // 可选：直接给 OpenOCD 配置设 TCL 变量
+  "gdbVirt2Phys": "off",                                                 // 可选：默认 off（关 virt2phys）；none 跳过
+  "gdbMemAccess": "sysbus"                                               // 可选：默认 sysbus；progbuf/abstract/none
 }
 ```
 
@@ -57,6 +74,10 @@ gdb 加载符号表、看源码读的是**它自己所在机器**上的文件。
 OpenOCD 的 `-f` 配置和 `openocdLog` **不要放在 `/tmp`**：主机清理 `/tmp` 后 OpenOCD 会立刻退出（日志里只有 `Can't find …cfg`）。建议把配置放 `/opt/jtag/run/`、日志放 `/var/log/` 或 state 目录；模块在加载设置时会对 `/tmp` 下的配置/日志给出警告（不会擅自改你的文件）。
 
 重开 OpenOCD 前，模块会先在板卡主机上检查 `openocd` 命令里每个 `-f` 指向的文件是否存在、可读；缺失时直接报「配置缺失：<路径>」，并把 OpenOCD 日志尾部的原因（例如 `Can't find …cfg`）带回页面/CLI，而不是等超时。
+
+### 生成的配置（`openocdConfig`）
+
+不想人工维护 cfg 时，把内容写进 hosts 项的 `openocdConfig`：每次启动 OpenOCD 前模块把它写到 `openocdConfigPath`（默认 `~/.local/state/boardlab/jtag/<id>.cfg`，持久目录，原子写入），并当 `openocd` 命令里没有 `-f` 时自动追加 `-f <该路径>`。`cores` / `openocdSets` 仍以 `-c 'set …'` 注入在 `-f` 之前。若 `openocd` 命令里已经有 `-f`，`openocdConfig` 不会被使用（加载设置时会警告）。
 
 ### 1x1 / 单核 K3 板
 
@@ -74,7 +95,7 @@ OpenOCD 的 `-f` 配置和 `openocdLog` **不要放在 `/tmp`**：主机清理 `
 
 - `cores` 取 `NxM`（`1x1`、`2x4`、`4x4`…），生成 `CLUSTERS {0 …}` 和 `CLUSTER0_COREIDS …` 等 TCL 变量，在命令行里变成 `-c 'set CLUSTERS {0}' -c 'set CLUSTER0_COREIDS {0}'`（放在第一个 `-f` 之前），不需要手工改 cfg。
 - 想精确控制变量用 `openocdSets`（同名变量覆盖 `cores` 生成的）。
-- 页面/快照检测到多数目标未识别（`unavailable` / `unknown`）时会提示改用 `cores: "1x1"`。
+- 页面/快照检测到多个目标未识别（`unavailable` / `unknown`，至少 2 个）时会提示改用 `cores: "1x1"`。
 - 不写 `cores` 时命令行和以前完全一样（向后兼容）。
 
 - 不写 `shellOn`：gdb 就在板卡主机上，`target remote 127.0.0.1:3340`。
@@ -85,19 +106,35 @@ OpenOCD 的 `-f` 配置和 `openocdLog` **不要放在 `/tmp`**：主机清理 `
 
 板子复位之后有两层麻烦：旧的 gdb 已经和目标断开，而 OpenOCD 自己也不再把目标认成可调试状态（它会一直停在 `not examined`）。「重开调试」（`boardlab jtag reset <debugger>`）不是“把进程重启一下”就报成功，而是**每一步都验证**：
 
-1. **停旧 gdb**：结束那个 debugger 的 tmux 会话，并清理残留的 gdb 进程（按 PID/`/proc` 的 argv[0]，不用会匹配调用者的 `pkill -f`），避免旧的 RSP 客户端占着 GDB 端口。
+0. **暂停 TCL 轮询**：reset 期间该主机的周期快照暂停，只返回 `tclPaused` 的上次状态，不往 OpenOCD 发 `targets`/`reg`（避免在 OpenOCD 启动/未 examine 时把它搅坏，或触发 `riscv_reg_get` 断言）。有 gdb 会话开着时，周期快照也只读 `targets`，不发 `halt`/`reg`/`resume`。
+1. **停旧 gdb/tmux**：结束那个 debugger 的 tmux 会话并 `tmux -L boardlab-jtag kill-server`，清理残留 gdb 进程（`/proc` 按 argv[0]+GDB 端口找 PID，不用会匹配调用者的 `pkill -f`），并确认 GDB 端口上没有 client（有就再清；仍不行报 `gdb-client`）。
 2. **停旧 OpenOCD**：从 TCL/GDB 端口找 owner PID（`ss -ltnp`，外加上次启动记下的 `.pid`），先 TERM，停不掉再 KILL；**确认端口确实释放**才算停掉；停不掉会明确报错而不是硬起新的。
-3. **启动 OpenOCD**：先检查 `-f` 配置存在；`nohup setsid` 脱离 ssh 会话后台启动，日志重定向到持久日志文件，并把自身 PID 写进 `<log>.pid`。
-4. **验证 examination**：轮询 TCL 的 `targets`，直到至少有一个目标处于 `halted`/`running`/`debug`（不是 `unknown` / `examination failed`）。仍是未识别时，按退避节奏发 `riscv examine` 重试；持续失败（日志出现 `not examined` / `Examination failed` / `dtmcontrol`）则在超时内重启 OpenOCD（默认最多 3 次、总超时 60s）。超时返回**失败原因 + OpenOCD 日志尾部**，状态保持可重试。如果 OpenOCD 启动后立刻退出（配置错、探针不在），也会立刻报出日志里的原因。
-5. **启动新 gdb 并验证连接**：等待 tmux 里的 gdb 输出 `Remote debugging using` 且回到 `(gdb)` prompt（期间没有 `Target disconnected`），才算连上；超时会说明屏幕最后几行。只配了 `openocd` 以外没配 `openocd` 时，只做 gdb 这一步并明确说明 OpenOCD 没动。
-6. **刷新状态**：清掉该主机的 snapshot 缓存并重新读真实状态；只有 OpenOCD 通过 examination **且** gdb 连上才返回 `ok: true` 并报告「OpenOCD 与 gdb 都已重开」。任一步失败返回 `ok: false` 与原因（`stage` 指明卡在哪步），页面/CLI 显示错误和日志尾部。
+3. **启动 OpenOCD**：先检查 `-f` 配置存在（配了 `openocdConfig` 时先写到持久路径）；`nohup setsid` 脱离 ssh 会话后台启动，日志重定向到持久日志文件，并把自身 PID 写进 `<log>.pid`。
+4. **验证 examination（快速失败）**：轮询 TCL 的 `targets`，直到至少有一个目标处于 `halted`/`running`/`debug`（不是 `unknown` / `examination failed`）。**不再**对 `unknown` 目标发 `riscv examine` / `halt` / `resume` 重试，也不再循环重启 OpenOCD：日志里一旦出现通信/DM 异常（`not examined`、`Examination failed`、`abstractcs` busy、`dmstatus=0x0`、`dtmcs`/`dtmcontrol`、`LIBUSB_ERROR_NO_DEVICE`、`sbbusy`/5s 超时、`E0E`），立即返回 `ok: false`、`stage: 'examine'`、`needsPowerCycle: true`、`advice`（「请断电重上电…」）和日志尾部；配置错误（`Can't find …cfg`）报 `stage: 'config'`。只有还没报错的慢启动会等到超时。OpenOCD 启动后立刻退出也会立刻报出原因。
+5. **启动新 gdb 并验证连接**：等待 tmux 里的 gdb 输出 `Remote debugging using` 且回到 `(gdb)` prompt（期间没有 `Target disconnected`），才算连上；屏幕出现 `no more connections allowed` / `Remote communication error` / `E0E` 时立即失败并说明原因；超时会说明屏幕最后几行。只配了 `openocd` 以外没配 `openocd` 时，只做 gdb 这一步并明确说明 OpenOCD 没动。
+6. **刷新状态**：清掉该主机的 snapshot 缓存并重新读真实状态（只有目标表、不读寄存器）；只有 OpenOCD 通过 examination **且** gdb 连上才返回 `ok: true` 并报告「OpenOCD 与 gdb 都已重开」。任一步失败返回 `ok: false` 与原因（`stage` 指明卡在哪步）、`advice`、日志尾部，页面/CLI 显示。
 7. **串行化**：同一个 debugger 同时在跑的 reset 共享一次执行，页面点两次或页面 + CLI 同时 reset 等的是同一个结果。
+8. **gdb 初始化**：新 gdb 在 `target remote` 之后自动执行 `monitor riscv virt2phys_mode off` 和 `monitor riscv set_mem_access sysbus`（host 可用 `gdbVirt2Phys` / `gdbMemAccess` 改或设为 `none`）。外设寄存器用 `set {unsigned int}0xd428285c = 0` 前不要再手动调 progbuf。
 
 ## 状态检测：什么时候算「已断开」
 
-- gdb 屏幕出现 `Remote communication error` / `Remote connection closed` / `Target disconnected` → 该 debugger 标 `lost`，直到看到新的 `Remote debugging using`。
-- OpenOCD 日志出现 `Examination failed` / `not examined` / `Could not read dtmcontrol` / `Polling failed, trying to reexamine`，或 TCL 的 `targets` 全部是 `unknown` 等不可用状态 → 快照 `examined: false`，`/api/jtag/debuggers` 也把 gdb 标 `lost` 并附上 OpenOCD 的原因（`lostReason`）；之后日志出现 `Examination succeed` 会清除。
+- gdb 屏幕出现 `Remote communication error` / `Remote connection closed` / `Target disconnected` → 该 debugger 标 `lost`，直到看到新的 `Remote debugging using`。`boardlab jtag send` 的输出里出现 DM busy / `E0E` / `Failed to read memory` / `no more connections allowed` 同样标 `lost` 并带处理建议（不会自动重发该命令）。
+- OpenOCD 日志出现 `Examination failed` / `not examined` / `Could not read dtmcontrol` / `Polling failed, trying to reexamine` / `abstractcs` busy / `dmstatus=0x0` / `dtmcs` / `LIBUSB_ERROR_NO_DEVICE` / `E0E`，或 TCL 的 `targets` 全部是 `unknown` 等不可用状态 → 快照 `examined: false`，`/api/jtag/debuggers` 也把 gdb 标 `lost` 并附上 OpenOCD 的原因（`lostReason`）、错误分类（`diagnosis`）和处理建议（`advice`，通信类错误为「请断电重上电…」）；之后日志出现 `Examination succeed` 会清除。
+- 快照不再向未 examine 的目标发 `halt` / `reg`（只对 halted/running/debug 目标读寄存器），避免 `not examined` 刷屏和 `riscv_reg_get` 断言。
+- 调试会话占用期间（有 gdb 屏打开）：周期快照只读目标表、不发 `halt`/`reg`/`resume`；`jtag reset` 重启 OpenOCD 的整个临界期暂停该主机的 TCL 轮询（页面/接口看到 `tclPaused`）。如果不想让 boardd 的任何快照碰到你的调试，可以给 hosts 再配一个隔离端口的调试器项（例如 TCL `127.0.0.1:16664`、GDB `127.0.0.1:3341`，OpenOCD 第二个实例用这些端口），在调试会话里用它。
 - 快照接口（`/api/jtag/snapshot`）和状态 watch 每次都走 TCL，不返回旧缓存；`/api/jtag/debuggers` 在异常时也会重读而不是拿缓存里的 `running`。
 - 页面上：`lost` / 未通过 examination 时标题栏和调试器卡片的主按钮变为「已断开 · 重开」/「目标未识别 · 重开」，并显示原因；gdb 卡在 lost 时「重开调试」会把旧 gdb 彻底 kill 后重建（不会复用卡死的会话）。
 
-OpenOCD 重开或 GDB 端口重连后，**已有的原地 tmux gdb 会话不会自动重新 `target remote`**：reset 会重建一个新 gdb；如果你自己在 tmux 里连上了旧会话，可以手敲一次 `target remote …`，或者点「重开调试」让模块杀掉旧 gdb 重建。
+OpenOCD 重开或 GDB 端口重连后，**已有的原地 tmux gdb 会话不会自动重新 `target remote`**：reset 会杀掉旧 tmux/gdb 并**重建一个新 gdb**（不是重连旧会话）；想再来一次就点「重开调试」或 `boardlab jtag reset`，它会彻底替换旧会话。
+
+## 外设寄存器 / BROM 与大范围 dump
+
+- 默认 gdb 启动命令已包含：
+  ```
+  monitor riscv virt2phys_mode off
+  monitor riscv set_mem_access sysbus
+  ```
+  32 位 MMIO 写入（`set {unsigned int}0xd428285c = 0`）走 DM 的 system bus master，不经 program buffer，不会把 DM 卡 busy。需要旧行为（内核调试看虚拟地址 / progbuf）时在 hosts 项写 `"gdbVirt2Phys": "on"`（或 `"none"` 跳过）与 `"gdbMemAccess": "progbuf"`（或 `"abstract"` / `"none"`）。
+- 一旦看到 DM busy / `E0E` / `Failed to read memory`，**不要再重试**：`boardlab jtag reset` 会清掉旧 gdb/tmux/OpenOCD；若日志里是 DM/JTAG 状态异常，按建议断电重上电。
+- 大范围 dump：sysbus 读某些外设页（如 `0xd4283000` 起）会 `Timed out after 5s waiting for sbbusy to go low`，每 4 字节卡 5s。按区间分段、每段单独连一次 gdb + 超时守卫，读前可 `monitor riscv set_command_timeout_sec <秒>` 调大；任何 `Timed out` / `Failed` / `Error` 就停并按上面的规则重来。
+- 已知良性噪声：gdb 连接时会读 `0x0–0x62` 附近的半字，sysbus 报 `unsupported access size`，不影响 32 位读写。

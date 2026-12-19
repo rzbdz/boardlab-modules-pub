@@ -152,6 +152,22 @@ describe('a target OpenOCD could not examine', () => {
   })
 })
 
+describe('a fatal communication error (feedback #126)', () => {
+  it('shows the advice to power-cycle the board and says when the snapshot is paused for a session', async () => {
+    const { view } = await draw({
+      debuggers: [{ id: 'k3-75', title: 'J-Link', ssh: 'root@h', state: 'attached', attached: 'board-2', holder: 'u', shell: true, gdb: 'lost',
+        lostReason: 'Error: Timed out after 5s waiting for busy to go low', advice: '请断电重上电（必要时重新插 JTAG 线）' }],
+      snapshots: [{ host: 'k3-75', reachable: true, examined: false, tclPaused: true,
+        targets: [{ name: 'k3.x100.0', state: 'unknown' }], registers: [] }],
+    })
+    const manager = managerOf(view)
+    expect(JSON.stringify(manager)).toContain('处理建议：请断电重上电')
+    expect(JSON.stringify(manager)).toContain('调试会话占用中')
+    const button = ((panelOf(view).data.toolbar as Element[])[0] as any).actions[0]
+    expect(button.intent).toBe('primary')
+  })
+})
+
 describe('two debuggers, two boards', () => {
   it('opens the one wired to *this* board, so its 重开 does not reset the other board', async () => {
     const { view } = await draw({

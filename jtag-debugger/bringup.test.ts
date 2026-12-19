@@ -16,11 +16,11 @@ import { join } from 'node:path'
 import { openDatabase } from 'boardlab-core/core/db.ts'
 import { BoardLab } from 'boardlab-core/core/lab.ts'
 import {
-  bringupOpenocd, coresSets, gdbConnected, logVerdict, readHosts, shellWords, openocdArgv, openocdCommand,
-  openocdConfigFiles, openocdLogPath, readTimings, waitForGdb, DEFAULT_BRINGUP, DEFAULT_OPENOCD_LOG,
-  module as jtagDebugger,
+  bringupOpenocd, coresSets, diagnoseLog, diagnoseGdbOutput, gdbConnected, logVerdict, readHosts, shellWords,
+  openocdArgv, openocdCommand, openocdConfigFiles, openocdConfigPath, openocdLogPath, readTimings, waitForGdb,
+  writeOpenocdConfig, DEFAULT_BRINGUP, DEFAULT_OPENOCD_LOG, module as jtagDebugger,
 } from './index.ts'
-import { readSnapshotOf, snapshot } from './shell.ts'
+import { readSnapshotOf, shellCommand, snapshot } from './shell.ts'
 
 const dirs: string[] = []
 function dir(): string {
@@ -181,7 +181,7 @@ describe('missing OpenOCD config', () => {
 })
 
 describe('verified OpenOCD bring-up', () => {
-  it('retries examination (riscv examine) while targets are unknown, and passes only once one is halted/running', async () => {
+  it('waits for a target to become halted/running without sending riscv examine, halt or resume', async () => {
     const fake = fakeHost(BRINGUP_SSH)
     try {
       // First two TCL polls see unknown targets, the third sees a halted hart (and the log succeeds).
@@ -192,25 +192,29 @@ describe('verified OpenOCD bring-up', () => {
       const result = await bringupOpenocd(HOST, FAST)
       expect(result.ok).toBe(true)
       expect(result.restarted).toBe(true)
-      expect(fake.calls()).toContain('riscv examine')
+      // Feedback #126 §5: a connecting debugger does not poke an unexamined target (no examine/halt/resume retries).
+      expect(fake.calls()).not.toContain('riscv examine')
+      expect(fake.calls()).not.toContain('halt')
       // The old port owner was stopped before starting (the fake listed pid 4242) and the start was detached.
       expect(fake.calls()).toContain('nohup setsid')
     } finally { fake.restore() }
   })
 
-  it('restarts OpenOCD when examination keeps failing, and succeeds on a later attempt', async () => {
-    // The second `nohup setsid` start makes the target answer `running`; until then the table is `unknown`.
-    // `started` is written by the first start; the second start copies `good` over the table.
-    const script = BRINGUP_SSH.replace('*"nohup setsid"*) [ -f "$S/start-exits" ] || touch "$S/running"; echo 4242 > "$S/started" ;;', '*"nohup setsid"*) [ -f "$S/start-exits" ] || touch "$S/running"; [ -f "$S/started" ] && cp "$S/good" "$S/targets.default"; echo 4242 > "$S/started" ;;')
-    const fake = fakeHost(script)
+  it('stops at once on a communication error in the log (no second start) and asks for a power cycle', async () => {
+    const fake = fakeHost(BRINGUP_SSH)
     try {
       writeFileSync(join(fake.state, 'targets.default'), table('unknown'))
-      writeFileSync(join(fake.state, 'good'), table('running'))
-      writeFileSync(join(fake.state, 'log'), 'Error: [k3.x100.0] not examined\nExamination failed\n')
-      const result = await bringupOpenocd(HOST, { ...FAST, restartAfterMs: 60, timeoutMs: 1500, attempts: 3 })
-      expect(result.ok).toBe(true)
-      expect(result.restarted).toBe(true)
-      expect(fake.calls().match(/nohup setsid/g)?.length).toBe(2)
+      writeFileSync(join(fake.state, 'log'), 'Error: abstractcs=0x2001002 busy\nError: Timed out after 5s waiting for busy to go low\nExamination failed\n')
+      const started = Date.now()
+      const result = await bringupOpenocd(HOST, { ...FAST, restartAfterMs: 60, timeoutMs: 4000, attempts: 3 })
+      expect(result.ok).toBe(false)
+      expect(result.stage).toBe('examine')
+      expect(result.needsPowerCycle).toBe(true)
+      expect(result.advice).toContain('请断电重上电')
+      expect(result.note).toContain('请断电重上电')
+      // One start only: a failed examination is never restarted in a loop.
+      expect(fake.calls().match(/nohup setsid/g)?.length).toBe(1)
+      expect(Date.now() - started).toBeLessThan(2000)
     } finally { fake.restore() }
   })
 
@@ -468,5 +472,215 @@ describe('jtag reset as verified bring-up', () => {
       const starts = (fake.calls().match(/nohup setsid/g)?.length ?? 0) - before
       expect(starts).toBe(1)
     } finally { fake.restore() }
+  })
+})
+
+describe('feedback #126: fatal communication errors and advice', () => {
+  it('classifies DM busy, dmstatus, LIBUSB, timeout and config errors, with a power-cycle advice for comm errors', () => {
+    const busy = diagnoseLog('Error: Timed out after 5s waiting for busy to go low (abstractcs=0x2001002)\n')
+    expect(busy).toMatchObject({ fatal: true, kind: 'dm-busy' })
+    expect(busy.advice).toContain('请断电重上电')
+    expect(busy.advice).toContain('sysbus')
+    const usb = diagnoseLog('Error: Failed to send data to device: LIBUSB_ERROR_NO_DEVICE\n')
+    expect(usb).toMatchObject({ fatal: true, kind: 'probe' })
+    expect(usb.advice).toContain('请断电重上电')
+    const dm = diagnoseLog('Error: OpenOCD only supports Debug Module version 2/3, not 0 (dmstatus=0x0)\n')
+    expect(dm).toMatchObject({ fatal: true, kind: 'dm' })
+    const timeout = diagnoseLog('Error: Timed out after 5s waiting for sbbusy to go low (sbcs=0x2075051c)\n')
+    expect(timeout).toMatchObject({ fatal: true, kind: 'timeout' })
+    // A config error is not a power-cycle case.
+    const cfg = diagnoseLog("Error: Can't find /tmp/oc-k3.cfg\n")
+    expect(cfg).toMatchObject({ fatal: true, kind: 'config' })
+    expect(cfg.advice).toContain('不需要断电')
+    expect(diagnoseLog('Info : clock speed 2000 kHz\n').fatal).toBe(false)
+    // A gdb reply with E0E / DM busy marks the session lost with advice; a healthy one does not.
+    expect(diagnoseGdbOutput("Could not read registers; remote failure reply 'E0E'")).toMatchObject({ fatal: true })
+    expect(diagnoseGdbOutput('$1 = 0x0').fatal).toBe(false)
+  })
+
+  it('stops the bring-up at once on LIBUSB/dmstatus errors instead of waiting or retrying', async () => {
+    const fake = fakeHost(BRINGUP_SSH)
+    try {
+      writeFileSync(join(fake.state, 'targets.default'), table('unknown'))
+      writeFileSync(join(fake.state, 'log'), 'Error: Failed to send data to device: LIBUSB_ERROR_NO_DEVICE\n')
+      const started = Date.now()
+      const result = await bringupOpenocd(HOST, { ...FAST, timeoutMs: 4000, attempts: 3 })
+      expect(result.ok).toBe(false)
+      expect(result.needsPowerCycle).toBe(true)
+      expect(result.diagnosis).toBe('probe')
+      expect(result.note).toContain('请断电重上电')
+      expect(fake.calls().match(/nohup setsid/g)?.length).toBe(1)
+      expect(Date.now() - started).toBeLessThan(2000)
+    } finally { fake.restore() }
+  })
+})
+
+describe('feedback #126: generated config, persistent paths, and gdb defaults', () => {
+  it('writes a host openocdConfig to a persistent path and passes it with -f when the command names none', async () => {
+    const host = { ...HOST, openocd: '/opt/jtag/openocd', openocdConfig: 'source /opt/jtag/k3.cfg\n' }
+    expect(openocdArgv(host)).toEqual(['/opt/jtag/openocd', '-f', openocdConfigPath(host)])
+    expect(openocdConfigPath(host)).toContain('/.local/state/boardlab/jtag/k3-75.cfg')
+    expect(openocdConfigPath(host).startsWith('/tmp')).toBe(false)
+    const fake = fakeHost(BRINGUP_SSH)
+    try {
+      const wrote = await writeOpenocdConfig(host)
+      expect(wrote.ok).toBe(true)
+      const calls = fake.calls()
+      expect(calls).toContain('base64 -d')
+      expect(calls).toContain('mv ')
+      expect(calls).toContain('.local/state/boardlab/jtag/k3-75.cfg')
+      expect(calls).not.toContain('/tmp/')
+    } finally { fake.restore() }
+    // With a -f already in the command, openocdConfig does not add another -f.
+    expect(openocdArgv({ ...HOST, openocdConfig: 'x' })).toEqual(['/opt/jtag/openocd', '-f', '/opt/jtag/run/k3.cfg'])
+  })
+
+  it('warns about a generated config path in /tmp and an unused openocdConfig', () => {
+    const said: string[] = []
+    readHosts({ hosts: [] }, { hosts: [
+      { id: 'a', ssh: 'root@a', openocd: '/opt/openocd', openocdConfig: 'x', openocdConfigPath: '/tmp/k3.cfg' },
+      { id: 'b', ssh: 'root@b', openocd: '/opt/openocd -f /opt/k3.cfg', openocdConfig: 'x' },
+    ] }, line => said.push(line))
+    expect(said.join('\n')).toContain('/tmp/k3.cfg 在 /tmp 下')
+    expect(said.join('\n')).toContain('生成的 openocdConfig 不会被使用')
+  })
+
+  it('defaults gdb to virt2phys off and sysbus mem access, and lets a host override or skip them', () => {
+    const command = shellCommand(HOST)
+    expect(command).toContain("'monitor riscv virt2phys_mode off'")
+    expect(command).toContain("'monitor riscv set_mem_access sysbus'")
+    // The monitors come after target remote.
+    expect(command.indexOf('target remote')).toBeLessThan(command.indexOf('virt2phys_mode off'))
+    const plain = shellCommand({ ...HOST, gdbVirt2Phys: 'none', gdbMemAccess: 'none' })
+    expect(plain).not.toContain('virt2phys_mode')
+    expect(plain).not.toContain('set_mem_access')
+    const kernel = shellCommand({ ...HOST, gdbVirt2Phys: 'on', gdbMemAccess: 'progbuf' })
+    expect(kernel).toContain("'monitor riscv virt2phys_mode on'")
+    expect(kernel).toContain("'monitor riscv set_mem_access progbuf'")
+    const said: string[] = []
+    readHosts({ hosts: [] }, { hosts: [{ id: 'c', ssh: 'root@c', gdbVirt2Phys: 'bad', gdbMemAccess: 'bad' }] }, line => said.push(line))
+    expect(said.join('\n')).toContain('gdbVirt2Phys "bad"')
+    expect(said.join('\n')).toContain('gdbMemAccess "bad"')
+  })
+})
+
+describe('feedback #126: snapshot never pokes an unexamined target and can skip registers during a session', () => {
+  function tclHost(): { calls: () => string, restore: () => void } {
+    const state = dir()
+    const logFile = join(state, 'calls.log')
+    const ssh = join(state, 'ssh')
+    writeFileSync(ssh, [
+      '#!/bin/sh',
+      `printf '%s\n' "$*" >> '${logFile}'`,
+      'case "$*" in',
+      '  *python3*set\\ out*) printf "pc (/64): 0x1000\n" ;;',
+      '  *python3*) printf "    TargetName  Type  Endian TapName  State\n 0  k3.x100.0  riscv  little  k3.cpu  %s\n" "$(cat \"${S:-/nonexistent}\" 2>/dev/null || echo unknown)" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n').replace('${S:-/nonexistent}', join(state, 'state')))
+    chmodSync(ssh, 0o755)
+    const previous = process.env.PATH
+    process.env.PATH = `${state}:${previous ?? ''}`
+    return {
+      calls: () => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''),
+      restore: () => { process.env.PATH = previous ?? '' },
+    }
+  }
+
+  it('sends no halt or reg to an unexamined target', async () => {
+    const host = tclHost()
+    try {
+      // Default state file is missing → unknown: snapshot must return examined:false without halt/reg.
+      const snap = await snapshot(HOST)
+      expect(snap.examined).toBe(false)
+      expect(snap.targets[0]).toMatchObject({ state: 'unknown' })
+      expect(snap.registers).toEqual([])
+      expect(host.calls()).not.toContain('halt')
+      expect(host.calls()).not.toContain('reg pc')
+    } finally { host.restore() }
+  })
+
+  it('reads only the target table when registers are disabled (a debug session is open)', async () => {
+    const state = dir()
+    const logFile = join(state, 'calls.log')
+    const ssh = join(state, 'ssh')
+    writeFileSync(ssh, [
+      '#!/bin/sh',
+      `printf '%s\n' "$*" >> '${logFile}'`,
+      'case "$*" in',
+      '  *python3*) printf "    TargetName  Type  Endian TapName  State\n 0  k3.x100.0  riscv  little  k3.cpu  running\n" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    chmodSync(ssh, 0o755)
+    const previous = process.env.PATH
+    process.env.PATH = `${state}:${previous ?? ''}`
+    try {
+      const snap = await snapshot(HOST, { registers: false })
+      expect(snap.tclPaused).toBe(true)
+      expect(snap.examined).toBe(true)
+      expect(snap.halts).toBe(0)
+      expect(snap.registers).toEqual([])
+      const calls = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+      expect(calls).not.toContain('halt')
+      expect(calls).not.toContain('resume')
+      expect(calls).not.toContain('reg pc')
+    } finally { process.env.PATH = previous ?? '' }
+  })
+})
+
+describe('feedback #126: reset cleans tmux/gdb and reports a power cycle on DM errors', () => {
+  it('kills the tmux server and leftover gdb before restarting OpenOCD, and fails at once on DM busy', async () => {
+    const state = dir()
+    const logFile = join(state, 'calls.log')
+    const ssh = join(state, 'ssh')
+    writeFileSync(ssh, [
+      '#!/bin/sh',
+      'S=\'' + state + '\'',
+      `printf '%s\n' "$*" >> '${logFile}'`,
+      'case "$*" in',
+      '  *capture-pane*) printf "Remote debugging using 127.0.0.1:3340\n0x0 in ?? ()\n(gdb) \n" ;;',
+      '  *"-tt"*) sleep 5 ;;',
+      '  *"for f in"*) true ;;',
+      '  *"ss -ltnp"*) [ -f "$S/running" ] && echo "LISTEN 0 128 127.0.0.1:16663 0.0.0.0:* users:((\"openocd\",pid=4242,fd=7))" || true ;;',
+      '  *"ss -ltn"*) [ -f "$S/running" ] && echo "LISTEN 0 128 127.0.0.1:16663 0.0.0.0:*" || true ;;',
+      '  *"ss -tn"*) echo 0 ;;',
+      '  *"kill -0"*) [ -f "$S/running" ] && echo yes || echo no ;;',
+      '  *"nohup setsid"*) touch "$S/running"; echo 4242 > "$S/pid" ;;',
+      '  *"cat "*pid*) [ -f "$S/running" ] && echo 4242 || true ;;',
+      '  *kill*) rm -f "$S/running" ;;',
+      '  *"tail -n"*) cat "$S/log" 2>/dev/null || true ;;',
+      '  *python3*) printf "    TargetName  Type  Endian TapName  State\n 0  k3.x100.0  riscv  little  k3.cpu  unknown\n" ;;',
+      '  *"stat -c %s"*) echo 0 ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    chmodSync(ssh, 0o755)
+    const previous = process.env.PATH
+    process.env.PATH = `${state}:${previous ?? ''}`
+    try {
+      writeFileSync(join(state, 'log'), 'Error: Timed out after 5s waiting for busy to go low (abstractcs=0x2001002)\nError: Failed to read memory (addr=0x0) progbuf=failed, sysbus=disabled, abstract=disabled\n')
+      const made = new BoardLab({ db: openDatabase(join(dir(), 'reset126.sqlite')), now: () => Date.parse('2026-12-03T10:00:00Z') })
+      made.boards.add('user:dana', { name: 'board-1', slot: 1 } as never)
+      made.use(jtagDebugger({ hosts: [{ ...HOST, shellOn: 'pan@build' }], timings: { timeoutMs: 3000, pollMs: 20, restartAfterMs: 100, attempts: 3, stopTimeoutMs: 100, gdbTimeoutMs: 300, gdbPollMs: 15 } } as never))
+      const attach = made.api.match('POST', '/api/jtag/attach')!
+      await attach.endpoint.handle({ query: new URLSearchParams(), params: {}, body: { debugger: 'k3-75', board: 'board-1', purpose: 't' }, caller: { holder: 'user:dana', local: true } } as never)
+      const found = made.api.match('POST', '/api/jtag/shell/reset')!
+      const started = Date.now()
+      const done = await found.endpoint.handle({ query: new URLSearchParams(), params: {}, body: { debugger: 'k3-75' }, caller: { holder: 'user:dana', local: true } } as never) as any
+      expect(done.ok).toBe(false)
+      expect(done.needsPowerCycle).toBe(true)
+      expect(done.diagnosis).toBe('dm-busy')
+      expect(done.advice).toContain('请断电重上电')
+      expect(done.note).toContain('请断电重上电')
+      // One start, fast failure: no restart loop.
+      const calls = readFileSync(logFile, 'utf8')
+      expect(calls.match(/nohup setsid/g)?.length).toBe(1)
+      expect(Date.now() - started).toBeLessThan(2000)
+      // Both tmux server and leftover gdb cleanup ran before the bring-up.
+      expect(calls).toContain('tmux -L boardlab-jtag kill-server')
+      expect(calls).toContain('/proc/[0-9]*')
+      expect(calls).not.toContain('pkill')
+    } finally { process.env.PATH = previous ?? '' }
   })
 })

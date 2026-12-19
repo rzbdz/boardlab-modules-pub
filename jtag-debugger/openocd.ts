@@ -8,10 +8,13 @@
  */
 import type { HostSetting } from './settings.ts'
 import {
-  EXAM_FAILURE, SESSION, TMUX_DIR, gdbBinaryName, logVerdict, parseTargets, quote, shellRun, sshRun, stripAnsi, tcl,
-  targetUsable, type Target,
+  EXAM_FAILURE, EXAM_SUCCESS, SESSION, TMUX_DIR, gdbBinaryName, isUnavailable, logVerdict, parseTargets, quote,
+  shellHost, shellRun, sshRun, stripAnsi, tcl, targetUsable, type Target,
 } from './shell.ts'
+import { diagnoseLog, POWER_CYCLE_ADVICE, type CommDiagnosis } from './diagnose.ts'
 export { SESSION, shellCommand } from './shell.ts'
+export { diagnoseLog, diagnoseGdbOutput, POWER_CYCLE_ADVICE } from './diagnose.ts'
+export type { CommDiagnosis } from './diagnose.ts'
 
 /** Where OpenOCD's log goes when `openocdLog` is not configured: the remote user's state dir, not `/tmp`. */
 export const DEFAULT_OPENOCD_LOG = '~/.local/state/boardlab/openocd.log'
@@ -33,7 +36,10 @@ export interface BringupTimings {
 }
 
 export const DEFAULT_BRINGUP: BringupTimings = {
-  timeoutMs: 60_000, pollMs: 1000, restartAfterMs: 15_000, attempts: 3, stopTimeoutMs: 5000,
+  // Examination is waited for once, not retried: a communication error (DM busy, dtmcontrol, LIBUSB, not examined)
+  // stops at once and asks for a power cycle (feedback #126 §5). `restartAfterMs` / `attempts` stay for config
+  // compatibility; they are not used to restart an OpenOCD that reported a communication failure.
+  timeoutMs: 60_000, pollMs: 1000, restartAfterMs: 15_000, attempts: 1, stopTimeoutMs: 5000,
   gdbTimeoutMs: 25_000, gdbPollMs: 400,
 }
 
@@ -89,6 +95,9 @@ export function openocdSetsOf(host: HostSetting): Record<string, string> {
   return sets
 }
 
+/** Where an `openocdConfig` written by the module lives: a persistent path, never `/tmp`. */
+export const openocdConfigPath = (host: HostSetting) => host.openocdConfigPath || `~/.local/state/boardlab/jtag/${host.id}.cfg`
+
 /** The host's OpenOCD command as argv, with `-c {set VAR VALUE}` injected before the first `-f` config. */
 export function openocdArgv(host: HostSetting): string[] {
   if (!host.openocd) return []
@@ -101,7 +110,24 @@ export function openocdArgv(host: HostSetting): string[] {
     if (at < 0) at = 1
     words.splice(at, 0, ...inserts)
   }
+  // A config the module generates from the host settings (`openocdConfig`): written to a persistent path and passed
+  // with `-f` when the command itself names none, so no file has to be copied by hand.
+  if (host.openocdConfig && !configFilesOf(words.join(' ')).length) words.push('-f', openocdConfigPath(host))
   return words
+}
+
+/** Write the host's `openocdConfig` to `openocdConfigPath` on the board host (atomic: temp then mv), persistent dir. */
+export async function writeOpenocdConfig(host: HostSetting): Promise<{ ok: boolean, path?: string, why?: string }> {
+  if (!host.openocdConfig) return { ok: true }
+  const path = openocdConfigPath(host)
+  const dir = dirOf(path)
+  const target = shellPath(path)
+  const temp = shellPath(`${path}.tmp`)
+  const encoded = Buffer.from(host.openocdConfig, 'utf8').toString('base64')
+  const command = `mkdir -p ${shellPath(dir)} 2>/dev/null || true; printf '%s' ${quote(encoded)} | base64 -d > ${temp} && mv ${temp} ${target}`
+  try { await sshRun(host, command, 10_000) }
+  catch (error) { return { ok: false, path, why: `写不了生成的 OpenOCD 配置 ${path}：${(error as Error).message}` } }
+  return { ok: true, path }
 }
 
 /** The effective OpenOCD command line, shell-quoted (what is actually run and logged). */
@@ -157,7 +183,7 @@ export async function openocdLogTail(host: HostSetting, lines = 20): Promise<str
 /** OpenOCD's own words for a failed examination, as a page or a reset result shows them. */
 export function summarizeLog(tail: string): string {
   const lines = tail.split('\n').map(line => line.trim()).filter(Boolean)
-  const telling = lines.filter(line => /Examination failed|not examined|dtmcontrol|Can't find|DM didn't acknowledge|Error:|Warn :/i.test(line))
+  const telling = lines.filter(line => /Examination failed|not examined|dtmcontrol|Can't find|DM didn't acknowledge|LIBUSB|abstractcs|dmstatus|dtmcs|busy to go low|Error:|Warn :/i.test(line))
   const picked = (telling.length ? telling : lines).slice(-3)
   return picked.map(line => line.replace(/^\s*(Error|Warn|Info)\s*:\s*/i, '')).join(' / ')
 }
@@ -176,6 +202,12 @@ export function openocdPorts(host: HostSetting): string[] {
 async function listeningAny(host: HostSetting, ports: string[]): Promise<boolean> {
   const out = await sshRun(host, `ss -ltn 2>/dev/null | awk '{print $4}' | grep -E ':(${ports.join('|')})$' || true`, 8000).catch(() => '')
   return out.trim().length > 0
+}
+
+/** TCP clients whose peer is one of these ports (e.g. a leftover gdb holding the GDB port). */
+async function clientCount(host: HostSetting, ports: string[]): Promise<number> {
+  const out = await sshRun(host, `ss -tn state established 2>/dev/null | grep -E '(:(${ports.join('|')})) ' | wc -l`, 8000).catch(() => '0')
+  return Number(out.trim()) || 0
 }
 
 async function ownerPids(host: HostSetting, ports: string[]): Promise<number[]> {
@@ -222,6 +254,10 @@ export async function stopOpenocd(host: HostSetting, timings: Pick<BringupTiming
 export async function startOpenocd(host: HostSetting): Promise<{ ok: boolean, why?: string }> {
   const argv = openocdArgv(host)
   if (!argv.length) return { ok: false, why: '没有配置 OpenOCD 的启动命令（hosts[].openocd）' }
+  if (host.openocdConfig) {
+    const wrote = await writeOpenocdConfig(host)
+    if (!wrote.ok) return { ok: false, why: wrote.why }
+  }
   const log = openocdLogPath(host)
   const pidFile = `${log}.pid`
   const logShell = shellPath(log)
@@ -248,104 +284,127 @@ const stateSummary = (targets: Target[]) => {
   return [...counts].map(([state, count]) => `${state} ${count}`).join(' · ')
 }
 
-const RETRY_EXAMINE = 'catch {riscv examine}\ncatch {examine}\ntargets'
-
 export interface BringupResult {
   ok: boolean
   /** OpenOCD was started and its targets passed examination in this run. */
   restarted: boolean
   note: string
-  stage?: 'config' | 'stop' | 'start' | 'examine'
+  stage?: 'config' | 'gdb' | 'stop' | 'start' | 'examine'
   logTail?: string
+  /** A fatal communication/state error: a power cycle is needed, retrying does not help. */
+  needsPowerCycle?: boolean
+  /** What the person should do about it (`请断电重上电…`). */
+  advice?: string
+  /** Machine kind from `diagnoseLog` (`dm-busy`, `probe`, `dm`, `examine`, `timeout`, `config`). */
+  diagnosis?: string
 }
 
 /**
- * Verified OpenOCD bring-up: check the config exists, stop the process owning the ports, start it detached, then wait
- * until TCL reports at least one target in a real state (halted/running/debug — not `unknown` or `examination failed`).
- * While examination is failing, `riscv examine` is retried with backoff and OpenOCD is restarted (up to `attempts`);
- * the whole thing is bounded by `timeoutMs`. Only a target that answered passes; anything else returns the reason and
- * the tail of OpenOCD's log so the caller can show why and stay retryable.
+ * Verified OpenOCD bring-up: make sure no old gdb holds the GDB port, check the config exists (writing a generated
+ * `openocdConfig` to its persistent path), stop the process owning the ports, start it detached, then wait until TCL
+ * reports at least one target in a real state (halted/running/debug — not `unknown` or `examination failed`).
+ *
+ * A communication error (DM busy / `abstractcs`, dmstatus/dtcmcs, LIBUSB_ERROR_NO_DEVICE, sbbusy timeout, `not
+ * examined`, or the log's own `Examination failed`) **fails at once** with `needsPowerCycle` and the `请断电重上电`
+ * advice: retrying examine/halt/resume only makes the Debug Module worse (feedback #126 §5). Only a slow start with no
+ * error yet is waited out up to `timeoutMs`; configuration errors (`Can't find …cfg`) are reported as `配置缺失`.
  */
 export async function bringupOpenocd(host: HostSetting, timings: BringupTimings): Promise<BringupResult> {
   if (!host.openocd) return { ok: true, restarted: false, note: '没有配置 OpenOCD 的启动命令（hosts[].openocd），只重开了 gdb' }
   const missing = await missingOpenocdConfigs(host).catch(() => [] as string[])
   if (missing.length) {
     const tail = await openocdLogTail(host)
-    const reason = `配置缺失：${missing.join('、')}（hosts[].openocd 引用的 -f 配置不存在，建议放持久目录如 /opt/jtag/run/）`
-    return { ok: false, restarted: false, stage: 'config', note: tail ? `${reason}；日志：${summarizeLog(tail)}` : reason, logTail: tail || undefined }
+    const reason = `配置缺失：${missing.join('、')}（hosts[].openocd 引用的 -f 配置不存在，建议放持久目录如 /opt/jtag/run/，或用 openocdConfig 由模块生成）`
+    return { ok: false, restarted: false, stage: 'config', note: tail ? `${reason}；日志：${summarizeLog(tail)}` : reason, logTail: tail || undefined, diagnosis: 'config' }
   }
   const ports = openocdPorts(host)
   const logFile = openocdLogPath(host)
   const pidFile = `${logFile}.pid`
   const deadline = Date.now() + Math.max(1, timings.timeoutMs)
-  const maxAttempts = Math.max(1, timings.attempts)
   let lastTail = ''
   let lastReason = ''
   let startedOnce = false
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  // 0. The old gdb/tmux is already killed by the caller (reset step 1); make sure nothing is still connected to the
+  // GDB port before OpenOCD starts — a leftover gdb holds OpenOCD's one RSP connection (`no more connections allowed`).
+  await killLeftoverGdb(host)
+  const genv = openocdPorts(host).filter(port => port === host.gdb.slice(host.gdb.lastIndexOf(':') + 1))
+  for (let waits = 0; genv.length && (await clientCount(host, genv)) > 0; waits++) {
+    if (waits >= 10) {
+      return { ok: false, restarted: false, stage: 'gdb', note: `GDB 端口 ${host.gdb} 上仍有残留客户端（旧 gdb 占用 OpenOCD 的唯一连接）：先结束残留 gdb/tmux 再重开`, diagnosis: 'gdb-client' }
+    }
+    await killLeftoverGdb(host)
+    await sleep(Math.max(20, Math.min(timings.pollMs, 300)))
+  }
+  for (let attempt = 1; attempt <= Math.max(1, timings.attempts); attempt++) {
     if (Date.now() >= deadline) break
-    // The old process is stopped before every start: the first attempt replaces a stale OpenOCD, a later attempt
-    // replaces the one whose examination did not pass.
     const stop = await stopOpenocd(host, timings)
     if (!stop.ok) return { ok: false, restarted: false, stage: 'stop', note: stop.why ?? '老的 OpenOCD 停不掉', logTail: lastTail || undefined }
     const started = await startOpenocd(host)
-    if (!started.ok) return { ok: false, restarted: false, stage: 'start', note: `${started.why}（看 ${logFile}）`, logTail: await openocdLogTail(host) || undefined }
+    if (!started.ok) {
+      const config = started.why?.includes('写不了生成的') || started.why?.includes('配置')
+      return { ok: false, restarted: false, stage: config ? 'config' : 'start', note: `${started.why}（看 ${logFile}）`, logTail: await openocdLogTail(host) || undefined, diagnosis: config ? 'config' : undefined }
+    }
     startedOnce = true
-    const attemptStart = Date.now()
-    let backoff = Math.max(1, timings.pollMs)
-    let lastExamineTry = 0
-    let failingSince = 0
     while (Date.now() < deadline) {
       await sleep(Math.max(1, Math.min(timings.pollMs, Math.max(1, deadline - Date.now()))))
       const state = await processState(host, pidFile)
       if (state === 'dead') {
         const tail = await openocdLogTail(host)
+        const diag = diagnoseLog(tail)
         const why = summarizeLog(tail) || '日志里没有原因'
+        // OpenOCD dying on a comm error is the same "stop, power-cycle" advice; a config error is not.
         return {
-          ok: false, restarted: false, stage: 'start',
-          note: `OpenOCD 起来后立刻退出了：${why}（看 ${logFile}）`, logTail: tail || undefined,
+          ok: false, restarted: false, stage: diag.kind === 'config' ? 'config' : 'start',
+          note: `OpenOCD 起来后立刻退出了：${why}（看 ${logFile}）${diag.fatal && diag.advice ? `；${diag.advice}` : ''}`,
+          logTail: tail || undefined, ...(diag.fatal ? { needsPowerCycle: diag.kind !== 'config', advice: diag.advice, diagnosis: diag.kind } : {}),
         }
       }
       let targets: Target[] | null = null
-      try {
-        targets = parseTargets(await tcl(host, 'targets', 3500, 2000))
-      } catch { targets = null }
+      try { targets = parseTargets(await tcl(host, 'targets', 3500, 2000)) } catch { targets = null }
       if (targets && targets.length && targets.some(target => targetUsable(target.state))) {
         return { ok: true, restarted: true, note: '' }
       }
+      const tail = await openocdLogTail(host)
+      if (tail) lastTail = tail
+      // A fatal communication error in the log stops the bring-up at once: no examine retry, no halt/resume, no restart
+      // loop — ask the operator to power-cycle the board (feedback #126 §5).
+      const diag = diagnoseLog(tail)
+      if (diag.kind === 'config') {
+        return { ok: false, restarted: false, stage: 'config', note: `配置错误：${summarizeLog(tail) || diag.reason}（看 ${logFile}）；${diag.advice}`, logTail: tail, diagnosis: 'config' }
+      }
+      if (diag.fatal) {
+        return {
+          ok: false, restarted: false, stage: 'examine',
+          note: `OpenOCD 起来后 examination 未通过（JTAG 通信异常）：${summarizeLog(tail) || diag.reason || '未识别'}；${diag.advice ?? POWER_CYCLE_ADVICE}`,
+          logTail: tail, needsPowerCycle: true, advice: diag.advice ?? POWER_CYCLE_ADVICE, diagnosis: diag.kind,
+        }
+      }
       if (targets && targets.length) {
         lastReason = `目标 ${targets.length} 个，均未进入 halted/running（${stateSummary(targets)}）`
-        if (Date.now() - lastExamineTry >= backoff) {
-          lastExamineTry = Date.now()
-          try { await tcl(host, RETRY_EXAMINE, 3500, 2000) } catch { /* the next poll reads the table again */ }
-          backoff = Math.min(backoff * 2, Math.max(timings.pollMs * 4, 2000))
-        }
+        // Several harts unavailable at once usually means the board only brings one core online: suggest 1x1.
+        const unavailable = targets.filter(target => isUnavailable(target.state)).length
+        if (unavailable >= 2 && targets.length >= 2) lastReason += '；若这块板只 online 一个核，hosts 项配 cores: "1x1"'
       } else if (state !== 'alive' && !(await listeningAny(host, ports))) {
         // No pid yet and nothing listening: OpenOCD is still starting; keep waiting (the deadline bounds it).
         continue
       }
-      const tail = await openocdLogTail(host)
-      if (tail && EXAM_FAILURE.test(tail)) {
-        lastTail = tail
-        const match = tail.split('\n').map(line => line.trim()).reverse().find(line => EXAM_FAILURE.test(line))
-        if (match) lastReason = match
-        if (!failingSince) failingSince = Date.now()
-      }
-      // Examination keeps failing: restart OpenOCD rather than wait out the whole timeout on a dead examination.
-      if (failingSince && attempt < maxAttempts && Date.now() - failingSince >= timings.restartAfterMs) break
     }
     lastTail = await openocdLogTail(host) || lastTail
     if (lastTail) lastReason = summarizeLog(lastTail) || lastReason
-    if (attempt < maxAttempts && Date.now() < deadline) {
-      const stopAgain = await stopOpenocd(host, timings)
-      if (!stopAgain.ok) return { ok: false, restarted: false, stage: 'stop', note: stopAgain.why ?? 'OpenOCD 停不掉', logTail: lastTail || undefined }
+    // The old single-attempt default stops here. A test that sets attempts > 1 only retries when nothing fatal was
+    // logged (a slow start); a fatal error has already returned above.
+    if (attempt < Math.max(1, timings.attempts) && Date.now() < deadline) {
+      await stopOpenocd(host, timings)
     }
   }
   if (!startedOnce) return { ok: false, restarted: false, stage: 'examine', note: 'OpenOCD 没有启动（超时前没有时间重试）', logTail: lastTail || undefined }
+  const diag = diagnoseLog(lastTail)
+  const advice = diag.fatal && diag.advice ? diag.advice : undefined
   return {
     ok: false, restarted: false, stage: 'examine',
-    note: `OpenOCD 已启动但 examination 未通过：${lastReason || '目标没有被识别'}（看 ${logFile}）`,
+    note: `OpenOCD 已启动但 examination 未通过：${lastReason || '目标没有被识别'}（看 ${logFile}）${advice ? `；${advice}` : ''}`,
     logTail: lastTail || undefined,
+    ...(advice ? { needsPowerCycle: diag.kind !== 'config', advice, diagnosis: diag.kind } : {}),
   }
 }
 
@@ -365,17 +424,25 @@ export function gdbConnected(screen: string): boolean {
 
 /**
  * Kill every gdb process on the shell host that is a client of this debugger's gdb (or relay) port, plus ones running
- * the host's gdb binary with this module's probe relay, and any old tmux session for the debugger. Only PIDs other than
- * this ssh's own ancestry are killed: the command finds them by `/proc/<pid>/cmdline`, not by a pattern bash matches.
+ * the host's gdb binary with this module's probe relay, and the debugger's tmux server (`tmux -L boardlab-jtag`, which
+ * holds its sessions and any gdb started by them). Only PIDs other than this ssh's own ancestry are killed: the command
+ * finds them by `/proc/<pid>/cmdline`, not by a pattern bash matches (no `pkill -f`, which can match the shell itself).
  */
 export async function killLeftoverGdb(host: HostSetting): Promise<void> {
+  await killLeftoverGdbOn(shellHost(host), host)
+  // Pre-shellOn sessions lived on the board host under the legacy name: clean those there too.
+  if (shellHost(host) !== host.ssh) await killLeftoverGdbOn(host.ssh, host)
+}
+
+async function killLeftoverGdbOn(where: string, host: HostSetting): Promise<void> {
   const bin = gdbBinaryName(host)
   const name = bin.slice(bin.lastIndexOf('/') + 1)
   const port = host.gdb.slice(host.gdb.lastIndexOf(':') + 1)
   // Processes are found by their /proc cmdline (and this sh, `$$`, is skipped): never a `pkill -f` pattern, which would
-  // also match the shell running it. Only a process whose argv[0] is this host's gdb binary AND whose command line
-  // names this debugger's GDB port is killed (the `target remote …:<port>` it was started with), so another
-  // debugger's gdb on the same host, and the relay (`ssh -W`), are left alone.
+  // also match the shell running it. Killed: this host's gdb binary whose command line names this debugger's GDB port
+  // (the `target remote …:<port>` / relay `-W 127.0.0.1:<port>` it was started with), including `-ex` variants; the
+  // relay ssh itself is left alone. The tmux server of this module (`-L boardlab-jtag`) is killed so a leftover pane
+  // holding gdb cannot survive. A gdb running the module's `target remote` line for this port is killed by name too.
   const script = [
     'for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$$" ] && continue;',
     '  c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null) || continue;',
@@ -383,7 +450,15 @@ export async function killLeftoverGdb(host: HostSetting): Promise<void> {
     `  case "$a" in "${bin}"|"${name}"|*/"${name}") case "$c" in *"127.0.0.1:${port}"*|*":${port} "*) kill "$p" 2>/dev/null || true ;; esac ;; esac;`,
     'done',
   ].join(' ')
-  await shellRun(host, `tmux -L ${TMUX_DIR} kill-session -t ${SESSION(host)} 2>/dev/null; ${script}`, 8000).catch(() => {})
+  const tmux = `tmux -L ${TMUX_DIR} kill-server 2>/dev/null || true`
+  const whereHost = { ...host, ssh: where }
+  await sshRun(whereHost, `${tmux}; ${script}`, 8000).catch(() => {})
+}
+
+/** Kill the module's tmux server on the shell host (every boardlab-jtag session, including gdb's) and the legacy one. */
+export async function killTmuxServer(host: HostSetting): Promise<void> {
+  await shellRun(host, `tmux -L ${TMUX_DIR} kill-server 2>/dev/null || true`, 8000).catch(() => {})
+  if (shellHost(host) !== host.ssh) await sshRun(host, `tmux -L ${TMUX_DIR} kill-server 2>/dev/null || true`, 8000).catch(() => {})
 }
 
 /** A new gdb session starts tmux on the shell host (`startShell` in shell.ts); this waits until it is really attached. */
@@ -395,6 +470,10 @@ export async function waitForGdb(host: HostSetting, timings: Pick<BringupTimings
     const raw = await shellRun(host, `tmux -L ${TMUX_DIR} capture-pane -p -t ${session} -S -200 2>/dev/null || true`, 8000).catch(() => '')
     screen = stripAnsi(raw).replace(/\r/g, '').trimEnd()
     if (gdbConnected(screen)) return { ok: true, note: '' }
+    // gdb already said why it cannot connect (no more connections allowed / Remote communication error / E0E): fail
+    // fast with that line instead of waiting out the timeout (feedback #126 §6f).
+    const fatal = screen.split('\n').map(line => line.trim()).find(line => /no more connections allowed|Remote communication error|Target disconnected|Remote connection closed|Could not read registers|E0E/i.test(line))
+    if (fatal) return { ok: false, note: `gdb 没有连上目标：${fatal}。${/no more connections allowed/i.test(fatal) ? '残留 gdb 占着 OpenOCD 的唯一连接，先清理旧 gdb/tmux 再重开' : '点「重开调试」重建 gdb；若 OpenOCD 日志有 DM/JTAG 异常，请断电重上电'}`, screen }
     await sleep(Math.max(1, Math.min(timings.gdbPollMs, Math.max(1, deadline - Date.now()))))
   }
   const tail = screen.split('\n').map(line => line.trimEnd()).filter(Boolean).slice(-4).join(' / ')

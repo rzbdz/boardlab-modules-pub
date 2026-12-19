@@ -13,8 +13,8 @@
  */
 import type { RemoteCommand, RemoteCommandGroup } from 'boardlab'
 
-interface Debugger { id: string, title: string, ssh: string, state: string, attached: string | null, holder: string | null, shell: boolean }
-interface Snapshot { host: string, reachable: boolean, reason?: string | null, targets: Array<{ name: string, state: string }>, halts: number, registers: Array<{ label: string, value: string }> }
+interface Debugger { id: string, title: string, ssh: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: string, lostReason?: string, advice?: string }
+interface Snapshot { host: string, reachable: boolean, reason?: string | null, examined?: boolean, unavailable?: number, hint?: string | null, lostReason?: string | null, advice?: string | null, tclPaused?: boolean, targets: Array<{ name: string, state: string }>, halts: number, registers: Array<{ label: string, value: string }> }
 
 const jtag: RemoteCommand = {
   name: 'jtag', noBoard: true,
@@ -26,6 +26,9 @@ const jtag: RemoteCommand = {
     'jtag send <debugger> <gdb 命令…>\t发一句 gdb 命令，返回输出（先 boardlab lock 这块板子）',
     'jtag interrupt <debugger>\t按 Ctrl-C（打断正卡住的 continue）',
     'jtag reset <debugger>\t重开调试：板子复位后旧 gdb/OpenOCD 都连不上，这里一起重开（探针是夹具，不用拿锁）',
+    '说明：出现 DM busy / dmstatus=0x0 / dtcmcs 异常 / LIBUSB_ERROR_NO_DEVICE / examination failed 时不要反复重试；',
+    '      按提示「断电重上电」（先上电、串口到目标阶段后再启动 OpenOCD），再 boardlab jtag reset。',
+    '      外设寄存器读写默认已设 monitor riscv virt2phys_mode off 与 monitor riscv set_mem_access sysbus。',
   ],
   async run({ args, client, out, token }) {
     const [what] = args
@@ -47,8 +50,9 @@ const jtag: RemoteCommand = {
       out(debuggers, () => {
         if (!debuggers.length) return console.log('还没有调试器：在 boardd.json 里给 jtag-debugger 配 hosts')
         for (const item of debuggers) {
-          const gdb = item.attached ? (item.shell ? '  gdb 在跑' : '') : ''
+          const gdb = item.attached ? (item.gdb === 'lost' ? '  gdb 已断开（需重开）' : item.shell ? '  gdb 在跑' : '') : ''
           console.log(`${item.id}  ${item.attached ? `接在 ${item.attached}` : '未接'}${item.holder ? `（${item.holder} 标的）` : ''}${gdb}  ${item.title}`)
+          if (item.lostReason) console.log(`  ${item.lostReason}${item.advice ? `；${item.advice}` : ''}`)
         }
       })
       return
@@ -79,6 +83,9 @@ const jtag: RemoteCommand = {
         const counts = new Map<string, number>()
         for (const target of snap.targets) counts.set(target.state, (counts.get(target.state) ?? 0) + 1)
         console.log(`目标 ${snap.targets.length} 个：${[...counts].map(([state, n]) => `${state} ${n}`).join(' · ')}`)
+        if (snap.hint) console.log(`  ${snap.hint}`)
+        if (snap.advice) console.log(`  处理建议：${snap.advice}`)
+        if (snap.tclPaused) console.log('  调试会话占用中：本次只读目标表，不读寄存器')
         // A board that was running when it was asked: the snapshot stopped it to read, and started it again.
         if (snap.halts) console.log('  目标在跑，读之前先停下，读完又跑起来了')
         for (const entry of snap.registers) console.log(`  ${entry.label} = ${entry.value}`)
@@ -98,11 +105,13 @@ const jtag: RemoteCommand = {
     if (what === 'reset') {
       const [, id] = args
       if (!id) throw new Error('用法：boardlab jtag reset <debugger>')
-      const done = await call<{ ok: boolean, openocd: boolean, gdb?: boolean, stage?: string, note?: string, logTail?: string }>('POST', '/api/jtag/shell/reset', { debugger: id })
+      const done = await call<{ ok: boolean, openocd: boolean, gdb?: boolean, stage?: string, note?: string, logTail?: string, needsPowerCycle?: boolean, advice?: string, diagnosis?: string }>('POST', '/api/jtag/shell/reset', { debugger: id })
       if (!done.ok) {
         console.error(`${id}：${done.note || '重开失败'}`)
+        if (done.advice) console.error(`处理建议：${done.advice}`)
         if (done.logTail) console.error(done.logTail.split('\n').slice(-8).join('\n'))
-        if (!done.gdb && done.openocd === false) console.error('（可以稍后再试一次 boardlab jtag reset）')
+        if (done.needsPowerCycle) console.error('（这是通信/DM/探针状态异常，不是配置问题：不要再重试或 halt/resume；请断电重上电后再 reset）')
+        else if (!done.gdb && done.openocd === false) console.error('（可以稍后再试一次 boardlab jtag reset）')
         throw new Error(`重开调试失败：${done.note || '未通过验证'}`)
       }
       console.log(done.openocd ? `${id}：OpenOCD 与 gdb 都已重开（目标已通过 examination，gdb 已连上）` : `${id}：gdb 已重开并连上；${done.note || 'OpenOCD 没动'}`)
