@@ -48,11 +48,29 @@ export interface HostSetting {
   /** The architecture gdb is told (`riscv:rv64` when unset). */
   arch?: string
   /**
+   * `monitor riscv virt2phys_mode <value>` gdb runs right after `target remote`: `off` by default (peripheral register /
+   * BROM debugging: physical addresses, no virtual translation). `none` skips the monitor; `on` restores the other mode.
+   */
+  gdbVirt2Phys?: 'off' | 'on' | 'none'
+  /**
+   * `monitor riscv set_mem_access <value>` gdb runs right after `target remote`: `sysbus` by default (DM system-bus
+   * master, not the program buffer — writing MMIO via progbuf hangs the DM busy → gdb E0E). `none` skips it.
+   */
+  gdbMemAccess?: 'sysbus' | 'abstract' | 'progbuf' | 'none'
+  /**
    * How to start OpenOCD on the board host, e.g. `/opt/jtag/openocd -f /opt/jtag/run/k3.cfg`. Set, and `重开调试`
    * also restarts OpenOCD — a board that was reset leaves the running OpenOCD unexamined for good, and only a fresh
    * process recovers. The `-f` config is checked before starting; keep it and `openocdLog` out of `/tmp` (it is wiped).
    */
   openocd?: string
+  /**
+   * A config the module writes to the board host itself (a persistent path, `openocdConfigPath`, default
+   * `~/.local/state/boardlab/jtag/<id>.cfg`) and passes as `-f` when the `openocd` command names no `-f`: a generated
+   * config (e.g. a 1x1 K3) does not depend on a hand-copied file in `/tmp`. `cores` / `openocdSets` still apply on top.
+   */
+  openocdConfig?: string
+  /** Where `openocdConfig` is written on the board host (default as above; never `/tmp`). */
+  openocdConfigPath?: string
   /** Where OpenOCD's own log goes on the board host (default `~/.local/state/boardlab/openocd.log`, not `/tmp`). */
   openocdLog?: string
   /**
@@ -98,6 +116,16 @@ export function readHosts(settings: JtagSettings | undefined, config: Record<str
     const bad = [['tcl', tcl], ['gdb', gdb]].filter(([, value]) => !addressOk(String(value)))
     if (bad.length) { warn(`jtag-debugger：第 ${at} 个 hosts 项的 ${bad.map(([key]) => key).join('、')} 不是 host:port（${bad.map(([, value]) => value).join('、')}），跳过`); continue }
     const openocd = item.openocd ? String(item.openocd) : undefined
+    const openocdConfig = item.openocdConfig ? String(item.openocdConfig) : undefined
+    const openocdConfigPathValue = item.openocdConfigPath ? String(item.openocdConfigPath) : undefined
+    const gdbVirt2Phys = item.gdbVirt2Phys ? String(item.gdbVirt2Phys) : undefined
+    if (gdbVirt2Phys && !['off', 'on', 'none'].includes(gdbVirt2Phys)) {
+      warn(`jtag-debugger：${id} 的 gdbVirt2Phys "${gdbVirt2Phys}" 不是 off/on/none，用默认 off`)
+    }
+    const gdbMemAccess = item.gdbMemAccess ? String(item.gdbMemAccess) : undefined
+    if (gdbMemAccess && !['sysbus', 'abstract', 'progbuf', 'none'].includes(gdbMemAccess)) {
+      warn(`jtag-debugger：${id} 的 gdbMemAccess "${gdbMemAccess}" 不是 sysbus/abstract/progbuf/none，用默认 sysbus`)
+    }
     const cores = item.cores ? String(item.cores).trim() : undefined
     if (cores && !coresSets(cores)) {
       warn(`jtag-debugger：第 ${at} 个 hosts 项（${id}）的 cores "${cores}" 不是 NxM（例如 1x1、2x4），忽略`)
@@ -118,7 +146,13 @@ export function readHosts(settings: JtagSettings | undefined, config: Record<str
           warn(`jtag-debugger：${id} 的 OpenOCD 配置 ${file} 在 /tmp 下，重启主机后会被清掉——建议移到持久目录（如 /opt/jtag/run/）`)
         }
       }
-      if (!configs.length) warn(`jtag-debugger：${id} 的 openocd 命令里没有 -f 配置文件；重开前无法检查它是否存在`)
+      if (!configs.length && !openocdConfig) warn(`jtag-debugger：${id} 的 openocd 命令里没有 -f 配置文件；重开前无法检查它是否存在（或用 openocdConfig 由模块写到持久路径）`)
+    }
+    if (openocdConfig && configFilesOf(openocd ?? '').length) {
+      warn(`jtag-debugger：${id} 同时配了 openocd 命令里的 -f 和 openocdConfig；生成的 openocdConfig 不会被使用，确认是否要二选一`)
+    }
+    if (openocdConfigPathValue && (openocdConfigPathValue === '/tmp' || openocdConfigPathValue.startsWith('/tmp/'))) {
+      warn(`jtag-debugger：${id} 的 openocdConfigPath ${openocdConfigPathValue} 在 /tmp 下，重启主机后会被清掉——建议放持久目录（默认 state 目录）`)
     }
     const openocdLog = item.openocdLog ? String(item.openocdLog) : undefined
     if (openocd && openocdLog && (openocdLog === '/tmp' || openocdLog.startsWith('/tmp/'))) {
@@ -134,7 +168,11 @@ export function readHosts(settings: JtagSettings | undefined, config: Record<str
       gdbBin: item.gdbBin ? String(item.gdbBin) : undefined,
       relay: item.relay ? String(item.relay) : undefined,
       openocd,
+      openocdConfig,
+      openocdConfigPath: openocdConfigPathValue,
       openocdLog,
+      ...(gdbVirt2Phys && ['off', 'on', 'none'].includes(gdbVirt2Phys) ? { gdbVirt2Phys: gdbVirt2Phys as HostSetting['gdbVirt2Phys'] } : {}),
+      ...(gdbMemAccess && ['sysbus', 'abstract', 'progbuf', 'none'].includes(gdbMemAccess) ? { gdbMemAccess: gdbMemAccess as HostSetting['gdbMemAccess'] } : {}),
       cores: cores && coresSets(cores) ? cores : undefined,
       ...(Object.keys(openocdSets).length ? { openocdSets } : {}),
       ...(item.timings && typeof item.timings === 'object' ? { timings: readTimings(undefined, { timings: item.timings }) } : {}),

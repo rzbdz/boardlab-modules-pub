@@ -72,12 +72,15 @@ function manager(boards, here) {
     const lost = attached && item.gdb === "lost";
     const unexamined = snap?.examined === false;
     const lostText = item.lostReason || snap?.lostReason || "Remote communication error / Target disconnected".trim();
+    const advice = item.advice || snap?.advice || void 0;
     body.push({
       kind: "group",
       title: item.title || item.id,
       body: [
         ...offline ? [text(`\u68C0\u6D4B\u5230\u8C03\u8BD5\u5668\u5DF2\u6389\u7EBF\uFF1A${item.ssh} \u4E0A\u7684 OpenOCD \u8FD8\u5728\uFF0C\u4F46 JTAG \u76EE\u6807\u5168\u90E8\u662F tap-disabled\uFF08${snap?.probeReason ?? "probe gone"}\uFF09\u2014\u2014\u63A2\u9488\u88AB\u62D4\u4E0B\u6216\u65AD\u7535\u4E86\u3002\u63D2\u56DE\u53BB\u540E\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D\u3002`, "warn")] : [],
-        ...!offline && unexamined ? [text(`\u76EE\u6807\u6CA1\u6709\u901A\u8FC7 examination\uFF08${snap?.lostReason || item.lostReason || "not examined / Examination failed"}\uFF09\uFF1A\u677F\u5B50\u53EF\u80FD\u521A\u590D\u4F4D\u6216\u8FD8\u6CA1\u4E0A\u7535\u3002\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D\u4F1A\u91CD\u542F OpenOCD \u5E76\u8F6E\u8BE2 examination\uFF0C\u76F4\u5230\u76EE\u6807\u771F\u7684\u88AB\u8BC6\u522B\u3001gdb \u8FDE\u4E0A\u4E3A\u6B62\u3002`, "warn")] : [],
+        ...!offline && unexamined ? [text(`\u76EE\u6807\u6CA1\u6709\u901A\u8FC7 examination\uFF08${snap?.lostReason || item.lostReason || "not examined / Examination failed"}\uFF09\uFF1A\u677F\u5B50\u53EF\u80FD\u521A\u590D\u4F4D\u6216\u8FD8\u6CA1\u4E0A\u7535\u3002\u70B9\u300C\u91CD\u5F00\u8C03\u8BD5\u300D\u4F1A\u91CD\u542F OpenOCD \u5E76\u7B49\u76EE\u6807\u771F\u7684\u88AB\u8BC6\u522B\u3001gdb \u8FDE\u4E0A\u4E3A\u6B62\u3002`, "warn")] : [],
+        ...!offline && advice ? [text(`\u5904\u7406\u5EFA\u8BAE\uFF1A${advice}`, "warn")] : [],
+        ...snap?.tclPaused ? [text("\u8C03\u8BD5\u4F1A\u8BDD\u5360\u7528\u4E2D\uFF1A\u5468\u671F\u6027\u5FEB\u7167\u53EA\u8BFB\u76EE\u6807\u8868\uFF0C\u4E0D\u53D1 halt/reg\uFF08\u4E0D\u4F1A\u6253\u6270 gdb \u548C OpenOCD\uFF09\u3002", "neutral")] : [],
         {
           kind: "facts",
           items: [
@@ -129,7 +132,7 @@ function manager(boards, here) {
                 if (!done.ok) throw new Error(`${done.note || "\u91CD\u5F00\u5931\u8D25"}${done.logTail ? `
 OpenOCD \u65E5\u5FD7\u5C3E\u90E8\uFF1A
 ${done.logTail.split("\n").slice(-6).join("\n")}` : ""}`);
-                return { message: done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09\uFF1A\u76EE\u6807\u5DF2\u901A\u8FC7 examination\uFF0Cgdb \u5DF2\u8FDE\u4E0A" };
+                return { message: done.note ? `\u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09\uFF1A\u76EE\u6807\u5DF2\u901A\u8FC7 examination\uFF0Cgdb \u5DF2\u8FDE\u4E0A" };
               }
             },
             {
@@ -206,7 +209,7 @@ var ui = {
           if (!done.ok) throw new Error(`${done.note || "\u91CD\u5F00\u5931\u8D25"}${done.logTail ? `
 OpenOCD \u65E5\u5FD7\u5C3E\u90E8\uFF1A
 ${done.logTail.split("\n").slice(-6).join("\n")}` : ""}`);
-          return { message: done.note ? `gdb \u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09\uFF1A\u76EE\u6807\u5DF2\u901A\u8FC7 examination\uFF0Cgdb \u5DF2\u8FDE\u4E0A" };
+          return { message: done.note ? `\u5DF2\u91CD\u5F00\uFF1B${done.note}` : "\u5DF2\u91CD\u5F00\uFF08\u542B OpenOCD\uFF09\uFF1A\u76EE\u6807\u5DF2\u901A\u8FC7 examination\uFF0Cgdb \u5DF2\u8FDE\u4E0A" };
         }
       }]
     }] : [];
