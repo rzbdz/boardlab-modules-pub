@@ -177,7 +177,10 @@ export async function scanGdbProcessesEverywhere(host: HostSetting): Promise<Kil
 export function openocdScanScript(host: HostSetting, configs: string[], anyConfig = false): string {
   const argvFirst = (host.openocd ?? '').trim().split(/\s+/).filter(Boolean)[0] ?? 'openocd'
   const name = baseName(argvFirst)
-  const cfgBits = configs.map(cfg => `case " $c " in *" ${cfg} "*|*" ${cfg} *) matched=1 ;; esac;`)
+  // One balanced `case` pattern per config (`*" <cfg> "*` in the space-padded cmdline): the previous second alternative
+  // `*" ${cfg} *)` had an unbalanced quote, so `sh` rejected the whole script (`Unterminated quoted string`) and the
+  // scan always came back empty — every running OpenOCD then looked foreign to `reset` and was reported as 配置不符.
+  const cfgBits = configs.map(cfg => `case " $c " in *" ${cfg} "*) matched=1 ;; esac;`)
   // With the host's `openocd` configured, a process is this debugger's when it runs that binary (or a process named
   // `openocd`); without it, any `openocd`. That covers a manual instance of the same binary with another config (e.g.
   // an isolated-port k3-sleep.cfg beside the configured k3.cfg) — a different program is never matched.
