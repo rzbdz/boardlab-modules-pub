@@ -123,9 +123,20 @@ OpenOCD 的 `-f` 配置和 `openocdLog` **不要放在 `/tmp`**：主机清理 `
 - 快照不再向未 examine 的目标发 `halt` / `reg`（只对 halted/running/debug 目标读寄存器），避免 `not examined` 刷屏和 `riscv_reg_get` 断言。
 - 调试会话占用期间（有 gdb 屏打开）：周期快照只读目标表、不发 `halt`/`reg`/`resume`；`jtag reset` 重启 OpenOCD 的整个临界期暂停该主机的 TCL 轮询（页面/接口看到 `tclPaused`）。如果不想让 boardd 的任何快照碰到你的调试，可以给 hosts 再配一个隔离端口的调试器项（例如 TCL `127.0.0.1:16664`、GDB `127.0.0.1:3341`，OpenOCD 第二个实例用这些端口），在调试会话里用它。
 - 快照接口（`/api/jtag/snapshot`）和状态 watch 每次都走 TCL，不返回旧缓存；`/api/jtag/debuggers` 在异常时也会重读而不是拿缓存里的 `running`。
-- 页面上：`lost` / 未通过 examination 时标题栏和调试器卡片的主按钮变为「已断开 · 重开」/「目标未识别 · 重开」，并显示原因；gdb 卡在 lost 时「重开调试」会把旧 gdb 彻底 kill 后重建（不会复用卡死的会话）。
+- 页面上：`lost` / 未通过 examination 时标题栏和调试器卡片的主按钮变为「已断开 · 重开」/「目标未识别 · 重开」，并显示原因；gdb 停在 lost（含自动重连次数用完）时「重开调试」会把旧 gdb 彻底 kill 后重建（不会复用卡死的会话），清除停止状态后等待中的 Shell 会自动接上新屏幕。
 
 OpenOCD 重开或 GDB 端口重连后，**已有的原地 tmux gdb 会话不会自动重新 `target remote`**：reset 会杀掉旧 tmux/gdb 并**重建一个新 gdb**（不是重连旧会话）；想再来一次就点「重开调试」或 `boardlab jtag reset`，它会彻底替换旧会话。
+
+## 掉线 / 异常时不会死循环刷屏（feedback #124/#127）
+
+掉线、OpenOCD 挂掉、目标断开或 ssh 断了时，模块**不会**在 tmux tab 或页面的 Shell 里无限重连/循环输出：
+
+- **有限次退避重连**：gdb 屏幕（页面 Shell 的 SSE 流 ssh attach）掉了但没报致命错误时，自动重连最多 `attempts` 次（默认 **3** 次），间隔指数退避 `baseMs` 起（默认 500ms → 1000ms → 2000ms，封顶 5s）。预算是**每台调试器共享**的，多个页面不会叠加成更多次；屏幕稳定在线 `stableMs`（默认 30s）后预算清零。可在 boardd.json 的 `modules.jtag-debugger.reconnect` 里改：`{ "attempts": 3, "baseMs": 500, "stableMs": 30000 }`（`attempts: 0` 表示从不自动重连）。
+- **每次状态只说一次**：掉线提示（`…，正在重连（第 N/3 次）…`）每一步只输出一行、同一句不重复；没有按次刷屏的文本。模块**不再**在 ssh 退出的回调里自己重开 tmux 会话（以前会和流的重连叠加，变成反复 `new-session` / 反复 attach）；tmux 会话只在缺失时建一次。
+- **预算用完就停**：重连次数用完（或连 ssh/tmux 会话都起不来）后，该调试器被标为 `lost`（`lostReason` 说明“连续断开 N 次，已停止自动重连”，`advice` 提示检查探针/OpenOCD/板子电源后点「重开调试」）。页面上的 Shell 流**不再发 `closed`**（核心 terminal 每收到一次 `closed` 就会写一行 `[…，重新打开…]` 并重连，正是无限刷屏的来源），而是输出**一行**状态后保持打开但静默（只发 ping），等「重开调试」/`boardlab jtag reset` 清除停止后自动接上新屏幕。此时 `/api/jtag/debuggers` 的 `gdb` 为 `lost`，`jtag send`/输入会被拒绝并带原因，任何后台路径（`ensureSession`、`pick`、`watch`、`command`）都不会再自动建会话。
+- **致命错误立即停，不重试**：gdb 屏幕或 OpenOCD 日志出现 DM busy / `abstractcs` / `E0E` / `dmstatus=0x0` / `dtmcs` / `dtmcontrol` / `LIBUSB_ERROR_NO_DEVICE` / `Target disconnected` / `not examined` / `Examination failed` 等（见 `diagnose.ts`），立刻标 `lost` 并带上「请断电重上电…」建议，**0 次重连**，不再自动重开 tmux/gdb。日志里的新行才参与判断：重新接上后旧回滚里的错误不会把好的会话再标死。
+- **reset 失败也停**：`jtag reset` 的 bring-up 若因通信异常或配置错误失败，同样保持 `lost` 状态与建议（配置错误改完配置再 reset）；成功后清除停止、清零预算。
+- **恢复方式**：修好探针/电源/配置后点页面「重开调试」或 `boardlab jtag reset <debugger>`；或 `boardlab jtag detach` 拔下再 `attach` 也会清除停止状态。**不需要**（也不应该）靠反复 retry/halt/resume。
 
 ## 外设寄存器 / BROM 与大范围 dump
 

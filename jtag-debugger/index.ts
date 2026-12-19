@@ -22,10 +22,13 @@ import {
   sshRun, stripAnsi, useControl, type Shell, type Snapshot,
 } from './shell.ts'
 import {
-  bringupOpenocd, diagnoseGdbOutput, diagnoseLog, gdbLostInOutput, killLeftoverGdb, logVerdict, openocdLogPath, openocdLogTail, waitForGdb,
-  type BringupResult, type BringupTimings,
+  bringupOpenocd, diagnoseGdbOutput, diagnoseLog, gdbLostInOutput, logVerdict, openocdLogPath, openocdLogTail,
+  type BringupTimings,
 } from './openocd.ts'
-import { readHosts, readTimings, type HostSetting, type JtagSettings } from './settings.ts'
+import { lostNotice, type LostState, type ReconnectPolicy } from './reconnect.ts'
+import { readHosts, readReconnect, readTimings, type HostSetting, type JtagSettings } from './settings.ts'
+import { shellStreamOf } from './stream.ts'
+import { resetOf } from './reset.ts'
 
 export { parseTargets, sendKeys, shellCommand, shellHost, shellRun, sshRun, tcl, useControl, DEFAULT_TIMEOUT } from './shell.ts'
 export type { Snapshot, SnapshotOptions } from './shell.ts'
@@ -35,8 +38,12 @@ export {
   openocdConfigFiles, openocdConfigPath, openocdLogPath, openocdLogTail, openocdPorts, openocdSetsOf, shellWords,
   stopOpenocd, summarizeLog, waitForGdb, writeOpenocdConfig, POWER_CYCLE_ADVICE,
 } from './openocd.ts'
+export {
+  MAX_RECONNECT_DELAY_MS, RECONNECT, RECONNECT_STOPPED_ADVICE, lostNotice, nextReconnect, reconnectStopped,
+} from './reconnect.ts'
+export type { LostState, ReconnectPolicy } from './reconnect.ts'
 export type { BringupTimings } from './openocd.ts'
-export type { HostSetting, JtagSettings, JtagTimings } from './settings.ts'
+export type { HostSetting, JtagReconnect, JtagSettings, JtagTimings } from './settings.ts'
 export { addressOk } from './settings.ts'
 
 /** Where a debugger stands: being carried around, or strapped to a board. */
@@ -61,6 +68,9 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       const timings = readTimings(settings, configRecord)
       /** Per-host overrides of the timings: a test host is faster (or fails sooner) than the bench's board. */
       const timingsOf = (host: HostSetting): BringupTimings => ({ ...timings, ...(host.timings ?? {}) })
+      /** How many bounded reconnects a dropped gdb screen gets before the debugger stays lost until 「重开调试」. */
+      const reconnectBase = readReconnect(settings, configRecord)
+      const reconnectOf = (_host: HostSetting): ReconnectPolicy => reconnectBase
       // One ssh connection per machine, reused: the page polls every few seconds and each draw runs several commands.
       useControl(ctx.stateDir ? join(ctx.stateDir, 'jtag-ssh') : '')
       const find = (id: string) => {
@@ -155,11 +165,36 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       /** A restart in flight for a debugger: a page that lost its screen waits for it instead of taking the old one. */
       const restarts = new Map<string, Promise<unknown>>()
       /**
+       * A stopped debugger per host: its gdb screen dropped and the bounded reconnects ran out (or a fatal error stopped
+       * it at once). It is marked `lost` with this reason and advice, and nothing reconnects it automatically again
+       * until 「重开调试」/`jtag reset` clears it (feedback: 任何地方不能死循环刷屏).
+       */
+      const stopped = new Map<string, LostState>()
+      /** How many reconnects a host has used since a screen was last stable; cleared when a screen has lived long enough. */
+      const reconnects = new Map<string, number>()
+      /** When a screen lived long enough to count as stable, its reconnect budget is reset (once). */
+      const armedStable = new WeakSet<Shell>()
+      const armStable = (made: Shell) => {
+        if (armedStable.has(made) || stopped.has(made.host.id)) return
+        armedStable.add(made)
+        const host = made.host
+        const policy = reconnectOf(host)
+        const timer = setTimeout(() => {
+          timers.delete(timer)
+          // A screen still up after `stableMs` is a working debugger again: a later drop starts the budget afresh, but the
+          // debugger that was stopped earlier stays stopped until 「重开调试」 (it is not resurrected by a stale timer).
+          if (shells.get(host.id) === made && made.child.exitCode === null && !made.detaching && !made.lost && !made.fatal && !stopped.has(host.id)) reconnects.delete(host.id)
+        }, Math.max(10, policy.stableMs))
+        timers.add(timer)
+      }
+      /**
        * One shell per debugger while a start is in flight: two pages opening the screen at once (or a page opening
        * while `command` starts the session) must not race two ssh attaches on the same tmux session.
        */
       const picking = new Map<string, Promise<Shell>>()
       const pick = async (host: HostSetting, rows: number, cols: number): Promise<Shell> => {
+        const halt = stoppedError(host)
+        if (halt) throw halt
         const known = shells.get(host.id)
         if (known && known.child.exitCode === null) return known
         const flight = picking.get(host.id)
@@ -169,16 +204,54 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         return run
       }
       /**
+       * Mark a debugger lost and STOP all automatic recovery for it: its gdb screen is not reopened (`ensureSession`
+       * and `pick` refuse while it is stopped), and the reason/advice are what `/api/jtag/debuggers` and the page show
+       * until a person runs 「重开调试」. This is the one place that ends the retry loop (fatal error or budget spent).
+       */
+      const stopLost = (host: HostSetting, state: LostState) => {
+        const was = stopped.get(host.id)
+        stopped.set(host.id, state)
+        const made = shells.get(host.id)
+        if (made && made.child.exitCode === null) {
+          made.lost = true
+          made.lostReason = state.reason
+          if (state.advice) made.advice = state.advice
+          if (!made.detaching && made.viewers === 0) { made.detaching = true; made.child.kill() }
+        }
+        // A state already recorded for this debugger changed nothing: no extra cache invalidation / change notice.
+        if (was?.reason === state.reason && was?.advice === state.advice) return
+        generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
+        cache.delete(host.id)
+      }
+      const resume = (host: HostSetting) => {
+        stopped.delete(host.id)
+        reconnects.delete(host.id)
+        // Streams waiting on a stopped debugger hear it (a 「重开调试」 or a detach clears the stop and they take the
+        // new screen; nothing else wakes them).
+        for (const listener of resumes.get(host.id) ?? []) { try { listener() } catch { /* a listener that throws must not hold up the rest */ } }
+      }
+      /** Listeners told when a stopped debugger is resumed (or detached), for streams waiting on it. */
+      const resumes = new Map<string, Set<() => void>>()
+      const onResume = (host: HostSetting, listener: () => void) => {
+        const set = resumes.get(host.id) ?? new Set()
+        resumes.set(host.id, set)
+        set.add(listener)
+        return () => { set.delete(listener); if (!set.size && resumes.get(host.id) === set) resumes.delete(host.id) }
+      }
+      /**
        * Watch a host's OpenOCD log file for new text, polling it (no ssh held open). Returns a stop function. Used
        * where the gdb screen cannot say what happened (a `lost` session whose target was unexamined, a snapshot that
-       * should not answer from a cache an examination failure has invalidated).
+       * should not answer from a cache an examination failure has invalidated). The caller stops it when the session
+       * ends (`stopLog`), and it stops itself once that session has gone, so it never polls for a dead screen.
        */
       const watchLog = (host: HostSetting, onText: (text: string) => void) => {
         let seen = -1
         let stopped = false
         let timer: NodeJS.Timeout | undefined
+        // The watcher is bound to the shell that started it: once that screen is replaced or stopped, it ends.
+        let isActive: () => boolean = () => true
         const poll = async () => {
-          if (stopped) return
+          if (stopped || !isActive()) return
           try {
             if (seen < 0) {
               seen = (await logTail(host, 0)).size
@@ -188,10 +261,14 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
               else { seen = next.size; if (next.text) onText(next.text) }
             }
           } catch { /* the next tick tries again */ }
-          if (!stopped) timer = setTimeout(poll, 1500)
+          if (!stopped && isActive()) timer = setTimeout(poll, 1500)
+        }
+        const handle = {
+          bind: (active: () => boolean) => { isActive = active },
+          stop: () => { stopped = true; if (timer) clearTimeout(timer) },
         }
         void poll()
-        return () => { stopped = true; if (timer) clearTimeout(timer) }
+        return handle
       }
       const sessionAlive = async (host: HostSetting) => {
         try { await shellRun(host, `tmux -L ${TMUX_DIR} has-session -t ${SESSION(host)} 2>/dev/null`); return true } catch { return false }
@@ -209,31 +286,28 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
        * The session, started if the host lost it (reboot, a tmux server that went away). Idempotent and serialized per
        * host: two debuggers are two machines and must not wait on each other's ssh. A restart in flight is waited for,
        * so a page that lost its screen cannot reattach to the session the restart is about to replace.
+       * A debugger whose reconnects were stopped (`stopped`) is never recreated behind the person's back: only
+       * 「重开调试」/`jtag reset` clears the stop and starts a fresh gdb.
        */
+      const stoppedError = (host: HostSetting) => {
+        const state = stopped.get(host.id)
+        return state ? new BoardError('conflict', `${host.id} ${lostNotice(state)}`) : null
+      }
       const starting = new Map<string, Promise<void>>()
       const ensureSession = async (host: HostSetting) => {
+        const halt = stoppedError(host)
+        if (halt) throw halt
         const restart = restarts.get(host.id)
         if (restart) await restart.catch(() => {})
+        // A restart that failed fatally marks the debugger stopped: never start a fresh gdb behind it.
+        const halted = stoppedError(host)
+        if (halted) throw halted
         if (await sessionAlive(host)) return
         const known = starting.get(host.id)
         if (known) return known
         const run = startShell(host).finally(() => starting.delete(host.id))
         starting.set(host.id, run)
         return run
-      }
-      /**
-       * Give a host's gdb a fresh session and wait until it has really connected (`Remote debugging using` and a
-       * prompt): a session that is merely started is not a debugger. Returns what the session said when it did not
-       * connect within the timeout.
-       */
-      const startConnected = async (host: HostSetting) => {
-        await killLeftoverGdb(host)
-        await startShell(host)
-        const waited = await waitForGdb(host, timingsOf(host))
-        if (waited.ok) return { ok: true as const, session: true, note: '' }
-        // A screen that is up but failed to attach is still a session a page can look at (and see the reason in).
-        const alive = await sessionAlive(host).catch(() => false)
-        return { ok: false as const, session: alive, note: waited.note }
       }
       /**
        * A page's size, as tmux's: the session's window is this size, so gdb wraps and draws for the page that is open.
@@ -254,6 +328,16 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         )
         made.rows = rows; made.cols = cols
       }
+      /** Stop a debugger for good after a fatal error: mark it lost and do not reconnect it until 「重开调试」. */
+      const stopOnFatal = (host: HostSetting, state: LostState, made?: Shell) => {
+        const already = made?.fatal && made.lostReason === state.reason
+        stopLost(host, state)
+        if (!made) return
+        made.fatal = true; made.lost = true; made.lostReason = state.reason; if (state.advice) made.advice = state.advice
+        // Tell whoever is watching the screen once (its stream ends with the reason/advice; no reconnect is attempted).
+        if (already) return
+        for (const fn of made.ended) { try { fn(lostNotice(state)) } catch { /* a listener that throws must not hold up the rest */ } }
+      }
       /** The one ssh that carries a debugger's screen; every page shares it. */
       function shell(host: HostSetting, rows = 40, cols = 120): Shell {
         const known = shells.get(host.id)
@@ -269,11 +353,8 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         const remote = `TERM=xterm-256color exec script -q -e -c ${quote(attach)} /dev/null`
         const child = spawn('ssh', ['-tt', ...SSH, shellHost(host), remote], { stdio: ['pipe', 'pipe', 'pipe'] })
         if (process.env.JTAG_DEBUG) process.stderr.write(`[jtag ${host.id}] attach: ssh ${['-tt', ...SSH, shellHost(host), remote].join(' ')}\n`)
-        const made: Shell = { host, child, outputs: new Set(), ended: new Set(), rows, cols, retries: 0, lived: false, viewers: 0 }
+        const made: Shell = { host, child, outputs: new Set(), ended: new Set(), rows, cols, viewers: 0 }
         shells.set(host.id, made)
-        // "It lived": it was up long enough that its end is a real event, not a first-attach race.
-        const alive = setTimeout(() => { made.lived = true }, 2000)
-        timers.add(alive)
         // The attached pty's bytes go to the page as they come. A chunk boundary can fall inside a character, so each
         // screen has its own decoder: a Chinese character split across two reads still reaches the page whole.
         const decoder = new StringDecoder('utf8')
@@ -284,48 +365,66 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         child.stdout!.on('end', () => { if (process.env.JTAG_DEBUG) process.stderr.write(`[jtag ${host.id}] stdout ended, exit=${child.exitCode}\n`) })
         child.stderr!.on('data', data => { if (process.env.JTAG_DEBUG) process.stderr.write(`[jtag ${host.id}] stderr: ${data.toString()}`) })
         child.on('exit', code => {
-          clearTimeout(alive); timers.delete(alive); made.stopLog?.()
+          made.stopLog?.()
           if (shells.get(host.id) === made) shells.delete(host.id)
           // What was watching this screen hears it ended: a page whose shell was killed from under it (a reset, a host
           // reboot) is taken to a new screen, rather than left on the old one's last frame with a dead input. Not when
           // the end was deliberate (a detach): there is no session to go back to, and reopening one would be a gdb on
           // a probe nobody is attached to. The page says the debugger is gone and offers it again.
-          for (const fn of made.ended) { try { fn(made.detaching ? '调试器已拔下' : 'gdb 会话断了') } catch { /* a listener that throws must not hold up the rest */ } }
-          // An attach that ended at once (the session was not there yet, tmux refused, the ssh could not land) is
-          // retried a moment later instead of leaving the page on "reconnecting" for good. One that lived is not
-          // put back from here: the page asks for its stream again, which is what may reopen it.
-          if (made.detaching || made.lived || made.retries >= 4) return
-          made.retries++
-          const backoff = 400 * 2 ** (made.retries - 1)
-          const timer = setTimeout(() => {
-            if (shells.has(host.id)) return
-            ensureSession(host).catch(() => {}).then(() => { if (!shells.has(host.id)) shell(host, made.rows, made.cols) })
-          }, backoff)
-          timers.add(timer)
+          // An ended screen is NOT replaced from here: retrying in this module is what multiplied new tmux sessions and
+          // re-attach screens; the shell stream applies the bounded reconnect budget (or stops the debugger as lost).
+          const why = made.detaching ? '调试器已拔下'
+            : made.restarting ? '正在重开调试'
+              : made.lost ? lostNotice({ reason: made.lostReason ?? '目标已断开', advice: made.advice })
+                : 'gdb 会话断了'
+          for (const fn of made.ended) { try { fn(why) } catch { /* a listener that throws must not hold up the rest */ } }
         })
         child.stdin!.on('error', () => {})
         // A probe's GDB server that went away (board reset, OpenOCD restarted) leaves gdb reading a dead pipe. gdb says
         // so itself; the session is NOT replaced behind the person's back (that is where a shell goes wrong), it is
-        // marked `lost` and the page offers 「重开 gdb」. A marker back to `live` on any gdb prompt.
+        // marked `lost` and the page offers 「重开调试」. A marker back to `live` on any gdb prompt.
+        // Only what gdb printed after its last `Remote debugging using` is judged: a reattached pane redraws its
+        // scrollback and an old error line before a later connection must not mark a working session fatal again.
         child.stdout!.on('data', (data: Buffer) => {
           const text = stripAnsi(data.toString('utf8'))
-          if (gdbLostInOutput(text)) made.lost = true
-          const gdbDiag = diagnoseGdbOutput(text)
-          if (gdbDiag.fatal && gdbDiag.kind !== 'gdb-lost') { made.lost = true; made.lostReason = gdbDiag.reason; made.advice = gdbDiag.advice }
+          const freshAt = Math.max(text.lastIndexOf('Remote debugging using'), text.lastIndexOf('Reading symbols from'))
+          const tail = freshAt >= 0 ? text.slice(freshAt) : text
+          const gdbDiag = diagnoseGdbOutput(tail)
+          if (gdbDiag.fatal && gdbDiag.kind !== 'gdb-lost') {
+            // Fatal communication error (DM busy / E0E / dmstatus / dtmcs / LIBUSB …): stop at once, never retry.
+            const state: LostState = { reason: gdbDiag.reason ?? 'JTAG 通信异常', advice: gdbDiag.advice }
+            made.lost = true; made.lostReason = state.reason; made.advice = state.advice; made.fatal = true
+            if (!made.detaching) stopOnFatal(host, state, made)
+            return
+          }
+          if (gdbLostInOutput(tail)) {
+            made.lost = true
+            if (gdbDiag.reason) made.lostReason = gdbDiag.reason
+            if (gdbDiag.advice) made.advice = gdbDiag.advice
+            return
+          }
           // Only a re-established connection clears it: a prompt after a failed read is still a dead target.
-          else if (/Remote debugging using|Reading symbols from/i.test(text)) made.lost = false
+          if (freshAt >= 0 && !stopped.has(host.id) && !made.fatal) { made.lost = false; made.lostReason = undefined }
         })
         // OpenOCD's own log is watched too while a session is up: examination failed / not examined is the target gone,
         // which the gdb screen may not say until the next command. Only gdb's own `Remote debugging using` clears it
         // (a log `Examination succeed` alone does not mean the gdb's RSP connection survived).
-        made.stopLog = host.openocd ? watchLog(host, text => {
-          const verdict = logVerdict(text)
-          if (verdict.lost) {
-            made.lost = true; made.lostReason = verdict.lost
-            const diag = diagnoseLog(text)
-            if (diag.fatal && diag.advice) made.advice = diag.advice
-          }
-        }) : undefined
+        // The watcher stops itself when this screen is replaced or the debugger is stopped (lost): a dead screen is not
+        // re-notified from the same log tail for ever.
+        if (host.openocd) {
+          const watcher = watchLog(host, text => {
+            if (shells.get(host.id) !== made || stopped.has(host.id)) return
+            const verdict = logVerdict(text)
+            if (verdict.lost) {
+              made.lost = true; made.lostReason = verdict.lost
+              const diag = diagnoseLog(text)
+              if (diag.fatal && diag.advice) made.advice = diag.advice
+            }
+          })
+          watcher.bind(() => shells.get(host.id) === made && !stopped.has(host.id))
+          made.stopLog = watcher.stop
+        }
+        if (!stopped.has(host.id)) armStable(made)
         return made
       }
       const type = (host: HostSetting, data: string) => {
@@ -354,7 +453,10 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       const command = async (host: HostSetting, text: string, timeoutMs = 15_000) => {
         // An agent sends into the session too, possibly when the host was rebooted since the page last looked: the
         // session is put back first, so `send-keys` does not fail with "no server running" instead of starting gdb.
-        await ensureSession(host).catch(() => {})
+        // A debugger whose reconnects stopped (lost) is not resurrected by a command: say why and what to do.
+        const halt = stoppedError(host)
+        if (halt) throw halt
+        await ensureSession(host)
         const session = SESSION(host)
         const replies: string[] = []
         for (const line of text.split('\n').map(part => part.replace(/\r$/, '')).filter(part => part.length)) {
@@ -365,6 +467,8 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
             await new Promise(resolve => setTimeout(resolve, 400))
             screen = await shellRun(host, `tmux -L ${TMUX_DIR} capture-pane -p -t ${session} -S -200`)
             if (/\(gdb\)\s*$/.test(screen.trimEnd())) break
+            // A fatal error on the screen (E0E / DM busy / Target disconnected) is not waited out: stop reading it.
+            if (diagnoseGdbOutput(screen).fatal) break
           }
           replies.push(replyOf(screen, line))
         }
@@ -373,10 +477,9 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         // automatically (feedback #126 §8: retrying after DM busy hangs the Debug Module).
         const bad = diagnoseGdbOutput(output)
         if (bad.fatal) {
+          const state: LostState = { reason: bad.reason ?? 'JTAG 通信异常', advice: bad.advice }
           const made = shells.get(host.id)
-          if (made) { made.lost = true; made.lostReason = bad.reason ?? 'JTAG 通信异常'; made.advice = bad.advice }
-          generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
-          cache.delete(host.id)
+          stopOnFatal(host, state, made)
         }
         return output
       }
@@ -426,9 +529,11 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
           throw new BoardError('locked', `${debuggerId} 是 ${attachment.holder} 接上的（${attachment.board}）：要拔下，先拿到这块板子的锁`)
         }
         // Dropped on purpose: a page watching it hears the session end and must not take it as a lost screen to
-        // reopen (that would restart gdb on a probe nobody is attached to).
+        // reopen (that would restart gdb on a probe nobody is attached to). Pulling the probe also clears a stop left
+        // by an earlier drop, so a later attach starts a fresh gdb.
         const before = shells.get(host.id)
         if (before) { before.detaching = true; shells.delete(host.id); before.child.kill() }
+        resume(host)
         await killSessions(host)
         lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(debuggerId)
         lab.kernel.record(caller.holder, attachment.board, 'jtag-detach', debuggerId, true, null)
@@ -448,10 +553,11 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
               const running = attachment ? shells.get(host.id) : undefined
               const usable = attachment ? await sessionAlive(host) : false
               const snap = list.find(item => item.host === host.id)
+              const stop = stopped.get(host.id)
               // A target OpenOCD could not examine (board reset, examination failed): the debugger is lost even if
               // its gdb screen is still up, and the reason OpenOCD said is handed along to the page.
-              const lostReason = running?.lost && running.lostReason ? running.lostReason : snap?.examined === false ? snap.lostReason ?? '目标 Examination failed / 未识别' : undefined
-              const advice = running?.lost && running.advice ? running.advice : snap?.examined === false && snap.advice ? snap.advice : undefined
+              const lostReason = stop?.reason ?? (running?.lost && running.lostReason ? running.lostReason : snap?.examined === false ? snap.lostReason ?? '目标 Examination failed / 未识别' : undefined)
+              const advice = stop?.advice ?? (running?.lost && running.advice ? running.advice : snap?.examined === false && snap.advice ? snap.advice : undefined)
               const diagnosis = snap?.examined === false ? snap.diagnosis : undefined
               return {
                 id: host.id, title: host.title ?? host.id, ssh: host.ssh, shellOn: shellHost(host),
@@ -460,7 +566,8 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
                 shell: usable,
                 // `live` is a gdb screen that is really there: an attached debugger whose shell nobody opened yet is
                 // `starting`, not `live`, so the page does not offer `重开` for a session that is only not started.
-                gdb: !attachment ? 'idle' : running?.lost || snap?.examined === false ? 'lost' : running && usable ? 'live' : 'starting',
+                // A debugger whose reconnects stopped (`stop`) is `lost` even when no screen is left to carry the mark.
+                gdb: !attachment ? 'idle' : stop || running?.lost || snap?.examined === false ? 'lost' : running && usable ? 'live' : 'starting',
                 ...(lostReason ? { lostReason } : {}),
                 ...(advice ? { advice } : {}),
                 ...(diagnosis ? { diagnosis } : {}),
@@ -522,7 +629,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         },
         {
           method: 'GET', path: '/api/jtag/shell/stream',
-          about: 'gdb shell 的输出（?id=，rows，cols）：先重画整屏，再实时推送；页面断开后输出仍留在面板里，重连即补上',
+          about: 'gdb shell 的输出（?id=，rows，cols）：先重画整屏，再实时推送；掉线时有限次退避重连后标 lost 并停止（不会死循环刷屏）',
           handle: ({ query }) => {
             const host = find(String(query.get('id') ?? ''))
             // Reading a shell takes no lock (watching a board is not driving it): only an attached debugger has a screen.
@@ -530,87 +637,18 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
             if (!attached) throw new BoardError('conflict', `${host.id} 没有接在板子上：先标记接上`)
             const rows = Math.max(5, Math.min(400, Number(query.get('rows')) || 40))
             const cols = Math.max(20, Math.min(500, Number(query.get('cols')) || 120))
-            return new EventStream(async (emit, end, signal) => {
-              // The record says the probe is wired to the board: if the host lost the shell, put it back.
-              await ensureSession(host).catch(() => {})
-              if (signal.aborted) return
-              /**
-               * This page's view of the debugger's screen. Exactly one ssh is watched at a time; when the session is
-               * lost and taken again, the page watches the new one, and the old one is counted out. The count is what
-               * lets two pages share one ssh instead of one closing the other's screen.
-               */
-              let watching: Shell | null = null
-              let counted = false
-              const out = (text: string) => emit('output', text)
-              /** gdb is drawn at the page's own width: tmux's window is the size of this page. */
-              const fit = () => watching ? resize(watching, rows, cols) : Promise.resolve()
-              /**
-               * A page that (re)opens gets the whole screen redrawn by tmux itself, at the page's own size: a capture
-               * replayed as text keeps the column moves of the width it was drawn at, which land wrong in another
-               * window. Nudging the client's pts one row makes tmux redraw the whole pane at the new size.
-               */
-              const replay = async () => {
-                await fit().catch(() => {})
-                await shellRun(host,
-                  `C=$(tmux -L ${TMUX_DIR} list-clients -t ${SESSION(host)} -F '#{client_name}' 2>/dev/null | head -1); ` +
-                  `if [ -n "$C" ]; then stty -F "$C" rows ${Math.max(2, rows - 1)} cols ${cols} 2>/dev/null || true; fi; sleep 0.15; ` +
-                  `if [ -n "$C" ]; then stty -F "$C" rows ${rows} cols ${cols} 2>/dev/null || true; fi; ` +
-                  `tmux -L ${TMUX_DIR} refresh-client -t ${SESSION(host)} -S 2>/dev/null || true`).catch(() => {})
-              }
-              /** This page stops watching a screen: one viewer fewer, and the ssh goes when the last page looking at it does. */
-              const release = () => {
-                const made = watching
-                if (!made || !counted) return
-                counted = false
-                made.outputs.delete(out); made.ended.delete(gone)
-                made.viewers = Math.max(0, made.viewers - 1)
-                if (made.viewers === 0) {
-                  made.detaching = true; made.child.kill()
-                  if (shells.get(host.id) === made) shells.delete(host.id)
-                }
-              }
-              const watch = (made: Shell) => {
-                made.outputs.add(out); made.ended.add(gone); made.viewers++
-                watching = made; counted = true
-              }
-              const gone = (why: string) => {
-                // The debugger was detached from its board: there is no session to come back to, and opening one would
-                // be a gdb on a probe nobody is attached to. The page is told it ended and offers the debugger again.
-                if (!attachmentOf(host.id) || why === '调试器已拔下') {
-                  emit('output', `\r\n\x1b[2m[${why}]\x1b[0m\r\n`)
-                  emit('closed', why); end()
-                  return
-                }
-                emit('output', `\r\n\x1b[2m[${why}，正在重连…]\x1b[0m\r\n`)
-                release()
-                // The screen is taken again (a few times, then left to the page's own reconnect): a shell that came
-                // back without a screen would show nothing until the page happened to open it again.
-                const reopen = async (tries: number) => {
-                  try {
-                    await ensureSession(host)
-                    // Checked again after every await: the page may have gone while this was in flight, and a screen
-                    // taken for it would then have no one to release it.
-                    if (signal.aborted) return
-                    watch(await pick(host, rows, cols))
-                    await replay()
-                  } catch (error) {
-                    if (signal.aborted) return
-                    if (tries > 0) { await new Promise(resolve => setTimeout(resolve, 1500)); return reopen(tries - 1) }
-                    emit('closed', error instanceof Error ? error.message : String(error)); end()
-                  }
-                }
-                void reopen(1)
-              }
-              const ping = setInterval(() => emit('ping', Date.now()), 20_000)
-              // Registered before the first replay: a page that leaves while the first draw is in flight is still its
-              // viewer, and the ssh it opened must be let go (a listener added after an abort never runs).
-              const stop = () => { clearInterval(ping); release() }
-              signal.addEventListener('abort', stop, { once: true })
-              watch(await pick(host, rows, cols))
-              if (signal.aborted) { stop(); return }
-              emit('ready', { debugger: host.id, board: attached.board })
-              await replay()
-              if (signal.aborted) stop()
+            return shellStreamOf({
+              host, board: attached.board, rows, cols,
+              attached: () => !!attachmentOf(host.id),
+              stopped: () => stopped.get(host.id),
+              stopLost: state => stopLost(host, state),
+              reconnects,
+              reconnectOf,
+              ensureSession,
+              pick,
+              resize,
+              shellRun,
+              onResume: listener => onResume(host, listener),
             })
           },
         },
@@ -679,73 +717,24 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
           handle: async ({ body, caller }) => {
             const host = find(String(body.debugger ?? ''))
             const attachment = attachedTo(host)
-            // Concurrent resets of one debugger share one run: the page's click, a CLI `jtag reset` and a second click
-            // all wait for the same bring-up and get the same verified result.
-            const known = restarts.get(host.id)
-            if (known) return known
-            const run = (async () => {
-              // 0. Pause TCL polling of this host for the whole bring-up: TCL `targets`/`reg` traffic while OpenOCD
-              // starts or the target is unexamined disturbs examination and can trip OpenOCD's riscv_reg_get
-              // assertion (feedback #126 §3). Snapshots answer `tclPaused` from the last known state meanwhile.
-              paused.add(host.id)
-              try {
-              // 1. The old gdb goes first, completely: its tmux server/sessions on the shell host, any leftover gdb
-              // process holding this debugger's RSP port, and the screen boardd was attached to. Its pages hear it
-              // ended and are taken to the new screen (they wait for this restart) instead of keeping a dead gdb.
-              const before = shells.get(host.id)
-              shells.delete(host.id)
-              before?.child.kill()
-              await killSessions(host)
-              await killLeftoverGdb(host)
-              // 2–3. OpenOCD: config checked, old process stopped by the PID owning its ports, new one started detached
-              // from this ssh into a persistent log, then examination verified (with retry/backoff and restarts).
-              const openocd = await bringupOpenocd(host, timingsOf(host))
-                .catch((error: Error): BringupResult => ({ ok: false, restarted: false, note: `OpenOCD 重启失败：${error.message}`, logTail: '' }))
-              if (!openocd.ok) {
-                // OpenOCD did not come up examined: no fresh gdb can reach it. Say why, with OpenOCD's log tail, and
-                // leave the debugger retryable (nothing marks it live). The snapshot is read as it is now, so the page
-                // shows the unexamined/lost state (not an old cached `running`).
+            return resetOf({
+              host, board: attachment.board, timings: timingsOf(host), paused, restarts, shells, reconnects,
+              invalidate: () => {
                 generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
                 cache.delete(host.id)
+              },
+              readSnapshot: async () => {
                 const snap = await readSnapshot(host).catch(() => undefined)
                 if (snap) cache.set(host.id, { at: Date.now(), snap })
-                lab.kernel.record(caller.holder, attachment.board, 'jtag-reset', `${host.id} 重开失败：${openocd.note}`, false, null)
-                const done = {
-                  ok: false, openocd: false, gdb: false, stage: openocd.stage ?? 'examine', note: openocd.note,
-                  logTail: openocd.logTail ?? '', ...(snap ? { snapshot: snap } : {}),
-                  ...(openocd.needsPowerCycle ? { needsPowerCycle: true } : {}),
-                  ...(openocd.advice ? { advice: openocd.advice } : {}),
-                  ...(openocd.diagnosis ? { diagnosis: openocd.diagnosis } : {}),
-                }
-                return done
-              }
-              // 4–5. A fresh gdb, and only `live` once `target remote` really connected; if OpenOCD was not configured
-              // (restarted: false) the old gdb is still replaced, as before — `重开 gdb`.
-              const started = await startConnected(host).catch((error: Error) => ({ ok: false as const, session: false, note: `gdb 没有起来：${error.message}` }))
-              const gdb = started.ok
-              // 6. Snapshots of this host are cleared (not left to a TTL) and read afresh; only the real state is returned.
-              generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
-              cache.delete(host.id)
-              const snap = await readSnapshot(host).catch(() => undefined)
-              if (snap) cache.set(host.id, { at: Date.now(), snap })
-              const targetsOk = snap ? snap.examined !== false : false
-              const ok = gdb && targetsOk
-              const note = !gdb
-                ? started.note
-                : !targetsOk
-                  ? `OpenOCD 已重开、gdb 已起来，但目标仍未识别：${snap?.lostReason ?? 'examination 未通过'}`
-                  : ''
-              lab.kernel.record(caller.holder, attachment.board, 'jtag-reset', `${host.id} 重开（${openocd.restarted ? '含 OpenOCD' : '只 gdb'}）：${ok ? '已连上' : note}`, ok, null)
-              const done = {
-                ok, openocd: openocd.restarted, gdb,
-                note,
-                ...(snap ? { snapshot: snap } : {}),
-              }
-              return done
-              } finally { paused.delete(host.id) }
-            })()
-            restarts.set(host.id, run)
-            try { return await run } finally { restarts.delete(host.id) }
+                return snap
+              },
+              stopLost: state => stopLost(host, state),
+              resume: () => resume(host),
+              killSessions,
+              startShell,
+              bringup: bringupOpenocd,
+              record: (line, ok) => { lab.kernel.record(caller.holder, attachment.board, 'jtag-reset', line, ok, null) },
+            })
           },
         },
         {
@@ -754,6 +743,8 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
           handle: ({ body, caller }) => {
             const host = find(String(body.id ?? ''))
             acting(host, caller as unknown as { holder: string }, body.token)
+            const halt = stoppedError(host)
+            if (halt) throw halt
             const data = String(body.data ?? '')
             if (data.length > 64 * 1024) throw new BoardError('invalid', '一次输入太多')
             keys(host, data)
@@ -772,6 +763,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
           lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(attachment.debuggerId)
           if (!host) continue
           shells.get(host.id)?.child.kill(); shells.delete(host.id)
+          resume(host)
           killSessions(host).catch(() => {})
           ctx.log(`jtag-debugger：${host.id} 接的板子 ${attachment.board} 不在了，已拔下并结束它的 gdb`)
         }
@@ -792,7 +784,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
 /** Ctrl-C as the one key tmux turns into an interrupt. */
 const sendKeysForKey = (session: string) => sendKeys(session, '\x03')
 
-export { readHosts, readTimings } from './settings.ts'
+export { readHosts, readReconnect, readTimings } from './settings.ts'
 
 /** The module boardd loads: `jtag-debugger`, made with its defaults. */
 export default module()

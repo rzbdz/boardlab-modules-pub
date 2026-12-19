@@ -6,6 +6,7 @@
 import {
   DEFAULT_BRINGUP, configFilesOf, coresSets, openocdLogPath, type BringupTimings,
 } from './openocd.ts'
+import { RECONNECT, type ReconnectPolicy } from './reconnect.ts'
 
 /** `host:port`, with a bracketed IPv6 address allowed: what a TCL or GDB port has to look like. */
 export const addressOk = (value: string) => {
@@ -87,8 +88,9 @@ export interface HostSetting {
 
 /** How long `jtag reset` waits, retries and how fast it polls; defaults in `DEFAULT_BRINGUP` (tests shrink them). */
 export type JtagTimings = Partial<BringupTimings>
+export type JtagReconnect = Partial<ReconnectPolicy>
 
-export interface JtagSettings { hosts: HostSetting[], timeoutMs?: number, timings?: JtagTimings }
+export interface JtagSettings { hosts: HostSetting[], timeoutMs?: number, timings?: JtagTimings, reconnect?: JtagReconnect }
 
 /** Settings may come from `boardd.json` or from the module's own defaults. */
 export function readHosts(settings: JtagSettings | undefined, config: Record<string, unknown>, warn: (line: string) => void = () => {}): HostSetting[] {
@@ -194,4 +196,17 @@ export function readTimings(settings: JtagSettings | undefined, config: Record<s
     if (Number.isFinite(value) && value > 0) timings[key] = value
   }
   return timings
+}
+
+/** The reconnect policy from the module settings over the defaults; `attempts: 0` is allowed (never retry). */
+export function readReconnect(settings: JtagSettings | undefined, config: Record<string, unknown>): ReconnectPolicy {
+  const raw = (config.reconnect && typeof config.reconnect === 'object' ? config.reconnect : settings?.reconnect ?? {}) as Record<string, unknown>
+  const policy: ReconnectPolicy = { ...RECONNECT }
+  const attempts = Number(raw.attempts)
+  if (Number.isFinite(attempts) && attempts >= 0) policy.attempts = Math.floor(attempts)
+  for (const key of ['baseMs', 'stableMs'] as const) {
+    const value = Number(raw[key])
+    if (Number.isFinite(value) && value > 0) policy[key] = value
+  }
+  return policy
 }

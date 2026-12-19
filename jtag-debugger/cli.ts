@@ -29,6 +29,9 @@ const jtag: RemoteCommand = {
     '说明：出现 DM busy / dmstatus=0x0 / dtcmcs 异常 / LIBUSB_ERROR_NO_DEVICE / examination failed 时不要反复重试；',
     '      按提示「断电重上电」（先上电、串口到目标阶段后再启动 OpenOCD），再 boardlab jtag reset。',
     '      外设寄存器读写默认已设 monitor riscv virt2phys_mode off 与 monitor riscv set_mem_access sysbus。',
+    '      掉线/异常时：gdb 屏幕自动重连最多 3 次（退避，共享预算），之后标 lost 并停止、不再刷屏；',
+    '      DM busy / E0E / dmstatus / dtmcs / LIBUSB / 目标 disconnected 等致命错误立即停止不重试。',
+    '      恢复：修好探针/电源后 boardlab jtag reset <debugger>（或页面「重开调试」）。',
   ],
   async run({ args, client, out, token }) {
     const [what] = args
