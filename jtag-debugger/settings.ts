@@ -31,6 +31,12 @@ export interface HostSetting {
   /** The OpenOCD GDB port on that machine (`127.0.0.1:3340`), where the shell's gdb attaches. */
   gdb: string
   /**
+   * Extra ports this debugger's OpenOCD / gdb may use besides `tcl` and `gdb` — an isolated second instance a person
+   * starts by hand (`["127.0.0.1:16664", "127.0.0.1:3341"]`). `detach` cleans them like the primary ports; `reset`
+   * leaves anything unknown on them alone if a manual OpenOCD is using a different config.
+   */
+  extraPorts?: string[]
+  /**
    * Where the gdb shell runs, when it is not on the board host: `user@host` with the kernel's symbols and source (a
    * build server). Its gdb reaches the probe's GDB server over a remote pipe (`ssh -W`, see `relay`), so no
    * port is opened anywhere. Unset: the shell runs on the board host, beside OpenOCD.
@@ -163,9 +169,16 @@ export function readHosts(settings: JtagSettings | undefined, config: Record<str
     if (openocd && !openocdLog) {
       warn(`jtag-debugger：${id} 没有配 openocdLog，默认写到 ${openocdLogPath({ id, ssh: String(item.ssh), tcl, gdb })}（持久目录；不再用 /tmp）`)
     }
+    const rawExtra = Array.isArray(item.extraPorts) ? item.extraPorts.map(value => String(value)) : []
+    const extraPorts = rawExtra.filter(value => {
+      if (addressOk(value)) return true
+      warn(`jtag-debugger：第 ${at} 个 hosts 项（${id}）的 extraPorts 里的 "${value}" 不是 host:port，忽略`)
+      return false
+    })
     seen.add(id)
     hosts.push({
       id, ssh: String(item.ssh), title: item.title ? String(item.title) : undefined, tcl, gdb,
+      ...(extraPorts.length ? { extraPorts } : {}),
       shellOn: item.shellOn ? String(item.shellOn) : undefined,
       gdbBin: item.gdbBin ? String(item.gdbBin) : undefined,
       relay: item.relay ? String(item.relay) : undefined,

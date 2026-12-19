@@ -8,10 +8,15 @@
  */
 import type { HostSetting } from './settings.ts'
 import {
-  EXAM_FAILURE, EXAM_SUCCESS, SESSION, TMUX_DIR, gdbBinaryName, isUnavailable, logVerdict, parseTargets, quote,
-  shellHost, shellRun, sshRun, stripAnsi, tcl, targetUsable, type Target,
+  EXAM_FAILURE, EXAM_SUCCESS, SESSION, TMUX_DIR, isUnavailable, logVerdict, parseTargets, quote,
+  shellHost, shellRun, shellWords, sshRun, stripAnsi, tcl, targetUsable, type Target,
 } from './shell.ts'
+export { shellWords } from './shell.ts'
 import { diagnoseGdbOutput, diagnoseLog, POWER_CYCLE_ADVICE, type CommDiagnosis } from './diagnose.ts'
+import {
+  alivePids, establishedClients, gdbScanScript, listeningOn, onMachine, parseProcRows, portOf, scanOpenocdProcesses,
+  signalPids, type KilledProcess,
+} from './procs.ts'
 export { SESSION, shellCommand } from './shell.ts'
 export { diagnoseLog, diagnoseGdbOutput, POWER_CYCLE_ADVICE } from './diagnose.ts'
 export type { CommDiagnosis } from './diagnose.ts'
@@ -44,33 +49,6 @@ export const DEFAULT_BRINGUP: BringupTimings = {
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
-
-/** A shell command line split into words, honouring its quotes (the host's `openocd` setting is shell text). */
-export function shellWords(command: string): string[] {
-  const words: string[] = []
-  let current = ''
-  let quoteChar: string | null = null
-  let started = false
-  for (let at = 0; at < command.length; at++) {
-    const char = command[at]!
-    if (quoteChar) {
-      if (char === quoteChar) { quoteChar = null; continue }
-      if (quoteChar === '"' && char === '\\' && at + 1 < command.length && /["\\$`]/.test(command[at + 1]!)) {
-        current += command[++at]!
-        continue
-      }
-      current += char
-      continue
-    }
-    if (char === "'" || char === '"') { quoteChar = char; started = true; continue }
-    if (/\s/.test(char)) { if (started) { words.push(current); current = ''; started = false } continue }
-    if (char === '\\' && at + 1 < command.length) { current += command[++at]!; started = true; continue }
-    current += char
-    started = true
-  }
-  if (started) words.push(current)
-  return words
-}
 
 /** `1x1` → `{ CLUSTERS: '{0}', CLUSTER0_COREIDS: '{0}' }`, `2x4` → two clusters of four cores; null if not `NxM`. */
 export function coresSets(cores: string): Record<string, string> | null {
@@ -193,51 +171,88 @@ export { EXAM_FAILURE, EXAM_SUCCESS, logVerdict } from './shell.ts'
 /** gdb's output says its target went away (OpenOCD restarted, board reset). */
 export const gdbLostInOutput = (text: string) => /Remote communication error|Remote connection closed|Target disconnected/i.test(text)
 
-/** The ports OpenOCD is expected to own on the board host (TCL and GDB), so its process is found by what it holds. */
+/** The GDB port alone (the one the shell's gdb attaches to). */
+export const openocdGdbPorts = (host: HostSetting): string[] => {
+  const port = host.gdb.slice(host.gdb.lastIndexOf(':') + 1)
+  return /^\d+$/.test(port) ? [port] : []
+}
+
+/** The ports of an OpenOCD on this host that is not ours (kept for the scan helper's signature). */
 export function openocdPorts(host: HostSetting): string[] {
   const portOf = (address: string) => address.slice(address.lastIndexOf(':') + 1)
   return [...new Set([portOf(host.tcl), portOf(host.gdb)])].filter(port => /^\d+$/.test(port))
 }
 
 async function listeningAny(host: HostSetting, ports: string[]): Promise<boolean> {
-  const out = await sshRun(host, `ss -ltn 2>/dev/null | awk '{print $4}' | grep -E ':(${ports.join('|')})$' || true`, 8000).catch(() => '')
-  return out.trim().length > 0
+  return (await listeningOn(host, ports).catch(() => [])).length > 0
 }
 
 /** TCP clients whose peer is one of these ports (e.g. a leftover gdb holding the GDB port). */
 async function clientCount(host: HostSetting, ports: string[]): Promise<number> {
-  const out = await sshRun(host, `ss -tn state established 2>/dev/null | grep -E '(:(${ports.join('|')})) ' | wc -l`, 8000).catch(() => '0')
-  return Number(out.trim()) || 0
-}
-
-async function ownerPids(host: HostSetting, ports: string[]): Promise<number[]> {
-  const out = await sshRun(host, `ss -ltnp 2>/dev/null | grep -E ':(${ports.join('|')}) ' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u`, 8000).catch(() => '')
-  return [...new Set(out.split(/\s+/).filter(pid => /^\d+$/.test(pid)).map(Number))]
+  return establishedClients(host, ports).catch(() => 0)
 }
 
 /**
- * Stop the OpenOCD process that owns the debugger's TCL/GDB ports: by PID from `ss -ltnp` (never a pattern that would
- * also match the caller), TERM first, KILL if the ports are still held, and only done when the ports are released.
+ * The OpenOCD processes to stop on the board host: the owners of the debugger's TCL/GDB/extra ports, the pid the
+ * module recorded at start (`<log>.pid`, checked to be that OpenOCD), and OpenOCD started with this host's config
+ * (by `/proc` cmdline). An unknown listener on the port is left alone and reported. Never a `pkill` pattern.
+ */
+async function openocdOwners(host: HostSetting, ports: string[], fromPidFile: string): Promise<{ pids: number[], unknown: string[] }> {
+  const configs = openocdConfigFiles(host)
+  let listening = await listeningOn(host, [...new Set([...ports, ...(host.extraPorts ?? []).map(portOf)])]).catch(() => [])
+  if (!listening.length && ports.length) {
+    // A host whose `ss -ltnp` the caller cannot read PIDs from: fall back to the plain listing so we still report.
+    const plain = await sshRun(host, `ss -ltn 2>/dev/null | awk '{print $4}' | grep -E ':(${ports.join('|')})$' || true`, 8000).catch(() => '')
+    if (plain.trim()) listening = ports.filter(port => plain.includes(`:${port}`)).map(port => ({ port, pids: [], name: 'openocd' }))
+  }
+  const byConfig = await scanOpenocdProcesses(host, configs, configs.length === 0).catch(() => [] as KilledProcess[])
+  const configPids = new Set(byConfig.map(proc => proc.pid))
+  const owners = new Set<number>()
+  const unknown: string[] = []
+  for (const entry of listening) {
+    // A listener is this debugger's OpenOCD when `ss` names it openocd, or the /proc scan found it running our
+    // config; a PID only named by a config scan (no port) is still ours to stop. A PID without a name and not found
+    // by the scan is never guessed at: it is left alone and reported.
+    const named = entry.name?.includes('openocd') || entry.pids.some(pid => configPids.has(pid))
+    if (entry.pids.length && named) for (const pid of entry.pids) owners.add(pid)
+    else if (entry.pids.length) unknown.push(`${entry.name ?? '?'} pid ${entry.pids.join(',')}（端口 ${entry.port}）`)
+    else if (named) unknown.push(`端口 ${entry.port}（看不到 PID）`)
+  }
+  for (const proc of byConfig) if (!listening.some(entry => entry.pids.includes(proc.pid))) owners.add(proc.pid)
+  if (/^\d+$/.test(fromPidFile)) {
+    const alive = await alivePids(host, host.ssh, [Number(fromPidFile)]).catch(() => [Number(fromPidFile)])
+    if (alive.length) owners.add(Number(fromPidFile))
+  }
+  return { pids: [...owners], unknown }
+}
+
+/**
+ * Stop the OpenOCD process that owns the debugger's TCL/GDB ports: by PID from `ss -ltnp` and the host's OpenOCD
+ * configs (never a pattern that would also match the caller), TERM first, KILL if the ports are still held, and only
+ * done when the ports are released.
  */
 export async function stopOpenocd(host: HostSetting, timings: Pick<BringupTimings, 'stopTimeoutMs' | 'pollMs'>): Promise<{ ok: boolean, why?: string, pids: number[] }> {
   const ports = openocdPorts(host)
   if (!ports.length) return { ok: true, pids: [] }
   const pidFile = `${openocdLogPath(host)}.pid`
   const fromPidFile = (await sshRun(host, `test -f ${shellPath(pidFile)} && cat ${shellPath(pidFile)} 2>/dev/null || true`, 8000).catch(() => '')).trim()
-  const pids = [...new Set([...await ownerPids(host, ports), ...(/^\d+$/.test(fromPidFile) ? [Number(fromPidFile)] : [])])]
-  if (pids.length) await sshRun(host, `for p in ${pids.join(' ')}; do kill "$p" 2>/dev/null || true; done`, 8000).catch(() => {})
+  const { pids, unknown } = await openocdOwners(host, ports, fromPidFile)
+  if (unknown.length) {
+    return { ok: false, pids, why: `端口 ${ports.join('、')} 被非 OpenOCD 进程占着（${unknown.join('、')}），不杀它，请手工确认` }
+  }
+  await signalPids(host, host.ssh, pids, 'TERM')
   const started = Date.now()
   let forced = false
   // The ports released is the proof; a pid we recorded that is still there but holds no port is waited out too.
   const pidAlive = async () => {
     if (!/^\d+$/.test(fromPidFile)) return false
-    return (await sshRun(host, `kill -0 ${fromPidFile} 2>/dev/null && echo yes || echo no`, 8000).catch(() => 'no')).trim() === 'yes'
+    return (await alivePids(host, host.ssh, [Number(fromPidFile)]).catch(() => [])).length > 0
   }
   while (await listeningAny(host, ports) || await pidAlive()) {
     const elapsed = Date.now() - started
     if (!forced && pids.length && elapsed >= timings.stopTimeoutMs) {
       forced = true
-      await sshRun(host, `for p in ${pids.join(' ')}; do kill -9 "$p" 2>/dev/null || true; done`, 8000).catch(() => {})
+      await signalPids(host, host.ssh, pids, 'KILL')
     }
     if (elapsed > timings.stopTimeoutMs * 2 + 1000) {
       return {
@@ -435,25 +450,25 @@ export async function killLeftoverGdb(host: HostSetting): Promise<void> {
   if (shellHost(host) !== host.ssh) await killLeftoverGdbOn(host.ssh, host)
 }
 
+/**
+ * On one machine: the module's tmux server (`-L boardlab-jtag`), then any gdb process running this host's gdb binary
+ * with one of its GDB ports on the command line, and any ssh relay of those ports (the `-W` / configured relay line in
+ * `/proc/<pid>/cmdline`) — by PID, never a `pkill -f` pattern. The relay is killed too because a leftover relay keeps
+ * OpenOCD's single RSP connection open exactly as a leftover gdb does.
+ */
 async function killLeftoverGdbOn(where: string, host: HostSetting): Promise<void> {
-  const bin = gdbBinaryName(host)
-  const name = bin.slice(bin.lastIndexOf('/') + 1)
-  const port = host.gdb.slice(host.gdb.lastIndexOf(':') + 1)
-  // Processes are found by their /proc cmdline (and this sh, `$$`, is skipped): never a `pkill -f` pattern, which would
-  // also match the shell running it. Killed: this host's gdb binary whose command line names this debugger's GDB port
-  // (the `target remote …:<port>` / relay `-W 127.0.0.1:<port>` it was started with), including `-ex` variants; the
-  // relay ssh itself is left alone. The tmux server of this module (`-L boardlab-jtag`) is killed so a leftover pane
-  // holding gdb cannot survive. A gdb running the module's `target remote` line for this port is killed by name too.
-  const script = [
-    'for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$$" ] && continue;',
-    '  c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null) || continue;',
-    '  a=$(tr "\\0" "\\n" < "$d/cmdline" 2>/dev/null | head -1);',
-    `  case "$a" in "${bin}"|"${name}"|*/"${name}") case "$c" in *"127.0.0.1:${port}"*|*":${port} "*) kill "$p" 2>/dev/null || true ;; esac ;; esac;`,
-    'done',
-  ].join(' ')
   const tmux = `tmux -L ${TMUX_DIR} kill-server 2>/dev/null || true`
-  const whereHost = { ...host, ssh: where }
-  await sshRun(whereHost, `${tmux}; ${script}`, 8000).catch(() => {})
+  const out = await sshRun(onMachine(host, where), `${tmux}; ${gdbScanScript(host)}`, 8000).catch(() => '')
+  const pids = parseProcRows(out).map(row => row.pid)
+  if (!pids.length) return
+  await signalPids(host, where, pids, 'TERM')
+  const started = Date.now()
+  let alive = await alivePids(host, where, pids).catch(() => [] as number[])
+  while (alive.length && Date.now() - started < 600) {
+    await sleep(40)
+    alive = await alivePids(host, where, alive).catch(() => [] as number[])
+  }
+  if (alive.length) await signalPids(host, where, alive, 'KILL')
 }
 
 /** Kill the module's tmux server on the shell host (every boardlab-jtag session, including gdb's) and the legacy one. */

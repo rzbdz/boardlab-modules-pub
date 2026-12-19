@@ -29,6 +29,12 @@ import { lostNotice, type LostState, type ReconnectPolicy } from './reconnect.ts
 import { readHosts, readReconnect, readTimings, type HostSetting, type JtagSettings } from './settings.ts'
 import { shellStreamOf } from './stream.ts'
 import { resetOf } from './reset.ts'
+import { cleanupDebugger, type CleanupReport } from './cleanup.ts'
+import { detachAuthorizer, detachOf, reapGoneBoards } from './detach.ts'
+
+export { cleanupDebugger, cleanupReportLine } from './cleanup.ts'
+export { parseEstablished, parseListening } from './procs.ts'
+export type { CleanupReport } from './cleanup.ts'
 
 export { parseTargets, sendKeys, shellCommand, shellHost, shellRun, sshRun, tcl, useControl, DEFAULT_TIMEOUT } from './shell.ts'
 export type { Snapshot, SnapshotOptions } from './shell.ts'
@@ -518,28 +524,28 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         lab.kernel.changed(board)
         return attachment
       }
-      const detach = async (debuggerId: string, caller: { holder: string }) => {
-        const host = find(debuggerId)
-        const attachment = attachmentOf(debuggerId)
-        if (!attachment) return null
-        // A person at the bench may pull it (the probe is theirs to move); an agent only if it marked the wiring or
-        // holds the board's lock.
-        const held = lab.locks.held(attachment.board)
-        if (!isHuman(caller.holder) && caller.holder !== attachment.holder && caller.holder !== held?.holder) {
-          throw new BoardError('locked', `${debuggerId} 是 ${attachment.holder} 接上的（${attachment.board}）：要拔下，先拿到这块板子的锁`)
-        }
+      const detach = (debuggerId: string, caller: { holder: string }) => detachOf(debuggerId, caller, {
+        find,
+        attachmentOf,
+        deleteAttachment: id => { lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(id) },
+        authorize: detachAuthorizer(board => lab.locks.held(board)),
         // Dropped on purpose: a page watching it hears the session end and must not take it as a lost screen to
-        // reopen (that would restart gdb on a probe nobody is attached to). Pulling the probe also clears a stop left
-        // by an earlier drop, so a later attach starts a fresh gdb.
-        const before = shells.get(host.id)
-        if (before) { before.detaching = true; shells.delete(host.id); before.child.kill() }
-        resume(host)
-        await killSessions(host)
-        lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(debuggerId)
-        lab.kernel.record(caller.holder, attachment.board, 'jtag-detach', debuggerId, true, null)
-        lab.kernel.changed(attachment.board)
-        return attachment
-      }
+        // reopen (that would restart gdb on a probe nobody is attached to). Clearing the stop lets a later attach
+        // start a fresh gdb.
+        forget: host => {
+          const before = shells.get(host.id)
+          if (before) { before.detaching = true; shells.delete(host.id); before.child.kill() }
+          resume(host)
+          generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
+          cache.delete(host.id)
+          stopped.delete(host.id)
+          reconnects.delete(host.id)
+        },
+        record: (attachment, detail, ok) => { lab.kernel.record(caller.holder, attachment.board, 'jtag-detach', detail, ok, null) },
+        changed: board => { lab.kernel.changed(board) },
+        stopTimeoutMs: timings.stopTimeoutMs,
+        pollMs: timings.pollMs,
+      })
 
       lab.api.add('jtag-debugger', [
         {
@@ -591,8 +597,8 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         },
         {
           method: 'POST', path: '/api/jtag/detach',
-          about: '把调试器从板子上拔下来（body: {debugger}）：结束它的 gdb shell',
-          handle: async ({ body, caller }) => ({ detached: await detach(String(body.debugger ?? ''), caller as unknown as { holder: string }) }),
+          about: '把调试器从板子上拔下来（body: {debugger}）：结束它的 gdb/OpenOCD 并等到端口释放，返回清理结果',
+          handle: async ({ body, caller }) => await detach(String(body.debugger ?? ''), caller as unknown as { holder: string }),
         },
         {
           method: 'GET', path: '/api/jtag/watch',
@@ -731,6 +737,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
               stopLost: state => stopLost(host, state),
               resume: () => resume(host),
               killSessions,
+              cleanup: (target, t) => cleanupDebugger(target, { mode: 'reset', stopTimeoutMs: t.stopTimeoutMs, pollMs: t.pollMs }),
               startShell,
               bringup: bringupOpenocd,
               record: (line, ok) => { lab.kernel.record(caller.holder, attachment.board, 'jtag-reset', line, ok, null) },
@@ -755,19 +762,21 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
 
       // A restart must not forget the wiring; a debugger whose board is gone goes back to idle. Its gdb goes too: a
       // session left behind holds OpenOCD's one RSP client, so the next attach would fail against a probe nobody is on.
-      const reap = () => {
-        const present = new Set(lab.boards.list().map(item => item.name))
-        for (const attachment of attachments()) {
-          if (present.has(attachment.board)) continue
-          const host = hosts.find(item => item.id === attachment.debuggerId)
-          lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(attachment.debuggerId)
-          if (!host) continue
-          shells.get(host.id)?.child.kill(); shells.delete(host.id)
+      const pendingCleanups = new Set<Promise<unknown>>()
+      const reap = () => reapGoneBoards({
+        hosts, attachments: attachments(), present: new Set(lab.boards.list().map(item => item.name)),
+        deleteAttachment: id => { lab.kernel.db.prepare('DELETE FROM jtag_attachments WHERE debugger=?').run(id) },
+        forget: host => {
+          const before = shells.get(host.id)
+          if (before) { before.detaching = true; shells.delete(host.id); before.child.kill() }
           resume(host)
-          killSessions(host).catch(() => {})
-          ctx.log(`jtag-debugger：${host.id} 接的板子 ${attachment.board} 不在了，已拔下并结束它的 gdb`)
-        }
-      }
+          generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
+          cache.delete(host.id)
+          stopped.delete(host.id)
+        },
+        stopTimeoutMs: timings.stopTimeoutMs, pollMs: timings.pollMs, log: line => ctx.log(line),
+        track: task => { const done = task.finally(() => pendingCleanups.delete(done)); pendingCleanups.add(done) },
+      })
       reap()
       ctx.log(hosts.length
         ? `jtag-debugger：${hosts.length} 台调试器（${hosts.map(item => `${item.id} ${item.ssh}${item.shellOn ? `，shell 在 ${item.shellOn}` : ''}`).join('、')}）`
@@ -775,6 +784,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       lab.addService(() => () => {
         for (const timer of timers) clearTimeout(timer)
         for (const made of shells.values()) made.child.kill()
+        return Promise.allSettled([...pendingCleanups]).then(() => {})
       })
       return {}
     },
@@ -783,7 +793,6 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
 
 /** Ctrl-C as the one key tmux turns into an interrupt. */
 const sendKeysForKey = (session: string) => sendKeys(session, '\x03')
-
 export { readHosts, readReconnect, readTimings } from './settings.ts'
 
 /** The module boardd loads: `jtag-debugger`, made with its defaults. */

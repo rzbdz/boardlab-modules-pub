@@ -140,11 +140,15 @@ ${done.logTail.split("\n").slice(-6).join("\n")}` : ""}`);
               id: `detach-${item.id}`,
               label: "\u62D4\u4E0B",
               intent: "danger",
-              confirm: { title: `\u62D4\u4E0B\u8C03\u8BD5\u5668 ${item.title || item.id}\uFF1F`, body: "\u5B83\u7684 gdb shell \u4F1A\u7ED3\u675F\u3002", action: "\u62D4\u4E0B" },
+              confirm: { title: `\u62D4\u4E0B\u8C03\u8BD5\u5668 ${item.title || item.id}\uFF1F`, body: "\u4F1A\u7ED3\u675F\u5B83\u7684 gdb/tmux \u4F1A\u8BDD\uFF0C\u5E76\u505C\u6389\u5B83\u7AEF\u53E3\u4E0A\u7684 OpenOCD\uFF08\u5305\u62EC\u624B\u5DE5\u8D77\u7684\u540C\u7AEF\u53E3\u5B9E\u4F8B\uFF09\uFF0C\u7B49\u7AEF\u53E3\u91CA\u653E\u540E\u62A5\u544A\u6E05\u7406\u7ED3\u679C\u3002", action: "\u62D4\u4E0B" },
               run: async () => {
-                await call("POST", "api/jtag/detach", { debugger: item.id });
+                const done = await call("POST", "api/jtag/detach", { debugger: item.id });
                 refresh();
-                return { message: "\u5DF2\u62D4\u4E0B" };
+                const cleanup = done.cleanup;
+                if (!cleanup) return { message: "\u5DF2\u62D4\u4E0B" };
+                const killed = cleanup.killed.length ? cleanup.killed.map((entry) => `${entry.name} pid ${entry.pid}`).join("\u3001") : "\u65E0\u6B8B\u7559\u8FDB\u7A0B";
+                if (!cleanup.ok) throw new Error(`\u5DF2\u62D4\u4E0B\uFF0C\u4F46\u6CA1\u6E05\u5E72\u51C0\uFF1A${cleanup.failures.join("\uFF1B") || "\u7AEF\u53E3/\u8FDB\u7A0B\u4ECD\u88AB\u5360\u7528"}\uFF08\u5DF2\u7ED3\u675F\uFF1A${killed}\uFF09`);
+                return { message: `\u5DF2\u62D4\u4E0B\u5E76\u6E05\u5E72\u51C0\uFF08\u5DF2\u7ED3\u675F\uFF1A${killed}\uFF09` };
               }
             }
           ]

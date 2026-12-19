@@ -14,6 +14,14 @@
 import type { RemoteCommand, RemoteCommandGroup } from 'boardlab'
 
 interface Debugger { id: string, title: string, ssh: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: string, lostReason?: string, advice?: string }
+interface DetachReport {
+  killed: Array<{ pid: number, name: string, detail?: string }>
+  stopped: string[]
+  occupied: Array<{ port: string, pids: number[], name?: string }>
+  clients: number
+  failures: string[]
+  ok: boolean
+}
 interface Snapshot { host: string, reachable: boolean, reason?: string | null, examined?: boolean, unavailable?: number, hint?: string | null, lostReason?: string | null, advice?: string | null, tclPaused?: boolean, targets: Array<{ name: string, state: string }>, halts: number, registers: Array<{ label: string, value: string }> }
 
 const jtag: RemoteCommand = {
@@ -21,7 +29,7 @@ const jtag: RemoteCommand = {
   usage: [
     'jtag list\t调试器、接在哪块板、有没有在跑的 gdb',
     'jtag attach <debugger> <board>\t标记接上（不占板子的锁；board 可以是槽位）',
-    'jtag detach <debugger>\t拔下',
+    'jtag detach <debugger>\t拔下：结束 gdb/tmux，停掉它的 OpenOCD 并等端口释放，报告清理结果',
     'jtag regs <debugger>\t目标与寄存器',
     'jtag send <debugger> <gdb 命令…>\t发一句 gdb 命令，返回输出（先 boardlab lock 这块板子）',
     'jtag interrupt <debugger>\t按 Ctrl-C（打断正卡住的 continue）',
@@ -72,8 +80,16 @@ const jtag: RemoteCommand = {
     if (what === 'detach') {
       const [, id] = args
       if (!id) throw new Error('用法：boardlab jtag detach <debugger>')
-      const done = await call<{ detached: Debugger | null }>('POST', '/api/jtag/detach', { debugger: id })
-      console.log(done.detached ? `${id} 已拔下` : `${id} 本来就没接在板子上`)
+      const done = await call<{ detached: Debugger | null, cleanup?: DetachReport }>('POST', '/api/jtag/detach', { debugger: id })
+      const cleanup = done.cleanup
+      const head = done.detached ? `${id} 已拔下` : `${id} 本来就没接在板子上（已清理残留进程）`
+      if (!cleanup) return console.log(head)
+      const killed = cleanup.killed.length ? cleanup.killed.map(item => `${item.name} pid ${item.pid}`).join('、') : '无残留进程'
+      console.log(`${head}；清理：${killed}${cleanup.stopped.length ? `；已停：${cleanup.stopped.join('、')}` : ''}`)
+      if (!cleanup.ok) {
+        for (const line of cleanup.failures) console.error(`  未清干净：${line}`)
+        throw new Error(`拔下未清干净：${cleanup.failures[0] ?? '端口或进程仍被占用'}`)
+      }
       return
     }
 
