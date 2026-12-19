@@ -75,11 +75,27 @@ export const SSH = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-n
  * stale, and the next command makes a new one.
  */
 let control: string[] = []
+let controlDir = ''
 export function useControl(dir: string) {
   // The directory is this user's own (0700, under boardd's state): an ssh master's socket must not sit where others
   // can reach it, and it must not be a path `/tmp`-style sharing refuses.
   if (dir) { try { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700) } catch { /* boardd will say so on the first command */ } }
+  controlDir = dir
   control = dir ? ['-o', 'ControlMaster=auto', '-o', `ControlPath=${dir.replace(/%/g, '%%')}/%C`, '-o', 'ControlPersist=120'] : []
+}
+
+/** Where the persistent ssh control sockets live (empty when the module was given no state dir). */
+export const controlDirectory = () => controlDir
+
+/**
+ * End the persistent ssh master connection to one machine, so no ssh relay / control socket for a detached debugger
+ * lingers. `ssh -O exit` asks the master owning the socket to stop; a machine with no master is a harmless no-op.
+ */
+export function closeControl(where: string): Promise<void> {
+  if (!control.length) return Promise.resolve()
+  return new Promise(resolve => {
+    execFile('ssh', [...SSH, ...control, '-O', 'exit', where], { timeout: 5000 }, () => resolve())
+  })
 }
 
 /** Run something on a machine over ssh, its stdout back. */
@@ -309,12 +325,48 @@ const REGISTERS = ['pc', 'sp', 'ra', 'mcause', 'mstatus']
  * and OpenOCD still sees one GDB client. `set width 0` (unlimited) keeps a long command's echo on one line, which is
  * what lets a reply be read back from the pane.
  */
+/**
+ * The relay command gdb's `target remote | …` runs for a given GDB port: the host's configured `relay` with `{port}`
+ * substituted, or the default `ssh -W`. Also the exact command line a leftover relay process carries.
+ */
+/** A shell command line split into words, honouring its quotes (a host's setting is shell text). */
+export function shellWords(command: string): string[] {
+  const words: string[] = []
+  let current = ''
+  let quoteChar: string | null = null
+  let started = false
+  for (let at = 0; at < command.length; at++) {
+    const char = command[at]!
+    if (quoteChar) {
+      if (char === quoteChar) { quoteChar = null; continue }
+      if (quoteChar === '"' && char === '\\' && at + 1 < command.length && /["\\$`]/.test(command[at + 1]!)) {
+        current += command[++at]!
+        continue
+      }
+      current += char
+      continue
+    }
+    if (char === "'" || char === '"') { quoteChar = char; started = true; continue }
+    if (/\s/.test(char)) { if (started) { words.push(current); current = ''; started = false } continue }
+    if (char === '\\' && at + 1 < command.length) { current += command[++at]!; started = true; continue }
+    current += char
+    started = true
+  }
+  if (started) words.push(current)
+  return words
+}
+export const shellWordsOf = shellWords
+
+export function relayCommand(host: HostSetting, port: string): string {
+  return (host.relay ?? `ssh -o BatchMode=yes -o ConnectTimeout=8 -W 127.0.0.1:{port} ${host.ssh}`).replaceAll('{port}', port)
+}
+
 export function shellCommand(host: HostSetting): string {
   const port = host.gdb.slice(host.gdb.lastIndexOf(':') + 1)
   const gdb = host.gdbBin ?? 'gdb-multiarch'
   const select = host.target ? ` -ex ${quote(`thread ${host.target}`)}` : ''
   const remote = host.shellOn
-    ? `target remote | ${(host.relay ?? `ssh -o BatchMode=yes -o ConnectTimeout=8 -W 127.0.0.1:{port} ${host.ssh}`).replaceAll('{port}', port)}`
+    ? `target remote | ${relayCommand(host, port)}`
     : `target remote 127.0.0.1:${port}`
   // Peripheral registers / BROM by default: virtual-to-physical translation off, memory access through the DM's system
   // bus rather than the program buffer (progbuf). Writing an MMIO register through progbuf hangs the DM (`abstractcs`

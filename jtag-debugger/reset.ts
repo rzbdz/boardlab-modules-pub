@@ -8,6 +8,7 @@ import { killLeftoverGdb, waitForGdb, type BringupResult, type BringupTimings } 
 import { diagnoseGdbOutput } from './openocd.ts'
 import { POWER_CYCLE_ADVICE } from './diagnose.ts'
 import type { LostState } from './reconnect.ts'
+import type { CleanupReport } from './cleanup.ts'
 import { SESSION, TMUX_DIR, type Shell, type Snapshot } from './shell.ts'
 import { shellHost, shellRun } from './shell.ts'
 import type { HostSetting } from './settings.ts'
@@ -27,6 +28,8 @@ export interface ResetDeps {
   /** Clear the stop and the reconnect budget, and wake any stream waiting on the stopped debugger. */
   resume: () => void
   killSessions: (host: HostSetting) => Promise<void>
+  /** Release the debugger's gdb/tmux/relay/OpenOCD chain before the fresh bring-up (same cleanup as detach). */
+  cleanup: (host: HostSetting, timings: BringupTimings) => Promise<CleanupReport>
   startShell: (host: HostSetting) => Promise<void>
   bringup: (host: HostSetting, timings: BringupTimings) => Promise<BringupResult>
   record: (line: string, ok: boolean) => void
@@ -49,7 +52,7 @@ export async function startConnectedWith(
 }
 
 export function resetOf(deps: ResetDeps): Promise<unknown> {
-  const { host, timings, paused, restarts, shells, reconnects, invalidate, readSnapshot, stopLost, resume, killSessions, startShell, bringup, record } = deps
+  const { host, timings, paused, restarts, shells, reconnects, invalidate, readSnapshot, stopLost, resume, killSessions, cleanup, startShell, bringup, record } = deps
   // Concurrent resets of one debugger share one run: the page's click, a CLI `jtag reset` and a second click all wait
   // for the same bring-up and get the same verified result.
   const known = restarts.get(host.id)
@@ -67,13 +70,30 @@ export function resetOf(deps: ResetDeps): Promise<unknown> {
       // may be created and its screen taken (the fresh connect below decides whether it stays live). Streams waiting
       // on the stopped debugger are woken here and take the new screen once the bring-up below is done.
       resume()
-      // 1. The old gdb goes first, completely: its tmux server/sessions on the shell host, any leftover gdb process
-      // holding this debugger's RSP port, and the screen boardd was attached to. Its pages hear it ended and are taken
-      // to the new screen (they wait for this restart) instead of keeping a dead gdb.
+      // 1. The old gdb goes first, completely: its tmux server/sessions on the shell host, any leftover gdb/relay
+      //    process holding this debugger's RSP port, and the screen boardd was attached to. Its pages hear it ended
+      //    and are taken to the new screen (they wait for this restart) instead of keeping a dead gdb.
       const before = shells.get(host.id)
       shells.delete(host.id)
       if (before) { before.restarting = true; before.child.kill() }
       await killSessions(host)
+      // The same full release detach does, minus a manual OpenOCD on a different config (left alone and reported):
+      // a leftover OpenOCD on our ports would keep the board's JTAG held, and a straggling gdb/relay the RSP port.
+      const cleaned = await cleanup(host, timings).catch((): CleanupReport => ({ killed: [], stopped: [], occupied: [], clients: 0, failures: [], openocd: false, ok: true }))
+      const foreign = cleaned.failures.find(line => line.includes('配置不符'))
+      if (foreign) {
+        invalidate()
+        record(`${host.id} 重开失败：${foreign}`, false)
+        return { ok: false, openocd: false, gdb: false, stage: 'stop' as const, note: foreign }
+      }
+      // An OpenOCD that would not die on our ports: do not start a second one beside it (bringup would report it too,
+      // but say the cleanup leftovers plainly here).
+      if (cleaned.occupied.some(entry => entry.pids.length && cleaned.failures.length)) {
+        const why = `端口未释放：${cleaned.occupied.map(entry => `${entry.port}（${entry.name ?? '?'} pid ${entry.pids.join(',')}）`).join('、')}；${cleaned.failures.join('；')}`
+        invalidate()
+        record(`${host.id} 重开失败：${why}`, false)
+        return { ok: false, openocd: false, gdb: false, stage: 'stop' as const, note: why }
+      }
       await killLeftoverGdb(host)
       // 2–3. OpenOCD: config checked, old process stopped by the PID owning its ports, new one started detached from
       // this ssh into a persistent log, then examination verified (fast-fail on communication errors).

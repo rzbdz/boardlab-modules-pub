@@ -195,6 +195,34 @@ describe('two debuggers, two boards', () => {
   })
 })
 
+
+describe('detach reports its cleanup (feedback #127)', () => {
+  it('says which processes were ended, and refuses to claim success when a port is still held', async () => {
+    const calls: Array<{ path: string, body: unknown }> = []
+    let detachAnswer: unknown = { detached: { board: 'board-2' }, cleanup: { ok: true, killed: [{ pid: 4242, name: 'openocd' }, { pid: 675004, name: 'openocd' }], stopped: ['tmux 会话'], failures: [], occupied: [] } }
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(debuggerAnswer({ state: 'attached', attached: 'board-2', holder: 'u', shell: true, gdb: 'live' }))))
+    vi.resetModules()
+    vi.doMock('boardlab/ui', async () => ({
+      call: async (method: string, path: string, body?: unknown) => { calls.push({ path, body }); return path === 'api/jtag/detach' ? detachAnswer : debuggerAnswer({ state: 'attached', attached: 'board-2', holder: 'u', shell: true, gdb: 'live' }) },
+      custom: (type: string, data: unknown, fallback: unknown) => ({ kind: 'custom', type, data, fallback }),
+      text: (value: string, tone?: string) => ({ kind: 'text', text: value, tone }),
+    }))
+    const { ui, refresh } = await import('./ui.ts')
+    await refresh()
+    const state = { boards: [{ name: 'board-1' }, { name: 'board-2' }], labs: [], modules: [] } as never
+    const view = ui.views(state, { board: 'board-2' } as never)[0] as View
+    const detach = actionsOf(groupOf(managerOf(view), '板卡主机上的 J-Link')).find((action: any) => action.label === '拔下')
+    expect(JSON.stringify(detach.confirm)).toContain('OpenOCD')
+    const ok = await detach.run({})
+    expect(ok.message).toContain('已拔下并清干净')
+    expect(ok.message).toContain('openocd pid 4242')
+    expect(calls.some(item => item.path === 'api/jtag/detach')).toBe(true)
+    // A port still held: the action fails and names the PID, rather than saying 已拔下.
+    detachAnswer = { detached: { board: 'board-2' }, cleanup: { ok: false, killed: [], stopped: [], failures: ['端口仍被占用：3340（openocd pid 4242）'], occupied: [{ port: '3340', pids: [4242] }] } }
+    await expect(detach.run({})).rejects.toThrow(/没清干净.*4242/)
+  })
+})
+
 describe('the snapshot', () => {
   it('shows the registers while halted, and the many targets behind one summary line', async () => {
     const { view } = await draw(debuggerAnswer())

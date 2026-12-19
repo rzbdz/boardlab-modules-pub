@@ -10,6 +10,7 @@
 import { call, custom, text, type ModuleUi, type PageState, type Values, type ViewContext, type View } from 'boardlab/ui'
 
 interface Debugger { id: string, title: string, ssh: string, shellOn?: string, state: string, attached: string | null, holder: string | null, shell: boolean, gdb?: 'live' | 'lost' | 'starting' | 'idle', lostReason?: string, advice?: string, diagnosis?: string }
+interface CleanupReport { ok: boolean, killed: Array<{ pid: number, name: string }>, stopped: string[], failures: string[], occupied: Array<{ port: string, pids: number[] }> }
 interface Snapshot { host: string, reachable: boolean, reason?: string | null, reading?: boolean, probe?: 'gone' | null, probeReason?: string | null, examined?: boolean, unavailable?: number, hint?: string | null, lostReason?: string | null, advice?: string | null, tclPaused?: boolean, targets: Array<{ name: string, state: string }>, registers: Array<{ label: string, value: string }> }
 
 let debuggers: Debugger[] = []
@@ -166,8 +167,16 @@ function manager(boards: string[], here: string | undefined): any[] {  const bod
                 },
                 {
                   kind: 'action', id: `detach-${item.id}`, label: '拔下', intent: 'danger',
-                  confirm: { title: `拔下调试器 ${item.title || item.id}？`, body: '它的 gdb shell 会结束。', action: '拔下' },
-                  run: async () => { await call('POST', 'api/jtag/detach', { debugger: item.id }); refresh(); return { message: '已拔下' } },
+                  confirm: { title: `拔下调试器 ${item.title || item.id}？`, body: '会结束它的 gdb/tmux 会话，并停掉它端口上的 OpenOCD（包括手工起的同端口实例），等端口释放后报告清理结果。', action: '拔下' },
+                  run: async () => {
+                    const done = await call<{ detached?: unknown, cleanup?: CleanupReport }>('POST', 'api/jtag/detach', { debugger: item.id })
+                    refresh()
+                    const cleanup = done.cleanup
+                    if (!cleanup) return { message: '已拔下' }
+                    const killed = cleanup.killed.length ? cleanup.killed.map(entry => `${entry.name} pid ${entry.pid}`).join('、') : '无残留进程'
+                    if (!cleanup.ok) throw new Error(`已拔下，但没清干净：${cleanup.failures.join('；') || '端口/进程仍被占用'}（已结束：${killed}）`)
+                    return { message: `已拔下并清干净（已结束：${killed}）` }
+                  },
                 },
               ],
             }
