@@ -101,23 +101,23 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
        * Snapshots during the pause answer from the last known state (or a `tclPaused` snapshot), never TCL.
        */
       const paused = new Set<string>()
-      /** Whether a gdb session (a live screen) is open for this host: the periodic snapshot then reads no registers. */
+      /** Whether a gdb screen is open for this host: the periodic snapshot then reads no registers. */
       const sessionOpen = (hostId: string) => {
         const made = shells.get(hostId)
         return !!made && made.child.exitCode === null && !made.detaching
       }
-      const snapshotOptions = (host: HostSetting) => ({ registers: !sessionOpen(host.id) })
-      /**
-       * A snapshot plus what OpenOCD's log last said about examination when TCL could not name a healthy target: the
-       * log is the only place `Examination failed` / `not examined` appears; the `targets` table alone may still carry
-       * a stale `running` for a hart whose examination has since failed.
-       */
-      const readSnapshot = (host: HostSetting): Promise<Snapshot> => readSnapshotOf(host, snapshotOptions(host))
+      /** A gdb alive on the shell host (watched screen or the tmux session attach/reset/send start): background snapshots
+       *  must not halt a running target or read registers underneath it (feedback #126 §3). */
+      const gdbSessionOpen = async (host: HostSetting) => sessionOpen(host.id) || await sessionAlive(host)
+      /** A snapshot plus what OpenOCD's log last said about examination when TCL could not name a healthy target.
+       *  `background` reads (polls, watch, reset refresh) skip halt/reg while a gdb session exists. */
+      const readSnapshot = async (host: HostSetting, options: { background?: boolean } = {}): Promise<Snapshot> =>
+        readSnapshotOf(host, { registers: options.background ? !(await gdbSessionOpen(host)) : !sessionOpen(host.id) })
       const requery = (host: HostSetting) => {
         if (reading.has(host.id) || paused.has(host.id)) return
         const seen = generation.get(host.id) ?? 0
         reading.add(host.id)
-        readSnapshot(host)
+        readSnapshot(host, { background: true })
           .then(snap => { if ((generation.get(host.id) ?? 0) === seen) cache.set(host.id, { at: Date.now(), snap }) })
           .catch(() => {})
           .finally(() => reading.delete(host.id))
@@ -130,7 +130,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         if (paused.has(host.id)) return pausedSnapshot(host)
         if (force) {
           generation.set(host.id, (generation.get(host.id) ?? 0) + 1)
-          const snap = await readSnapshot(host)
+          const snap = await readSnapshot(host, { background: true })
           cache.set(host.id, { at: Date.now(), snap })
           return snap
         }
@@ -608,7 +608,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
             return new EventStream(async (emit, end) => {
               let last = ''
               while (!signal.aborted) {
-                const now: Snapshot = paused.has(host.id) ? pausedSnapshot(host) : await readSnapshot(host).catch(error => ({ host: host.id, reachable: false, reason: String((error as Error).message ?? error), targets: [], halts: 0, registers: [], at: new Date().toISOString() }))
+                const now: Snapshot = paused.has(host.id) ? pausedSnapshot(host) : await readSnapshot(host, { background: true }).catch(error => ({ host: host.id, reachable: false, reason: String((error as Error).message ?? error), targets: [], halts: 0, registers: [], at: new Date().toISOString() }))
                 const key = JSON.stringify({ t: now.targets, r: now.registers, e: 'reason' in now ? now.reason : null, l: now.lostReason ?? null, x: now.examined ?? null })
                 if (key !== last) {
                   last = key
@@ -730,7 +730,7 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
                 cache.delete(host.id)
               },
               readSnapshot: async () => {
-                const snap = await readSnapshot(host).catch(() => undefined)
+                const snap = await readSnapshot(host, { background: true }).catch(() => undefined)
                 if (snap) cache.set(host.id, { at: Date.now(), snap })
                 return snap
               },

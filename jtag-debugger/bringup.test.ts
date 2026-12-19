@@ -627,6 +627,46 @@ describe('feedback #126: snapshot never pokes an unexamined target and can skip 
       expect(calls).not.toContain('reg pc')
     } finally { process.env.PATH = previous ?? '' }
   })
+
+  it('skips halt/reg in the background snapshot when a gdb tmux session exists even with no page watching it (attach/reset/CLI)', async () => {
+    // attach, `jtag reset` and `jtag send` start gdb in the module's tmux session without a page ever opening a screen;
+    // the periodic/forced background snapshot must still not halt or read registers under that gdb (feedback #126 §3).
+    const state = dir()
+    const logFile = join(state, 'calls.log')
+    const ssh = join(state, 'ssh')
+    writeFileSync(ssh, [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> '${logFile}'`,
+      'case "$*" in',
+      '  *"has-session"*) exit 0 ;;',
+      '  *python3*set\\ out*) printf "pc (/64): 0xffffffff80e56da0\\n" ;;',
+      '  *python3*) printf "    TargetName  Type  Endian TapName  State\\n 0  k3.x100.0  riscv  little  k3.cpu  running\\n" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'))
+    chmodSync(ssh, 0o755)
+    const previous = process.env.PATH
+    process.env.PATH = `${state}:${previous ?? ''}`
+    try {
+      const made = new BoardLab({ db: openDatabase(join(dir(), 'session-bg.sqlite')), now: () => Date.parse('2026-12-03T10:00:00Z') })
+      made.boards.add('user:dana', { name: 'board-1', slot: 1 } as never)
+      made.use(jtagDebugger({ hosts: [{ ...HOST, shellOn: 'pan@build' }] } as never))
+      const attach = made.api.match('POST', '/api/jtag/attach')!
+      await attach.endpoint.handle({ query: new URLSearchParams(), params: {}, body: { debugger: 'k3-75', board: 'board-1', purpose: 't' }, caller: { holder: 'user:dana', local: true } } as never)
+      // A page draw (the forced/background path) while the gdb session exists: no halt/resume/reg against the target.
+      const list = made.api.match('GET', '/api/jtag/debuggers')!
+      await list.endpoint.handle({ query: new URLSearchParams(), params: {}, body: {}, caller: { holder: 'user:dana', local: true } } as never)
+      const backgroundCalls = readFileSync(logFile, 'utf8')
+      expect(backgroundCalls).toContain('has-session')
+      expect(backgroundCalls).not.toContain('halt')
+      expect(backgroundCalls).not.toContain('resume')
+      expect(backgroundCalls).not.toContain('reg pc')
+      // The explicit snapshot endpoint (CLI `jtag regs`) still reads registers when no screen is attached.
+      const snap = made.api.match('GET', '/api/jtag/snapshot')!
+      const fresh = await snap.endpoint.handle({ query: new URLSearchParams({ debugger: 'k3-75' }), params: {}, body: {}, caller: { holder: 'user:dana', local: true } } as never) as any
+      expect(fresh.registers.map((entry: { label: string }) => entry.label.split(' ')[0])).toContain('pc')
+    } finally { process.env.PATH = previous ?? '' }
+  })
 })
 
 describe('feedback #126: reset cleans tmux/gdb and reports a power cycle on DM errors', () => {
