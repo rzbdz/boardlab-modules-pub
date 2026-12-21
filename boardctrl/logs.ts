@@ -3,7 +3,7 @@
  * (in the host's words) as a log range. The host keeps each console's log by day and indexes it, so it reads a window
  * around a line, the numbers of every match and the boot lines where the log is.
  */
-import { readLog, type LabConfig, type LogQuery, type BootMark, type LogRange } from 'boardlab'
+import { bootStartLine, readLog, type LabConfig, type LogQuery, type BootMark, type LogRange } from 'boardlab'
 
 /** A board host's answer to `boardctrl dut logs`: its lines, numbered and placed (an older host gives only the lines). */
 export interface HostLog {
@@ -111,4 +111,14 @@ export const isMeta = (query: LogQuery): boolean => query.meta === true
  */
 export function oldHostLog(found: HostLog, query: LogQuery): LogRange {
   return readLog(found.lines, 0, 'old', query)
+}
+
+/** The first line of the last `boot` boots among a log's marked lines and marks; null when no boot line. */
+export function bootCut(marked: readonly { line: number, id: string }[], marks: readonly BootMark[], boot: number): number | null {
+  return bootStartLine(marked, marks, boot)
+}
+
+/** Whether a query asks for what only a host that indexes its logs answers. */
+export function indexedQuery(query: LogQuery): boolean {
+  return newerQuery(query) || query.boot !== undefined
 }
