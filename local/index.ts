@@ -9,6 +9,8 @@ import { localBackend, type Hardware, type Mux } from './backend.ts'
 import type { ScanTiming } from './scan.ts'
 import { Scanner } from './scanner.ts'
 import { SerialMux, startAlias, stopAlias, stopAll } from '../serial-mux/client.ts'
+import { readMuxLog } from '../serial-mux/logs.ts'
+import { bootMarksForSoc } from '../serial-mux/boot.ts'
 import { fastbootTool, listSerialAdapters, listUsb } from './hardware.ts'
 import { number, type PluginContext } from 'boardlab'
 import { DEFAULT_TIMING } from './scan.ts'
@@ -126,6 +128,8 @@ function serialMux(): Mux {
     records: () => mux.records().map(record => ({ alias: record.alias, device: record.device, baud: record.baud })),
     config: alias => mux.config(alias),
     setBaud: (alias, baud, options) => mux.setBaud(alias, baud, options),
+    logs: (alias, query, signal) => Promise.resolve(readMuxLog(mux.home, alias, query, signal)),
+    bootMarks: (_alias, soc) => bootMarksForSoc(soc),
   }
 }
 

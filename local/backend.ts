@@ -2,7 +2,7 @@
  * The local backend: boards wired to this machine. Its relay is the board's control slot, its serial ports are
  * serial-mux daemons named after the boards (gated by the lock), and its download path is the fastboot here.
  */
-import { CancelledError, BoardError, type Backend, type ConsoleSession, type SerialConfig, type SerialConfigResult } from 'boardlab'
+import { CancelledError, BoardError, type Backend, type ConsoleSession, type SerialConfig, type SerialConfigResult, type LogQuery, type LogRange, type BootMark } from 'boardlab'
 import { stageAndContinue, type FastbootRunner, type SerialAdapter, type UsbDevice } from './hardware.ts'
 import { BAUD_PRESETS } from '../serial-mux/client.ts'
 import type { Slots } from './slots.ts'
@@ -26,6 +26,10 @@ export interface Mux {
   config(alias: string): Promise<SerialConfig>
   /** Change the daemon's line speed once; the mux client verifies and rolls back. */
   setBaud(alias: string, baud: number, options?: { signal?: AbortSignal }): Promise<SerialConfigResult>
+  /** The port's day logs as a log range, for a serial-mux that keeps them. */
+  logs?(alias: string, query: LogQuery, signal?: AbortSignal): Promise<LogRange>
+  /** The lines opening a boot on this SoC's console (its boot ROM), for a serial-mux that knows them. */
+  bootMarks?(alias: string, soc: string | null): BootMark[]
 }
 
 /** USB and serial adapters on this machine, and its fastboot. */
@@ -60,6 +64,11 @@ export function localBackend(slots: Slots, mux: Mux, hardware: Hardware): Backen
     serial: {
       gated: true,
       online: target => !!target.port && mux.online(target.port),
+      ...(mux.logs ? { logs: async (_config, target, query, signal) => {
+        if (!target.port) throw new BoardError('invalid', `${target.board}.${target.die} 没有登记串口`)
+        return mux.logs!(target.port, query, signal)
+      } } : {}),
+      ...(mux.bootMarks ? { bootMarks: (_config, target) => mux.bootMarks!(target.port ?? target.board, target.soc ?? target.product ?? null) } : {}),
       open: async (_config, target) => {
         if (!target.port) throw new BoardError('invalid', `${target.board}.${target.die} 没有登记串口`)
         if (!mux.online(target.port)) throw new BoardError('invalid', `${target.board}.${target.die} 的串口 ${target.port} 没有绑定设备，无法使用`)
