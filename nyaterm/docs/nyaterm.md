@@ -49,6 +49,20 @@ boardlab send bench-a 'reboot' --wait 'login:' # 发一行并等回显
 boardlab watch console add aging-1 --boards '*' re:panic   # 老化：出现 panic 就发通知
 ```
 
+## 启动日志（`--boot N`）
+
+串口日志能按每次启动的开头（SoC 的 boot ROM 标记加上 U-Boot SPL、OpenSBI、EDK2、U-Boot、Linux 等公共阶段横幅）切分：
+
+```sh
+boardlab logs bench-a --boot 1                 # 最近一次启动的日志
+boardlab serial bench-a --boot 2               # 同上，最近两次
+boardlab console bench-a --boot 1              # 打印最近一次启动的历史后退出
+```
+
+桥若实现了可选的 `GET /v1/ports/<port>/logs`（查询参数 `boot`、`marks`、`grep`、`hits`、`meta`、`fromLine` 等），模块直接读桥自己的日志；
+旧版 nyaterm 桥没有这个接口（返回 404），模块退回读控制台的有限历史（nyaterm 保留的最近 2000 行 / 512 KiB），
+`--boot N` 和搜索都能在保留的这段历史里工作。没有实现 `/logs` 的桥，控制台、输入、presence、发现和改名都不受影响。
+
 ## 谁在打字
 
 presence 是附加的，不是必须的：说同一套接口、但不带 presence 的串口服务（比如文档里那个示例）照样能用，只是 nyaterm 窗口不会显示「有人远程在看」。

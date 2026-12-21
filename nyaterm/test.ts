@@ -24,6 +24,8 @@ interface Bench {
   say: (port: string, text: string) => void
   /** Stop a port's open consoles as if the adapter went away. */
   lose: (port: string, reason: string) => void
+  /** What the optional `/logs` endpoint was asked (an older bridge answers 404 for it). */
+  logRequests: URL[]
   stop: () => Promise<void>
 }
 
@@ -36,15 +38,21 @@ function dir(): string {
   return made
 }
 
-async function bench(): Promise<Bench> {
+async function bench(options: { history?: string[], logs?: (url: URL) => { status: number, body: string } | null } = {}): Promise<Bench> {
   const typed: Buffer[] = []
   const presence: Array<{ path: string, label: string | null, typing: boolean | null }> = []
   const streams = new Map<string, ServerResponse[]>()
+  const logRequests: URL[] = []
   const server: Server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://bridge')
     const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
     const label = request.headers['x-nyaterm-presence']
     const entry: { path: string, label: string | null, typing: boolean | null } = { path: url.pathname, label: typeof label === 'string' ? label : null, typing: null }
+    if (segments.length === 4 && segments[3] === 'logs') {
+      logRequests.push(url)
+      const answer = options.logs?.(url)
+      if (answer) { response.writeHead(answer.status, { 'content-type': 'application/json' }).end(answer.body); return }
+    }
     presence.push(entry)
     if (request.method === 'PUT' && segments.length === 4 && segments[3] === 'presence') {
       const chunks: Buffer[] = []
@@ -73,7 +81,7 @@ async function bench(): Promise<Bench> {
     if (segments.length === 4 && segments[3] === 'console' && port) {
       response.writeHead(200, { 'content-type': 'application/x-ndjson' })
       response.write(JSON.stringify({ t: 'hello', port, device: port, baud: 115200 }) + '\n')
-      if (url.searchParams.get('history') === '1') response.write(JSON.stringify({ t: 'history', lines: ['old line 1'] }) + '\n')
+      if (url.searchParams.get('history') === '1') response.write(JSON.stringify({ t: 'history', lines: options.history ?? ['old line 1'] }) + '\n')
       const list = streams.get(port) ?? []
       list.push(response)
       streams.set(port, list)
@@ -117,6 +125,7 @@ async function bench(): Promise<Bench> {
     presence,
     say: (port, text) => { for (const stream of streams.get(port) ?? []) stream.write(JSON.stringify({ t: 'o', d: Buffer.from(text).toString('base64') }) + '\n') },
     lose: (port, reason) => { for (const stream of streams.get(port) ?? []) { stream.write(JSON.stringify({ t: 'lost', reason }) + '\n'); stream.end() } },
+    logRequests,
     stop: async () => { await new Promise<void>(resolve => server.close(() => resolve())) },
   }
 }
@@ -377,5 +386,90 @@ describe('nyaterm compatibility with serial baud configuration', () => {
     expect(method!.fields!.find(field => field.id === 'port')!.options!.map(option => option.value)).toContain('/dev/ttyUSB1')
     const made = await backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'compat-port' }, {})
     expect(made.name).toBe('compat-port')
+  })
+})
+
+describe('nyaterm logs and boot slicing', () => {
+  const boot = (rom: string, extra = '') => `${rom}\nU-Boot SPL 2022.10\nOpenSBI v1.3\nU-Boot 2022.10 (Dec 21 2026)\nLinux version 6.6.0 (builder)\n${extra}`
+  it('reads the older bridge\'s bounded console history, slices the last N boots, and leaves its console/input/presence/discovery/rename unchanged', async () => {
+    const history = [boot('sys: 0x10001200', 'first'), boot('sys: 0x10001200', 'second'), boot('sys: 0x10001200', 'third')].join('\n').split('\n')
+    const bench1 = await bench({ history })
+    const backend = nyatermBackendFor(bench1.lab)
+    // Registered with the SoC the discovery method carries: the boot ROM mark joins the core's stage banners.
+    const made = await backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'boot-board', soc: 'k3' }, {})
+    expect(made.name).toBe('boot-board')
+    const target = { board: 'nyaterm-boot-board', device: 'boot-board', port: '/dev/ttyUSB1', lease: null, die: 'die0', usbPath: null, gate: null, soc: 'k3' } as never
+    const defs = await backend.serial.bootMarks!(config(bench1.base) as never, target)
+    expect(defs.map(mark => mark.id)).toEqual(['spl', 'edk2', 'opensbi', 'uboot', 'linux', 'rom'])
+    // The older bridge has no /logs endpoint: 404 falls back to the bounded history.
+    const all = await backend.serial.logs!(config(bench1.base) as never, target, {})
+    expect(all.lines).toHaveLength(18)
+    expect(all.lines.filter(line => ['first', 'second', 'third'].includes(line))).toEqual(['first', 'second', 'third'])
+    expect(bench1.logRequests.some(url => url.pathname === '/v1/ports/%2Fdev%2FttyUSB1/logs')).toBe(true)
+    const one = await backend.serial.logs!(config(bench1.base) as never, target, { boot: 1 })
+    expect(one.lines[0]).toBe('sys: 0x10001200')
+    expect(one.lines.at(-1)).toBe('third')
+    expect(one.lines).toHaveLength(6)
+    expect(one.numbers).toEqual([12, 13, 14, 15, 16, 17])
+    const two = await backend.serial.logs!(config(bench1.base) as never, target, { boot: 2 })
+    expect(two.lines[0]).toBe('sys: 0x10001200')
+    expect(two.lines.at(-1)).toBe('third')
+    expect(two.lines).toHaveLength(12)
+    expect((await backend.serial.logs!(config(bench1.base) as never, target, { boot: 99 })).lines).toHaveLength(18)
+    expect((await backend.serial.logs!(config(bench1.base) as never, target, { boot: 1, grep: 'third' })).lines).toEqual(['third'])
+    expect(await backend.serial.logs!(config(bench1.base) as never, target, { meta: true })).toMatchObject({ total: 18, matched: 18 })
+    // Search and window queries on the older bridge keep working without boot.
+    expect((await backend.serial.logs!(config(bench1.base) as never, target, { grep: 'second' })).lines).toEqual(['second'])
+    expect(await backend.serial.logs!(config(bench1.base) as never, target, { at: 'line:0', before: 0, after: 0 })).toMatchObject({ lines: ['sys: 0x10001200'], snapped: false })
+  })
+
+  it('uses a newer bridge\'s /logs endpoint when it answers, passing marks/search/boot, and reports a bridge error', async () => {
+    const seen: URL[] = []
+    const answer = { lines: ['sys: 0x10001200', 'U-Boot SPL 2022.10', 'last line'], matched: 3, truncated: false, total: 3, base: 0, positions: ['d:0', 'd:16', 'd:32'], numbers: [0, 1, 2], marks: [{ line: 0, id: 'rom', text: 'sys: 0x10001200', position: 'd:0' }] }
+    const bench1 = await bench({ logs: url => { seen.push(url); return { status: 200, body: JSON.stringify(answer) } } })
+    const backend = nyatermBackendFor(bench1.lab)
+    const target = { board: 'nyaterm-bench-a', device: 'bench-a', port: '/dev/ttyUSB0', lease: null, die: 'die0', usbPath: null, gate: null, soc: 'k3' } as never
+    const result = await backend.serial.logs!(config(bench1.base) as never, target, { boot: 1, grep: 'last', marks: [{ id: 'rom', pattern: 'sys: 0x10001200', flags: '', title: 'Boot ROM', stage: 0, tone: 'rom' }], maxMarks: 100 } as never)
+    expect(result).toMatchObject({ lines: ['sys: 0x10001200', 'U-Boot SPL 2022.10', 'last line'], total: 3, base: 0, marks: [{ line: 0, id: 'rom', position: 'd:0' }] })
+    const asked = seen[0]!
+    expect(asked.pathname).toBe('/v1/ports/%2Fdev%2FttyUSB1/logs'.replace('USB1', 'USB0'))
+    expect(asked.searchParams.get('boot')).toBe('1')
+    expect(asked.searchParams.get('grep')).toBe('last')
+    expect(asked.searchParams.get('marks')).toContain('"id":"rom"')
+    expect(asked.searchParams.get('maxMarks')).toBe('100')
+    // A bridge that refuses /logs with a real error (not "missing endpoint") is reported, not hidden.
+    const bad = await bench({ logs: () => ({ status: 500, body: JSON.stringify({ error: 'bridge broke' }) }) })
+    const badBackend = nyatermBackendFor(bad.lab)
+    await expect(badBackend.serial.logs!(config(bad.base) as never, target, { boot: 1 })).rejects.toThrow(/bridge broke/)
+    // And a 2xx answer that is not JSON is a hardware error.
+    const junk = await bench({ logs: () => ({ status: 200, body: 'not json' }) })
+    await expect(nyatermBackendFor(junk.lab).serial.logs!(config(junk.base) as never, target, { boot: 1 })).rejects.toThrow(/不是 JSON/)
+  })
+
+  it('keeps console open, input, presence, discovery and rename working with logs present, and supports an unknown SoC fallback', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    await bench1.lab.backends.sync('nyaterm')
+    const board = bench1.lab.boards.list().find(item => item.name === 'nyaterm-bench-a')!
+    // Unknown SoC: only the core's stage banners split boots; a log without boot lines is one whole log for --boot.
+    const result = await backend.serial.logs!(config(bench1.base) as never, { board: board.name, device: 'bench-a', port: '/dev/ttyUSB0', lease: null, die: 'die0', usbPath: null, gate: null } as never, { boot: 1 })
+    expect(result.lines).toEqual(['old line 1'])
+    const session = await bench1.lab.consoles.open(board.name)
+    expect(session.history).toEqual(['old line 1'])
+    const seen: string[] = []
+    session.onOutput(data => seen.push(data.toString('utf8')))
+    bench1.say('/dev/ttyUSB0', 'after-logs\n')
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(seen.join('')).toContain('after-logs')
+    const { token } = await bench1.lab.locks.lock(board.name, 'user:alice', '日志兼容性')
+    await bench1.lab.consoles.send(board.name, { holder: 'user:alice', token }, { text: 'uname -a' })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(Buffer.concat(bench1.typed).toString('utf8')).toContain('uname -a')
+    expect(bench1.presence.some(entry => entry.label?.startsWith('boardlab: alice'))).toBe(true)
+    session.close()
+    const [method] = await backend.discovery!.methods(config(bench1.base) as never, {})
+    expect(method!.fields!.find(field => field.id === 'port')!.options!.map(option => option.value)).toContain('/dev/ttyUSB1')
+    const renamed = await backend.rename!.rename(config(bench1.base) as never, { board: 'nyaterm-spare', device: 'spare', lease: null, die: 'die0', usbPath: null, port: null, gate: null }, 'renamed')
+    expect(renamed.device).toBe('renamed')
   })
 })

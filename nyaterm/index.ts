@@ -35,7 +35,7 @@
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
 import { readFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { BoardError, type Backend, type ConsoleSession, type LabConfig, type LabDevice, type DiscoveryMethod, type Module, type PluginContext } from 'boardlab'
+import { BoardError, BOOT_MARKS, bootStartLine, findBootLines, readLog, type Backend, type BootMark, type ConsoleSession, type LabConfig, type LabDevice, type LogQuery, type LogRange, type DiscoveryMethod, type Module, type PluginContext } from 'boardlab'
 
 /** One port nyaterm shares (`GET /v1/ports`). */
 interface SharedPort {
@@ -71,6 +71,14 @@ const PRESENCE_HEADER = 'x-nyaterm-presence'
  * heartbeat costs one request per ten seconds.
  */
 const PRESENCE_HEARTBEAT_MS = 10_000
+
+/** The boot marks a nyaterm board's SoC adds: its boot ROM's mask (the core adds the common stage banners). */
+function bootMarksForSoc(soc: string | null | undefined): BootMark[] {
+  const name = (soc ?? '').trim().toLowerCase()
+  if (name === 'k3' || /^k3[_-]/.test(name)) return [{ id: 'rom', title: 'Boot ROM', pattern: 'sys: 0x10001200', flags: '', stage: 0, tone: 'rom' }]
+  if (name === 'k1' || /^k1[_-]/.test(name)) return [{ id: 'rom', title: 'Boot ROM', pattern: 'sys: 0x1200\\b', flags: '', stage: 0, tone: 'rom' }]
+  return []
+}
 
 const nyatermOf = (config: LabConfig): NyaTerm => {
   if (!config.url) throw new BoardError('invalid', '没有填 nyaterm 的串口桥地址：在设置里填 http://主机:端口')
@@ -339,6 +347,34 @@ class Registry {
   }
 }
 
+/** A bridge's optional log answer as a `LogRange`; an older bridge has no `/logs` endpoint (404) and falls back to
+ *  the console's bounded history. */
+function logParams(query: LogQuery): URLSearchParams {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries({ since: query.since, until: query.until, grep: query.grep, limit: query.limit, maxHits: query.maxHits, at: query.at, before: query.before, after: query.after, fromLine: query.fromLine, boot: query.boot, maxMarks: query.maxMarks })) {
+    if (value !== undefined && value !== null && value !== '') params.set(key, String(value))
+  }
+  if (query.regex) params.set('regex', '1')
+  if (query.first) params.set('first', '1')
+  if (query.hits) params.set('hits', '1')
+  if (query.meta) params.set('meta', '1')
+  if (query.marks?.length) params.set('marks', JSON.stringify(query.marks.map(({ id, pattern, flags }) => ({ id, pattern, flags: flags ?? '' }))))
+  return params
+}
+function normalizeLog(answer: Record<string, unknown>): LogRange {
+  const lines = Array.isArray(answer.lines) ? answer.lines.map(line => String(line)) : []
+  return {
+    lines, matched: Number(answer.matched ?? lines.length), truncated: !!answer.truncated,
+    ...(answer.positions ? { positions: (answer.positions as unknown[]).map(position => String(position ?? '')) } : {}),
+    ...(answer.numbers ? { numbers: answer.numbers as number[] } : {}),
+    ...(answer.total !== undefined ? { total: Number(answer.total), base: Number(answer.base ?? 0) } : {}),
+    ...(answer.origin !== undefined ? { origin: answer.origin as string | null } : {}),
+    ...(answer.hits ? { hits: answer.hits as number[], hitsTruncated: !!answer.hitsTruncated } : {}),
+    ...(answer.marks ? { marks: answer.marks as never, marksTruncated: !!answer.marksTruncated } : {}),
+    ...(answer.at !== undefined ? { at: answer.at as string | null, moreBefore: !!answer.moreBefore, moreAfter: !!answer.moreAfter, snapped: !!answer.snapped } : {}),
+  }
+}
+
 /** The `Backend` for one nyaterm lab: it reads the bridge, and the records the module keeps, on every call. */
 function nyatermBackend(lab: string, registry: Registry): Backend {
   const bonds = () => registry.load(lab)
@@ -527,6 +563,45 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
     },
 
     serial: {
+      bootMarks(_config, target) {
+        const binding = bonds().bindings.find(item => item.name === target.device || item.port === target.device || item.port === target.port)
+        return [...BOOT_MARKS, ...bootMarksForSoc(target.soc ?? target.product ?? binding?.soc ?? null)]
+      },
+      async logs(config, target, query, signal): Promise<LogRange> {
+        const port = portOf(bonds().bindings, target.device, target.port)
+        const nyaterm = nyatermOf(config)
+        const params = logParams(query)
+        // Newer bridges may keep a real log and answer `/v1/ports/<port>/logs` (including `boot=N`); an older bridge
+        // has no such endpoint (404) and its console history is read instead, so logs and boot slicing still work on
+        // the bounded backlog without changing the console/input/presence protocol.
+        const answer = await request(nyaterm, 'GET', `/v1/ports/${encodePort(port)}/logs${params.size ? `?${params}` : ''}`, { signal })
+        if (answer.status >= 200 && answer.status < 300) {
+          try { return normalizeLog(JSON.parse(answer.body) as Record<string, unknown>) }
+          catch { throw new BoardError('hardware', `nyaterm 串口桥 /v1/ports/${port}/logs 的回答不是 JSON`) }
+        }
+        if (answer.status !== 404 && answer.status !== 405 && answer.status !== 501) {
+          let detail = answer.body
+          try { detail = (JSON.parse(answer.body) as { error?: string }).error ?? answer.body } catch { /* as it is */ }
+          throw new BoardError('hardware', `nyaterm 串口桥 /v1/ports/${port}/logs：${detail || `HTTP ${answer.status}`}`)
+        }
+        // Older bridge: the bounded console history, read with the core's log reader (marks/window/search included).
+        const label = `${presenceOf(config)} (${target.device})`
+        const session = await openConsole(nyaterm, port, target.device, label, true)
+        const history = [...session.history]
+        session.close()
+        if (query.meta) return { lines: [], matched: history.length, truncated: false, total: history.length, base: 0 }
+        const { boot, ...plain } = query
+        let asked: LogQuery = plain
+        if (boot !== undefined) {
+          const binding = bonds().bindings.find(item => item.name === target.device || item.port === target.device || item.port === target.port)
+          const defs = [...BOOT_MARKS, ...bootMarksForSoc(target.soc ?? target.product ?? binding?.soc ?? null)]
+          const found = findBootLines({ length: history.length, at: index => history[index]! }, 0, defs)
+          if (found.marksTruncated) throw new BoardError('invalid', '日志里的启动标记超过 100000 个，无法定位最近 N 次启动')
+          const start = bootStartLine(found.marks, defs, boot)
+          if (start !== null) asked = { ...asked, fromLine: Math.max(start, asked.fromLine ?? start) }
+        }
+        return readLog(history, 0, 'nyaterm', asked, undefined, signal)
+      },
       async open(config, target, options): Promise<ConsoleSession> {
         const port = portOf(bonds().bindings, target.device, target.port)
         // A header is ASCII: the label names who is remote and the board in bracket ascii.
