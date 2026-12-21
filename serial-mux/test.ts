@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { mkdirSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
-import { encodeMessage, FrameDecoder, SerialMux } from './client.ts'
+import { encodeMessage, FrameDecoder, muxSetBaud, SerialMux } from './client.ts'
 import { dir, useTempDir } from '../test/bench.ts'
 
 useTempDir()
@@ -133,5 +133,107 @@ describe('serial-mux input gate', () => {
     // Turning the gate off needs nothing from a daemon that has none.
     await mux.gate('com260', null)
     expect(received.map(message => message.type)).toEqual(['hello', 'hello'])
+  })
+})
+
+
+describe('serial-mux baud switching', () => {
+  let server: Server
+  const sockets: Socket[] = []
+  afterEach(async () => {
+    for (const socket of sockets.splice(0)) socket.destroy()
+    await new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve())
+  })
+
+  /** A daemon that keeps one baud, broadcasts baud_ack to every open session, and can be told to fail a speed. */
+  async function daemon(options: { baud?: number, fail?: (baud: number) => 'error' | 'wrong-ack' | 'no-ack' | 'mismatch-readback' | null, history?: string[] } = {}) {
+    const home = join(dir, 'mux')
+    mkdirSync(join(home, 'sock'), { recursive: true })
+    const state = { baud: options.baud ?? 115200, opens: 0, setCalls: [] as number[], received: [] as Array<Record<string, unknown>>, writes: 0 }
+    const live = new Set<Socket>()
+    server = createServer(socket => {
+      live.add(socket); sockets.push(socket)
+      let helloSeen = false
+      const decoder = new FrameDecoder()
+      socket.on('close', () => live.delete(socket))
+      socket.on('data', chunk => {
+        for (const message of decoder.push(chunk)) {
+          state.received.push(message)
+          if (message.type === 'hello') {
+            state.opens++
+            helloSeen = true
+            socket.write(encodeMessage({ type: 'hello_ack', alias: 'com260', device: '/dev/ttyUSB1', baud: state.baud, transport: 'serial' }))
+            socket.write(encodeMessage({ type: 'history', lines: options.history ?? [] }))
+          } else if (message.type === 'input' && helloSeen) {
+            state.writes++
+            for (const peer of live) peer.write(encodeMessage({ type: 'output', data: Buffer.from('echo:' + Buffer.from(String(message.data), 'base64')).toString('base64') }))
+          } else if (message.type === 'set_baud') {
+            const baud = Number(message.baud)
+            state.setCalls.push(baud)
+            const mode = options.fail?.(baud) ?? null
+            if (mode === 'error') socket.write(encodeMessage({ type: 'error', message: 'No serial device bound' }))
+            else if (mode === 'no-ack') { /* leave the client to time out */ }
+            else if (mode === 'wrong-ack') socket.write(encodeMessage({ type: 'baud_ack', baud: 9600 }))
+            else if (mode === 'mismatch-readback') { /* the daemon pretends the ack happened but the port keeps its old speed */ socket.write(encodeMessage({ type: 'baud_ack', baud })) }
+            else { state.baud = baud; for (const peer of live) peer.write(encodeMessage({ type: 'baud_ack', baud })) }
+          }
+        }
+      })
+    })
+    await new Promise<void>(resolve => server.listen(join(home, 'sock', 'com260.sock'), resolve))
+    return { mux: new SerialMux(home), state, home }
+  }
+
+  it('changes the daemon speed, verifies it by a fresh handshake, and keeps an open session and its output', async () => {
+    const { mux, state } = await daemon({ history: ['old'] })
+    const session = await mux.open('com260')
+    const seen: string[] = []
+    session.onOutput(data => seen.push(data.toString()))
+    const result = await mux.setBaud('com260', 921600)
+    expect(result).toMatchObject({ baud: 921600, previous: 115200, verified: true, rolledBack: false })
+    expect(state.baud).toBe(921600)
+    expect(state.setCalls).toEqual([921600])
+    // Existing session is still alive and sees the broadcast: its hello follows the verified speed and input still works.
+    expect(session.hello.baud).toBe(921600)
+    session.send('ls\n')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(seen.join('')).toContain('echo:ls')
+    expect((await mux.config('com260')).baud).toBe(921600)
+    session.close()
+  })
+
+  it('rolls back to the previous speed when the daemon refuses or acknowledges the wrong speed', async () => {
+    const refusal = await daemon({ fail: baud => baud === 921600 ? 'error' : null })
+    const rolled = await refusal.mux.setBaud('com260', 921600, { attempts: 1 })
+    expect(rolled).toMatchObject({ verified: false, rolledBack: true, baud: 115200, previous: 115200 })
+    expect(refusal.state.baud).toBe(115200)
+    await new Promise<void>(resolve => server.close(() => resolve()))
+
+    const wrong = await daemon({ fail: baud => baud === 921600 ? 'wrong-ack' : null })
+    const back = await wrong.mux.setBaud('com260', 921600, { attempts: 1 })
+    expect(back).toMatchObject({ verified: false, rolledBack: true, baud: 115200 })
+    expect(wrong.state.baud).toBe(115200)
+  })
+
+  it('rolls back when a readback disagrees with the requested speed', async () => {
+    const { mux, state } = await daemon({ fail: baud => baud === 921600 ? 'mismatch-readback' : null })
+    const result = await mux.setBaud('com260', 921600, { attempts: 1 })
+    expect(result).toMatchObject({ verified: false, rolledBack: true, baud: 115200, previous: 115200 })
+    expect(state.baud).toBe(115200)
+  })
+
+  it('times out a silent daemon and rolls back without hanging', async () => {
+    const { mux, state } = await daemon({ fail: baud => baud === 921600 ? 'no-ack' : null })
+    const started = Date.now()
+    const result = await mux.setBaud('com260', 921600, { attempts: 1, timeoutMs: 150 })
+    expect(Date.now() - started).toBeLessThan(3000)
+    expect(result).toMatchObject({ verified: false, rolledBack: true, baud: 115200 })
+    expect(state.baud).toBe(115200)
+  })
+
+  it('reports a missing daemon without throwing away the reason', async () => {
+    const mux = new SerialMux(join(dir, 'no-mux'))
+    await expect(mux.setBaud('com260', 921600)).rejects.toThrow(/没有运行/)
+    expect(await mux.config('com260')).toMatchObject({ supported: false })
   })
 })
