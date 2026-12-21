@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import tls from 'node:tls'
-import type { BoardLab, ImageMarket, MarketEntry, MarketFound, MarketImage, Module } from 'boardlab'
+import { BoardError, EventStream, type BoardLab, type ImageMarket, type MarketEntry, type MarketFound, type MarketImage, type Module } from 'boardlab'
+import { setupAutocache, type AutocacheApi, type AutocacheOptions } from './autocache.ts'
 
 interface Config {
   /** The server's address without a trailing `/`. */
@@ -203,15 +204,98 @@ export function nexusMarket(settings: Record<string, unknown>, caFile: () => str
   }
 }
 
-export function nexusImages(): Module {
+export interface NexusImagesApi {
+  autocache: AutocacheApi
+}
+
+export function nexusImages(options: { autocache?: AutocacheOptions } = {}): Module<NexusImagesApi> {
   return {
     id: 'nexus-images',
     title: 'Nexus 镜像市场',
-    setup(lab: BoardLab) {
+    about: 'Nexus 的 raw 仓库镜像市场，以及每日自动缓存规则（默认关闭）',
+    tags: ['images', 'market'],
+    setup(lab, ctx) {
       lab.markets.offer({
         kind: 'nexus', title: 'Nexus', about: 'Nexus 的 raw 仓库：目录是文件夹，文件是镜像；哪个目录属于哪个 SoC 由市场设置里的 socs 说',
         create: config => nexusMarket(config, () => { const file = lab.kernel.setting('ca.cert'); return typeof file === 'string' && file ? file : null }),
       })
+      const autocache = setupAutocache(lab, ctx, options.autocache)
+      const strict = (body: unknown): Record<string, unknown> => body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {}
+      lab.api.add('nexus-images', [
+        {
+          method: 'GET', path: '/api/nexus-images/autocache',
+          about: 'Nexus 自动缓存的设置、规则状态、上次检查结果和本机缓存用量',
+          handle: () => autocache.state(),
+        },
+        {
+          method: 'POST', path: '/api/nexus-images/autocache/config',
+          about: '保存自动缓存规则文件（body: {yaml}）：先校验，写坏了不会覆盖原文件',
+          handle: ({ body, caller }) => {
+            const raw = strict(body)
+            if (typeof raw.yaml !== 'string') throw new BoardError('invalid', 'config 要带 yaml（规则文件的 YAML 文本）')
+            return autocache.setYaml(caller.holder, raw.yaml)
+          },
+        },
+        {
+          method: 'POST', path: '/api/nexus-images/autocache/enabled',
+          about: '打开或关闭自动缓存（body: {enabled}）；默认关闭',
+          handle: ({ body, caller }) => {
+            const raw = strict(body)
+            if (typeof raw.enabled !== 'boolean') throw new BoardError('invalid', 'enabled 要写 true 或 false')
+            return autocache.setEnabled(caller.holder, raw.enabled)
+          },
+        },
+        {
+          method: 'GET', path: '/api/nexus-images/autocache/rules/:id',
+          about: '一条规则现在会选中的下一个版本或基线（?refresh=1 重新读市场）',
+          handle: async ({ params, query, signal }) => autocache.preview(String(params.id ?? ''), { refresh: query.get('refresh') === '1', signal }),
+        },
+        {
+          method: 'GET', path: '/api/nexus-images/autocache/rules/:id/url',
+          about: '一条规则现在匹配的最新镜像地址（?refresh=1 重新读市场）',
+          handle: async ({ params, query, signal }) => autocache.getUrl(String(params.id ?? ''), { refresh: query.get('refresh') === '1', signal }),
+        },
+        {
+          method: 'POST', path: '/api/nexus-images/autocache/run',
+          about: '现在按规则检查和缓存（body: {rule?, dryRun?}）；输出边做边推送，最后给结果',
+          handle: ({ body, caller, signal }) => {
+            const raw = strict(body)
+            const ruleId = typeof raw.rule === 'string' && raw.rule.trim() ? raw.rule.trim() : undefined
+            const dryRun = raw.dryRun === true
+            return new EventStream(async (emit, end, streamSignal) => {
+              const combined = AbortSignal.any([signal, streamSignal])
+              try {
+                const result = await autocache.run({
+                  ...(ruleId ? { ruleId } : {}), dryRun, refresh: true, trigger: ruleId ? 'manual' : 'api', actor: caller.holder, signal: combined,
+                  onLine: text => emit('out', { stream: 'stdout', text: `${text}\n` }),
+                })
+                emit('out', { stream: 'stdout', text: `${result.message}\n` })
+                emit('exit', { ok: result.ok, message: result.message, result })
+              } catch (error) {
+                emit('exit', { ok: false, message: (error as Error).message })
+              }
+              end()
+            })
+          },
+        },
+        {
+          method: 'GET', path: '/api/nexus-images/autocache/cache',
+          about: '本机自动缓存了哪些文件（按规则、大小、最近使用时间）',
+          handle: () => ({ entries: autocache.listCache(), usage: autocache.state().cache }),
+        },
+        {
+          method: 'POST', path: '/api/nexus-images/autocache/cache/remove',
+          about: '删掉本机自动缓存里的一个文件（body: {rule, sha256}）',
+          handle: ({ body, caller }) => {
+            const raw = strict(body)
+            const ruleId = typeof raw.rule === 'string' ? raw.rule : ''
+            const sha256 = typeof raw.sha256 === 'string' ? raw.sha256 : ''
+            if (!ruleId || !/^[0-9a-f]{64}$/.test(sha256)) throw new BoardError('invalid', '要写 rule 和 64 位 sha256')
+            return autocache.removeCache(caller.holder, ruleId, sha256)
+          },
+        },
+      ])
+      return { autocache }
     },
   }
 }
