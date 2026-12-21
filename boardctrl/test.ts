@@ -253,3 +253,69 @@ describe('a host log query', () => {
       .toMatchObject({ total: 237_786, base: 0, origin: '2026-12-15:0', matched: 237_786 })
   })
 })
+
+
+describe('boardctrl serial baud', () => {
+  it('reads and switches a serial-mux console through dut pipe, rolling back on failure', async () => {
+    const { PassThrough, Duplex } = await import('node:stream')
+    const { encodeMessage, FrameDecoder } = await import('../serial-mux/client.ts')
+    const state = { baud: 115200, pipes: 0, fail: false }
+    const spawn = () => {
+      state.pipes++
+      const input = new PassThrough(), output = new PassThrough()
+      const stream = new Duplex({
+        read() {},
+        write(chunk, _encoding, callback) { input.write(chunk); callback() },
+        final(callback) { input.end(); callback() },
+      })
+      output.on('data', chunk => stream.push(chunk))
+      const decoder = new FrameDecoder()
+      input.on('data', chunk => {
+        for (const message of decoder.push(chunk)) {
+          if (message.type === 'hello') {
+            output.write(encodeMessage({ type: 'hello_ack', alias: 'k3-a', device: '/dev/ttyUSB1', baud: state.baud, transport: 'serial' }))
+            output.write(encodeMessage({ type: 'history', lines: [] }))
+          } else if (message.type === 'set_baud') {
+            const wanted = Number(message.baud)
+            if (state.fail && wanted !== 115200 && wanted !== 921600) output.write(encodeMessage({ type: 'error', message: 'No serial device bound' }))
+            else { state.baud = wanted; output.write(encodeMessage({ type: 'baud_ack', baud: wanted })) }
+          }
+        }
+      })
+      return { stream, stderr: () => '' }
+    }
+    const backend = boardctrlLab({
+      run: async args => {
+        if (args.includes('list')) return { code: 0, stdout: JSON.stringify({ ok: true, result: [{ id: 'k3-a', host: 'h1', console: 'ttyUSB1', console_provider: 'serial-mux' }] }), stderr: '' }
+        return { code: 0, stdout: '{}', stderr: '' }
+      },
+      spawn,
+    })
+    const config = { url: 'http://lab.test:8080', username: '', password: '', jump: '' }
+    const target = { board: 'k3-a', device: 'k3-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null, baud: 115200 }
+    const before = await backend.serial.config!(config, target)
+    expect(before).toMatchObject({ supported: true, baud: 115200 })
+    const result = await backend.serial.setBaud!(config, target, 921600)
+    expect(result).toMatchObject({ verified: true, baud: 921600, previous: 115200 })
+    expect(state.baud).toBe(921600)
+    state.fail = true
+    const rolled = await backend.serial.setBaud!(config, target, 1500000)
+    expect(rolled).toMatchObject({ verified: false, rolledBack: true, baud: 921600 })
+    expect(state.baud).toBe(921600)
+  })
+
+  it('reports a non-serial-mux console as unsupported and refuses to switch it', async () => {
+    const backend = boardctrlLab({
+      run: async args => {
+        if (args.includes('list')) return { code: 0, stdout: JSON.stringify({ ok: true, result: [{ id: 'k3-a', host: 'h1', console: 'ttyUSB1', console_provider: 'debug-trace' }] }), stderr: '' }
+        return { code: 0, stdout: '{}', stderr: '' }
+      },
+      spawn: () => { throw new Error('must not spawn dut pipe for an unsupported provider') },
+    })
+    const config = { url: 'http://lab.test:8080', username: '', password: '', jump: '' }
+    const target = { board: 'k3-a', device: 'k3-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null, baud: 115200 }
+    expect(await backend.serial.config!(config, target)).toMatchObject({ supported: false })
+    expect((await backend.serial.config!(config, target)).reason).toMatch(/debug-trace/)
+    await expect(backend.serial.setBaud!(config, target, 921600)).rejects.toThrow(/debug-trace/)
+  })
+})
