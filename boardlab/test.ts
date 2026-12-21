@@ -28,6 +28,7 @@ class Bench implements Backend {
   kind = '假主机'
   fields = { url: { label: '地址', placeholder: '', required: true } }
   calls: string[] = []
+  bauds = new Map<string, number>()
   consoles = new Map<string, Set<(data: Buffer) => void>>()
   listed: LabDevice[] = [
     { name: 'k3-a', slot: 'lab-1/s1', host: 'lab-1', model: 'k3_deb1', soc: 'k3', online: true, serialPort: 'lab-1:s1', serialConnected: true, downloadUsbPath: '1-1', ip: null },
@@ -41,6 +42,14 @@ class Bench implements Backend {
   }
   serial: Backend['serial'] = {
     // One serial port per board: every session on it sees what it prints.
+    config: async (_config, target) => ({ supported: true, reason: null, baud: this.bauds.get(target.device) ?? 115200, presets: [115200, 921600, 1500000, 3000000] }),
+    setBaud: async (_config, target, baud) => {
+      const previous = this.bauds.get(target.device) ?? 115200
+      this.calls.push(`baud ${target.device} ${baud}`)
+      if (baud === 666) return { board: target.board, die: target.die, baud: previous, previous, verified: false, rolledBack: true, message: `切换失败，已回滚到 ${previous}` }
+      this.bauds.set(target.device, baud)
+      return { board: target.board, die: target.die, baud, previous, verified: true, rolledBack: false, message: `已切换到 ${baud}` }
+    },
     open: async (_config, target): Promise<ConsoleSession> => {
       const listeners = this.consoles.get(target.device) ?? new Set<(data: Buffer) => void>()
       this.consoles.set(target.device, listeners)
@@ -195,5 +204,47 @@ describe('a hub over host boardds', () => {
     await one.running.close()
     await expect(central.backends.sync('lab1')).rejects.toThrow()
     expect(central.backends.labSettings()[0]).toMatchObject({ syncOk: false })
+  })
+})
+
+
+describe('serial baud through a hub', () => {
+  it('forwards config and a verified switch to the host boardd, and keeps the console working', async () => {
+    const one = await host()
+    try {
+      const central = await hub({ lab1: portOf(one.running) })
+      const board = 'lab1-boardctrl-k3-a'
+      expect(await central.serial.config(board)).toMatchObject({ board, supported: true, baud: 115200 })
+      await central.locks.lock(board, 'user:alice', '改波特率')
+      const result = await central.serial.setBaud(board, { holder: 'user:alice' }, { baud: 921600 })
+      expect(result).toMatchObject({ verified: true, baud: 921600, previous: 115200 })
+      expect(one.bench.bauds.get('k3-a')).toBe(921600)
+      expect(central.boards.get(board).chips[0]!.baud).toBe(921600)
+      // Rollback comes back from the host as a failure with the previous speed.
+      const rolled = await central.serial.setBaud(board, { holder: 'user:alice' }, { baud: 666 })
+      expect(rolled).toMatchObject({ verified: false, rolledBack: true, baud: 921600 })
+      expect(central.boards.get(board).chips[0]!.baud).toBe(921600)
+      // The host console still opens and types normally after the switch.
+      const session = await central.consoles.open(board)
+      expect(session.history.join('\n')).toContain('k3-a login:')
+      session.close()
+    } finally { await one.running.close() }
+  })
+
+  it('reports an old host without the serial endpoint as unsupported and leaves its console alone', async () => {
+    const one = await host()
+    try {
+      const central = await hub({ lab1: portOf(one.running) })
+      // Hide the endpoint on the host: the hub's request gets boardd's 404.
+      const board = 'lab1-boardctrl-k3-a'
+      const original = one.lab.api.match.bind(one.lab.api)
+      one.lab.api.match = (method, path) => path === '/api/serial/config' ? null : original(method, path)
+      expect(await central.serial.config(board)).toMatchObject({ supported: false })
+      await central.locks.lock(board, 'user:alice', '改波特率')
+      await expect(central.serial.setBaud(board, { holder: 'user:alice' }, { baud: 921600 })).rejects.toThrow(/太旧/)
+      const session = await central.consoles.open(board)
+      expect(session.history.join('\n')).toContain('k3-a login:')
+      session.close()
+    } finally { await one.running.close() }
   })
 })

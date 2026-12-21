@@ -4,7 +4,7 @@
  * its boards (their names, locks and queue, history): a lock taken here is a lock taken there, for the same person or
  * agent, so whoever looks at the host directly sees it too. Boards held on the host by someone else show as held.
  */
-import { BoardError, transportFor, type Backend, type Board, type BoardTarget, type ConsoleSession, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type LabConfig, type LabDevice, type LabNews, type LabSlots, type LockResult, type State } from 'boardlab'
+import { BoardError, transportFor, type Backend, type Board, type BoardTarget, type ConsoleSession, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type LabConfig, type LabDevice, type LabNews, type LabSlots, type LockResult, type SerialConfig, type SerialConfigResult, type State } from 'boardlab'
 import { BoardsClient, type Transport } from 'boardlab/client'
 
 export interface HostOptions {
@@ -161,6 +161,29 @@ export function hostLab(options: HostOptions = {}): Backend {
     },
     serial: {
       open: (config, target, input) => console_(config, target, input?.history !== false),
+      async config(config, target): Promise<SerialConfig> {
+        const fallback = Number(target.baud) > 0 ? Number(target.baud) : 115200
+        try {
+          const answer = await as(config).serialConfig(target.device, target.die)
+          return answer.serial
+        } catch (error) {
+          // A host boardd from before the serial-config endpoint answers 404: that host can still be used, it just
+          // cannot change the speed yet. Any other failure is a host that could not be reached or refused the read.
+          const e = error as { status?: number, message?: string }
+          if (e.status === 404) return { supported: false, reason: '主机上的 boardd 太旧，不支持切换串口波特率；升级主机 boardd 后可用', baud: fallback, presets: [115200, 921600, 1500000, 3000000] }
+          throw new BoardError('hardware', e.message ?? String(error))
+        }
+      },
+      async setBaud(config, target, baud, options): Promise<SerialConfigResult> {
+        try {
+          const answer = await as(config).setSerialBaud(target.device, baud, target.die, target.lease, options?.signal)
+          return answer.serial
+        } catch (error) {
+          const e = error as { status?: number, code?: string | null, message?: string }
+          if (e.status === 404) throw new BoardError('invalid', '主机上的 boardd 太旧，不支持切换串口波特率；升级主机 boardd 后可用')
+          throw new BoardError((e.code as never) ?? 'hardware', e.message ?? String(error))
+        }
+      },
       async logs(config, target, query) {
         const params = new URLSearchParams({ board: target.device })
         if (target.die && target.die !== 'die0') params.set('die', target.die)
