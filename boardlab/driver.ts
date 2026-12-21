@@ -4,7 +4,7 @@
  * its boards (their names, locks and queue, history): a lock taken here is a lock taken there, for the same person or
  * agent, so whoever looks at the host directly sees it too. Boards held on the host by someone else show as held.
  */
-import { BoardError, transportFor, type Backend, type Board, type BoardTarget, type ConsoleSession, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type LabConfig, type LabDevice, type LabNews, type LabSlots, type LockResult, type SerialConfig, type SerialConfigResult, type State } from 'boardlab'
+import { BoardError, BOOT_MARKS, bootStartLine, transportFor, type Backend, type Board, type BoardTarget, type BootMark, type ConsoleSession, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type LabConfig, type LabDevice, type LabNews, type LabSlots, type LockResult, type SerialConfig, type SerialConfigResult, type State } from 'boardlab'
 import { BoardsClient, type Transport } from 'boardlab/client'
 
 export interface HostOptions {
@@ -40,6 +40,33 @@ export function hostLab(options: HostOptions = {}): Backend {
     throw new BoardError((e.code as never) ?? 'hardware', e.message ?? String(error))
   }
   const call = async <T>(promise: Promise<T>): Promise<T> => { try { return await promise } catch (error) { return fail(error) } }
+  const olderHost = (error: unknown): boolean => {
+    const e = error as { status?: number, message?: string }
+    return e.status === 404 || /unknown|unrecognized|not found/i.test(e.message ?? '')
+  }
+  const hostParams = (target: BoardTarget): URLSearchParams => {
+    const params = new URLSearchParams({ board: target.device })
+    if (target.die && target.die !== 'die0') params.set('die', target.die)
+    return params
+  }
+  const hostMarks = async (client: BoardsClient, target: BoardTarget): Promise<BootMark[]> => {
+    try { return await client.bootMarks(target.device, target.die) } catch (error) {
+      // A host boardd from before /api/boot-marks: only the core's banners can be used, which the host also knows.
+      if (olderHost(error)) return []
+      throw error
+    }
+  }
+  /** The first line of the last `boot` boots on the host: ask its boot marks and marked lines (the host's own marks,
+   *  from its `/api/logs?marks=1`), then group them by stage order. Null when the log has no boot line. */
+  const bootStartOnHost = async (client: BoardsClient, target: BoardTarget, boot: number, signal?: AbortSignal, supplied?: BootMark[]): Promise<number | null> => {
+    const host = await hostMarks(client, target)
+    const marks = supplied?.length ? supplied : host.length ? host : [...BOOT_MARKS]
+    const params = hostParams(target)
+    params.set('marks', '1'); params.set('maxMarks', '100000')
+    const marked = await client.call<{ marks?: Array<{ line: number, id: string, text: string }>, marksTruncated?: boolean }>('GET', `/api/logs?${params}`, undefined, signal)
+    if (marked.marksTruncated) throw new BoardError('invalid', '日志里的启动标记超过 100000 个，无法定位最近 N 次启动')
+    return bootStartLine(marked.marks ?? [], marks, boot)
+  }
   const lab = (state: State) => state.labs.find(item => item.enabled && item.canDiscover) ?? null
   const hostName = (board: Board) => { const ref = (board.slotRef ?? '').split('/'); return ref.length === 3 ? ref[1]! : 'local' }
   const slotName = (board: Board) => { const ref = (board.slotRef ?? '').split('/'); return ref.length === 3 ? ref[2]! : board.slot != null ? `s${board.slot}` : board.name }
@@ -184,14 +211,31 @@ export function hostLab(options: HostOptions = {}): Backend {
           throw new BoardError((e.code as never) ?? 'hardware', e.message ?? String(error))
         }
       },
-      async logs(config, target, query) {
-        const params = new URLSearchParams({ board: target.device })
-        if (target.die && target.die !== 'die0') params.set('die', target.die)
-        for (const [key, value] of Object.entries({ since: query.since, until: query.until, grep: query.grep, limit: query.limit, maxHits: query.maxHits, at: query.at, before: query.before, after: query.after })) if (value != null && value !== '') params.set(key, String(value))
+      async bootMarks(config, target) {
+        // A host boardd keeps its boards' marks (the core's and its backend's); an older host has none.
+        return await call(hostMarks(as(config), target))
+      },
+      async logs(config, target, query, signal) {
+        const client = as(config)
+        // A host boardd older than boot slicing ignores the boot parameter rather than refusing it: cut here from its
+        // boot marks and marked lines and read its log from the first line of the last N boots on. Its marks (core's
+        // plus its backend's) are the same ones the host would use.
+        if (query.boot !== undefined) {
+          const start = await call(bootStartOnHost(client, target, query.boot, signal, query.marks))
+          if (start !== null) query = { ...query, boot: undefined, fromLine: Math.max(start, query.fromLine ?? start) }
+          else query = { ...query, boot: undefined }
+        }
+        const params = hostParams(target)
+        for (const [key, value] of Object.entries({ since: query.since, until: query.until, grep: query.grep, limit: query.limit, maxHits: query.maxHits, at: query.at, before: query.before, after: query.after, fromLine: query.fromLine })) if (value != null && value !== '') params.set(key, String(value))
         if (query.regex) params.set('regex', '1')
         if (query.first) params.set('first', '1')
         if (query.hits) params.set('hits', '1')
-        return call(as(config).call('GET', `/api/logs?${params}`))
+        if (query.marks?.length) {
+          params.set('marks', '1')
+          if (query.maxMarks != null) params.set('maxMarks', String(query.maxMarks))
+        }
+        if (query.meta) params.set('meta', '1')
+        return await call(client.call('GET', `/api/logs?${params}`, undefined, signal))
       },
     },
     download: {
