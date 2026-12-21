@@ -336,3 +336,46 @@ describe('nyaterm backend', () => {
 function nyatermBackendFor(lab: BoardLab) {
   return lab.backends.get('nyaterm').backend
 }
+
+
+describe('nyaterm compatibility with serial baud configuration', () => {
+  it('is reported as unsupported by core without changing its console, input, presence, discovery or rename', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    // The backend deliberately carries no serial.config/setBaud: core reports unsupported, never an error.
+    expect(backend.serial.config).toBeUndefined()
+    expect(backend.serial.setBaud).toBeUndefined()
+    await bench1.lab.backends.sync('nyaterm')
+    const board = bench1.lab.boards.list().find(item => item.name === 'nyaterm-bench-a')!
+    expect(board).toBeTruthy()
+    expect(await bench1.lab.serial.config(board.name)).toMatchObject({ supported: false, baud: 115200 })
+    const { token } = await bench1.lab.locks.lock(board.name, 'user:alice', '兼容性验证')
+    await expect(bench1.lab.serial.setBaud(board.name, { holder: 'user:alice', token }, { baud: 921600 })).rejects.toMatchObject({ code: 'invalid' })
+    expect(bench1.lab.boards.get(board.name).chips[0]!.baud).toBe(115200)
+    // Existing functions: connect, history, output, input, presence, disconnect reason.
+    const session = await bench1.lab.consoles.open(board.name)
+    expect(session.hello).toMatchObject({ baud: 115200, transport: 'nyaterm' })
+    expect(session.history).toEqual(['old line 1'])
+    const seen: string[] = []
+    session.onOutput(data => seen.push(data.toString('utf8')))
+    bench1.say('/dev/ttyUSB0', 'after-baud-check\n')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(seen.join('')).toContain('after-baud-check')
+    await bench1.lab.consoles.send(board.name, { holder: 'user:alice', token }, { text: 'uname -a' })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(Buffer.concat(bench1.typed).toString('utf8')).toContain('uname -a')
+    expect(bench1.presence.some(entry => entry.label?.startsWith('boardlab: alice'))).toBe(true)
+    // Reconnect/reopen still works after the unsupported config read and failed switch attempt.
+    const again = await bench1.lab.consoles.open(board.name)
+    expect(again.hello.baud).toBe(115200)
+    again.close()
+    session.close()
+    bench1.lose('/dev/ttyUSB0', 'unplugged')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // Discovery still lists the other shared ports and registers one normally.
+    const [method] = await backend.discovery!.methods(config(bench1.base) as never, {})
+    expect(method!.fields!.find(field => field.id === 'port')!.options!.map(option => option.value)).toContain('/dev/ttyUSB1')
+    const made = await backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'compat-port' }, {})
+    expect(made.name).toBe('compat-port')
+  })
+})
