@@ -60,7 +60,9 @@ export interface HostReachOptions {
 export class HostReach {
   private readonly tunnels = new Map<string, Tunnel>()
 
-  constructor(private readonly options: HostReachOptions = {}) {}
+  private readonly options: HostReachOptions
+
+  constructor(options: HostReachOptions = {}) { this.options = options }
 
   closeAll() {
     for (const [, tunnel] of this.tunnels) { try { tunnel.child?.kill() } catch {} }
