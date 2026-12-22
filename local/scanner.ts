@@ -209,7 +209,7 @@ export class Scanner {
       if (chip.alias !== alias) this.lab.boards.upsertChip(name, chip.die, { alias })
       const adapter = adapters.find(item => item.link === chip.serialPath)
       if (!adapter) continue
-      try { await this.mux.start(adapter, alias) }
+      try { await this.mux.start(adapter, alias, chip.baud ?? 115200) }
       catch (error) {
         const message = `${name}.${chip.die} 的串口 ${alias} 没能启动：${(error as Error).message}`
         failures.push(message)
@@ -332,10 +332,13 @@ export class Scanner {
     const change = proposal.change
     const seen = this.lab.kernel.iso()
     const writeChips = (board: string, chips: ScanRow['chips']) => {
+      // The line speed is a board setting, not something a scan reads: keep each chip's saved baud across a rescan or
+      // a replaced board record; a chip seen for the first time starts at the default.
+      const saved = new Map((db.prepare('SELECT die, baud FROM chips WHERE board=?').all(board) as Array<{ die: string, baud: number }>).map(row => [String(row.die), Number(row.baud) || 115200]))
       db.prepare('DELETE FROM chips WHERE board=?').run(board)
       for (const chip of chips) {
-        db.prepare('INSERT INTO chips(board, die, serial_path, download_usb_path, usb_id, last_seen_at) VALUES(?,?,?,?,?,?)')
-          .run(board, chip.die, chip.serialPath, chip.downloadUsbPath, chip.usbId, seen)
+        db.prepare('INSERT INTO chips(board, die, serial_path, baud, download_usb_path, usb_id, last_seen_at) VALUES(?,?,?,?,?,?,?)')
+          .run(board, chip.die, chip.serialPath, saved.get(chip.die) ?? 115200, chip.downloadUsbPath, chip.usbId, seen)
       }
     }
     switch (proposal.kind) {

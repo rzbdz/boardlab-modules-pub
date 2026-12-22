@@ -124,7 +124,9 @@ describe('scan', () => {
     db.prepare(`UPDATE chips SET serial_path='/dev/serial/by-id/com260-uart' WHERE board='com260'`).run()
     // Slot 0 holds a board outside the scan; its daemon was stopped all the same.
     svc.boards.add('user:dana', { name: 'pico', slot: 0, product: 'k3-pico-itx', chips: [{ serialPath: '/dev/serial/by-id/ftdi-A', alias: 'pico', downloadUsbPath: '3-6.4.3' }] })
-    const scan = await finish(svc, (await scanner(svc).start('user:dana', { slots: [1], confirmed: true })).id)
+    const started = await scanner(svc).start('user:dana', { slots: [1], confirmed: true })
+    let scan = scanner(svc).get(started.id)
+    for (let i = 0; i < 200 && scan.status === 'running'; i++) { await new Promise(resolve => setTimeout(resolve, 10)); scan = scanner(svc).get(started.id) }
     expect(scan.status).toBe('done')
     // Nothing changed, so no proposal would have renamed the scan's `port-*` listeners.
     expect(svc.state('user:dana').proposals).toEqual([])
@@ -187,5 +189,30 @@ describe('scan', () => {
     const said = await cancel.handle({ body: { target: 'com260' }, query: new URLSearchParams(), params: {}, caller: { holder: 'user:dana', local: true }, signal: new AbortController().signal, upload: null })
     expect(said).toMatchObject({ cancelled: true, message: expect.stringContaining('扫描') })
     expect((await finish(svc, scan.id)).status).toBe('cancelled')
+  })
+})
+
+
+describe('scan serial baud preservation', () => {
+  it('keeps a chip\'s saved line speed when a scan replaces its board chips', async () => {
+    const bench = new Bench([
+      { slot: 1, serial: ['/dev/serial/by-id/d0', '/dev/serial/by-id/d1'], usb: [
+        { path: '3-1.2', usbId: '361c:1001', product: 'k3_dual', serial: '/dev/serial/by-id/d1' },
+        { path: '3-1.1', usbId: '361c:1001', product: 'k3_dual', serial: '/dev/serial/by-id/d0' },
+      ] },
+    ])
+    const svc = service(bench)
+    shipFirmware('minor-board-info', 'minor')
+    svc.kernel.db.prepare("UPDATE chips SET baud=921600 WHERE board='com260' AND die='die0'").run()
+    const started = await scanner(svc).start('user:dana', { slots: [1], confirmed: true })
+    let scan = scanner(svc).get(started.id)
+    for (let i = 0; i < 200 && scan.status === 'running'; i++) { await new Promise(resolve => setTimeout(resolve, 10)); scan = scanner(svc).get(started.id) }
+    expect(scan.status).toBe('done')
+    const swap = svc.state('user:dana').proposals.find(item => item.kind === 'replace-board')!
+    await svc.proposals.resolve('user:dana', [swap.id], 'apply')
+    const chips = svc.boards.get('com260').chips
+    expect(chips.find(chip => chip.die === 'die0')!.baud).toBe(921600)
+    // A newly seen die starts at the default.
+    expect(chips.find(chip => chip.die === 'die1')!.baud).toBe(115200)
   })
 })

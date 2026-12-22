@@ -9,6 +9,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CancelledError, CHANNEL_ACTIONS, noticing, type BoardStep, type FlashPlan, type LabConfig, type LabDevice, type BuildMethod, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type Progress, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
 import { muxSession } from '../serial-mux/client.ts'
+import { boardctrlSerialConfig, boardctrlSerialSetBaud } from './serial-config.ts'
 import { cliEnv } from './cli-env.ts'
 import { boardctrlDebug } from './debug.ts'
 import { hostUrl, isHostUrl, statePath } from './address.ts'
@@ -571,6 +572,20 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
           // and a window read of it, so the numbering agrees between them).
           return oldHostLog(await boardctrlCli<HostLog>(config, ['dut', 'logs', device, '--limit', String(OLD_HOST_LINES)], 120_000, undefined, undefined, signal), query)
         }
+      },
+      async config(config, target) {
+        const record = await recordOfBoard(config, target.device).catch(() => null)
+        return boardctrlSerialConfig({
+          open: () => start([...global(config), 'dut', 'pipe', target.device], env(config)),
+          provider: record?.console_provider ?? null, device: target.device, board: target.board, die: target.die, fallbackBaud: target.baud ?? 115200,
+        })
+      },
+      async setBaud(config, target, baud, options) {
+        const record = await recordOfBoard(config, target.device).catch(() => null)
+        return boardctrlSerialSetBaud({
+          open: () => start([...global(config), 'dut', 'pipe', target.device], env(config)),
+          provider: record?.console_provider ?? null, device: target.device, board: target.board, die: target.die, fallbackBaud: target.baud ?? 115200,
+        }, baud, options?.signal)
       },
       async open(config, { device }) {
         // A console that is not serial-mux (a trace channel over a debug adapter) serves plain bytes: the pipe's

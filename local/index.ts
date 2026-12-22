@@ -122,8 +122,10 @@ function serialMux(): Mux {
   return {
     open: (alias, token) => mux.open(alias, { token }), gate: (alias, gate) => mux.gate(alias, gate),
     online: alias => mux.daemons().some(daemon => daemon.alias === alias && !!daemon.device),
-    stopAll: () => stopAll(mux), start: (adapter, alias) => startAlias(mux, adapter, alias), stop: alias => stopAlias(mux, alias),
-    records: () => mux.records().map(record => ({ alias: record.alias, device: record.device })),
+    stopAll: () => stopAll(mux), start: (adapter, alias, baud) => startAlias(mux, adapter, alias, baud ?? 115200), stop: alias => stopAlias(mux, alias),
+    records: () => mux.records().map(record => ({ alias: record.alias, device: record.device, baud: record.baud })),
+    config: alias => mux.config(alias),
+    setBaud: (alias, baud, options) => mux.setBaud(alias, baud, options),
   }
 }
 

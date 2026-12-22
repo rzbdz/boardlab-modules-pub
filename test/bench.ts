@@ -67,6 +67,10 @@ export class Bench {
   names = new Map<string, string>([['/dev/serial/by-id/com260-uart', 'com260']])
   stopped: string[] = []
   started: Array<[string, string]> = []
+  /** Each serial-mux daemon's line speed by alias (115200 when a test never changed it). */
+  bauds = new Map<string, number>()
+  /** A test sets this to make the next `setBaud` fail after changing, or without changing; it is called with (alias, baud). */
+  baudFails: ((alias: string, baud: number) => 'rollback' | 'no-change' | 'throw' | null) | null = null
   /** serial-mux input gates by alias: the token input needs, and the note refused clients see. */
   gates = new Map<string, { token: string, note: string }>()
   /** Daemons from a serial-mux that has no input gate. */
@@ -112,7 +116,7 @@ export class Bench {
           this.listeners.set(alias, this.listeners.get(alias) ?? new Set())
           const all = this.listeners.get(alias)!
           const session: ConsoleSession = {
-            hello: { alias, device: null, baud: 115200, transport: 'serial' }, history: ['[t] old line'],
+            hello: { alias, device: null, baud: this.bauds.get(alias) ?? 115200, transport: 'serial' }, history: ['[t] old line'],
             send: data => {
               // A gated daemon drops input that does not carry its token.
               const gate = this.gates.get(alias)
@@ -127,12 +131,13 @@ export class Bench {
           return session
         },
         online: alias => !this.offline.has(alias),
-        stopAll: async () => { const names = [...this.names.values()]; this.stopped.push(...names); this.names.clear(); this.gates.clear(); return names },
-        start: async (adapter, alias) => {
-          // A fresh daemon starts ungated.
+        stopAll: async () => { const names = [...this.names.values()]; this.stopped.push(...names); this.names.clear(); this.gates.clear(); this.bauds.clear(); return names },
+        start: async (adapter, alias, baud = 115200) => {
+          // A fresh daemon starts ungated and at the requested speed.
           this.gates.delete(alias)
           for (const [link, name] of this.names) if (name === alias) this.names.delete(link)
           this.names.set(adapter.link, alias)
+          this.bauds.set(alias, baud)
           this.started.push([adapter.link, alias])
           return alias
         },
@@ -144,9 +149,28 @@ export class Bench {
           if (gate) this.gates.set(alias, gate); else this.gates.delete(alias)
         },
         stop: async alias => {
-          for (const [link, name] of this.names) if (name === alias) { this.names.delete(link); this.stopped.push(alias) }
+          for (const [link, name] of this.names) if (name === alias) { this.names.delete(link); this.stopped.push(alias); this.bauds.delete(alias) }
         },
-        records: () => [...this.names].map(([link, alias]) => ({ alias, device: link })),
+        records: () => [...this.names].map(([link, alias]) => ({ alias, device: link, baud: this.bauds.get(alias) ?? 115200 })),
+        config: async alias => {
+          const live = [...this.names.values()].includes(alias)
+          if (!live) return { supported: false, reason: `serial-mux ${alias} 没有运行`, baud: this.bauds.get(alias) ?? 115200, presets: [115200, 921600, 1500000, 3000000] }
+          return { supported: true, reason: null, baud: this.bauds.get(alias) ?? 115200, presets: [115200, 921600, 1500000, 3000000] }
+        },
+        setBaud: async (alias, baud, options) => {
+          const previous = this.bauds.get(alias) ?? 115200
+          if (options?.signal?.aborted) throw new Error('已取消：串口波特率切换')
+          const failure = this.baudFails?.(alias, baud) ?? null
+          if (failure === 'throw') throw new Error(`serial-mux ${alias}：没有回应波特率切换`)
+          if (failure === 'no-change') return { board: alias, die: 'die0', baud: previous, previous, verified: false, rolledBack: true, message: `切换失败，已回滚到 ${previous}` }
+          this.bauds.set(alias, baud)
+          if (failure === 'rollback') {
+            this.bauds.set(alias, previous)
+            return { board: alias, die: 'die0', baud: previous, previous, verified: false, rolledBack: true, message: `切换失败，已回滚到 ${previous}` }
+          }
+          // Existing sessions see the daemon's broadcast and follow the verified speed.
+          return { board: alias, die: 'die0', baud, previous, verified: true, rolledBack: false, message: `已切换到 ${baud}` }
+        },
       },
       hardware: {
         usb: () => [...this.usbPresent],
