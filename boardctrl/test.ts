@@ -319,3 +319,105 @@ describe('boardctrl serial baud', () => {
     await expect(backend.serial.setBaud!(config, target, 921600)).rejects.toThrow(/debug-trace/)
   })
 })
+
+describe('boardctrl host log queries and boot slicing', () => {
+  it('cuts the last N boots from the host\'s marks and reads the log from the first selected boot on', async () => {
+    const { bootCut, logArgs, indexedQuery, bootMarksOf, forgetBootMarks, logRange } = await import('./logs.ts')
+    const { BOOT_MARKS } = await import('boardlab')
+    const marks: import('boardlab').BootMark[] = [...BOOT_MARKS, { id: 'rom', title: 'Boot ROM', pattern: 'sys: 0x10001200', flags: '', stage: 0, tone: 'rom' }]
+    const marked = [0, 1, 2, 3, 4, 8, 9, 10, 11, 12].map((line, index) => ({ line, id: ['rom', 'spl', 'opensbi', 'uboot', 'linux', 'rom', 'spl', 'opensbi', 'uboot', 'linux'][index]! }))
+    expect(bootCut(marked, marks, 1)).toBe(8)
+    expect(bootCut(marked, marks, 2)).toBe(0)
+    expect(bootCut(marked, marks, 9)).toBe(0)
+    expect(bootCut([], marks, 1)).toBeNull()
+    expect(indexedQuery({ boot: 1 })).toBe(true)
+    expect(indexedQuery({})).toBe(false)
+    expect(logArgs('k3-a', { marks, maxMarks: 100_000, fromLine: 8 })).toEqual(['dut', 'logs', 'k3-a', '--limit', '20000', '--marks', JSON.stringify(marks.map(({ id, pattern, flags }) => ({ id, pattern, flags: flags ?? '' }))), '--max-marks', '100000', '--from-line', '8'])
+    // The host's answer becomes a log range with marks, positions, numbers, total, origin and hits.
+    expect(logRange({ lines: ['x'], matched: 1, truncated: false, positions: ['d:0'], numbers: [0], total: 18, origin: 'd:0', marks: [{ line: 0, id: 'rom', text: 'x', position: 'd:0' }], marks_truncated: false }, false))
+      .toMatchObject({ lines: ['x'], total: 18, base: 0, origin: 'd:0', marks: [{ line: 0, id: 'rom', text: 'x', position: 'd:0' }], marksTruncated: false })
+    // Boot marks are cached per host and board, and asking again while fresh asks the host once; a failed ask is empty.
+    forgetBootMarks()
+    let asks = 0
+    const ask = bootMarksOf(async () => { asks++; return { marks } })
+    const config = { url: 'http://lab.test:8080', username: '', password: '' } as never
+    expect(await ask(config, 'k3-a')).toEqual(marks)
+    expect(await ask(config, 'k3-a')).toEqual(marks)
+    expect(asks).toBe(1)
+    expect(await ask(config, 'k1-b')).toEqual(marks)
+    expect(asks).toBe(2)
+    expect(await bootMarksOf(async () => { throw new Error('host down') })(config, 'dead')).toEqual([])
+    forgetBootMarks()
+  })
+
+  it('cuts a boot through the boardctrl CLI: uses the marks core supplies, then reads the host log from that line', async () => {
+    const { BOOT_MARKS, bootSliceLines } = await import('boardlab')
+    const k3: import('boardlab').BootMark[] = [{ id: 'rom', title: 'Boot ROM', pattern: 'sys: 0x10001200', flags: '', stage: 0, tone: 'rom' }]
+    const defs = [...BOOT_MARKS, ...k3]
+    const lines = [
+      'sys: 0x10001200', 'U-Boot SPL 2022.10', 'OpenSBI v1.3', 'U-Boot 2022.10 (x)', 'Linux version 6.6.0 (x)', 'first',
+      'sys: 0x10001200', 'U-Boot SPL 2022.10', 'OpenSBI v1.3', 'U-Boot 2022.10 (x)', 'Linux version 6.6.0 (x)', 'second',
+      'sys: 0x10001200', 'U-Boot SPL 2022.10', 'OpenSBI v1.3', 'U-Boot 2022.10 (x)', 'Linux version 6.6.0 (x)', 'third',
+    ]
+    const markedLines = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16].map(line => {
+      const id = line % 6 === 0 ? 'rom' : [1, 7, 13].includes(line) ? 'spl' : [2, 8, 14].includes(line) ? 'opensbi' : [3, 9, 15].includes(line) ? 'uboot' : 'linux'
+      return { line, id, text: lines[line]!, position: `2026-12-20:${line * 10}` }
+    })
+    const calls: string[][] = []
+    const run: BoardctrlRunner = async argv => {
+      calls.push(argv)
+      if (argv.includes('list')) return { code: 0, stdout: JSON.stringify({ ok: true, result: [{ id: 'k3-a', host: 'h1', console: 'ttyUSB1', soc: 'k3', console_provider: 'serial-mux' }] }), stderr: '' }
+      if (argv.includes('boot-marks')) return { code: 0, stdout: JSON.stringify({ ok: true, result: { marks: k3 } }), stderr: '' }
+      if (argv.includes('--meta')) return { code: 0, stdout: JSON.stringify({ ok: true, result: { lines: [], matched: 18, total: 18, origin: '2026-12-20:0' } }), stderr: '' }
+      if (argv.includes('--marks')) return { code: 0, stdout: JSON.stringify({ ok: true, result: argv.includes('--from-line') ? { lines: lines.slice(Number(argv[argv.indexOf('--from-line') + 1])), matched: 6, positions: [], numbers: [12, 13, 14, 15, 16, 17], total: 18, origin: '2026-12-20:0' } : { lines: [], matched: 0, marks: markedLines, marks_truncated: false } }), stderr: '' }
+      const fromLine = Number(argv[argv.indexOf('--from-line') + 1] ?? 0)
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: { lines: lines.slice(fromLine), matched: lines.length - fromLine, positions: lines.slice(fromLine).map((_, at) => `2026-12-20:${(fromLine + at) * 10}`), numbers: lines.slice(fromLine).map((_, at) => fromLine + at), total: lines.length, origin: '2026-12-20:0' } }), stderr: '' }
+    }
+    const backend = boardctrlLab({ run, bin: join(dir, 'no-such-boardctrl') })
+    const config = { url: 'http://lab.test:8080', username: '', password: '' } as never
+    const target = { board: 'k3-a', device: 'k3-a', lease: null, die: 'die0', usbPath: null, port: 'h1:ttyUSB1', gate: null, baud: 115200 } as never
+    const one = await backend.serial.logs!(config, target, { boot: 1, marks: defs, maxMarks: 100_000, limit: 20_000 })
+    expect(one.lines).toEqual(lines.slice(12))
+    expect(one.numbers).toEqual([12, 13, 14, 15, 16, 17])
+    expect(one.total).toBe(18)
+    expect(calls.some(argv => argv.includes('--from-line') && argv[argv.indexOf('--from-line') + 1] === '12')).toBe(true)
+    // The core's boot marks were passed to the host's mark scan, without asking the host for its SoC marks.
+    expect(calls.some(argv => argv.includes('boot-marks'))).toBe(false)
+    const markedCall = calls.find(argv => argv.includes('--marks'))!
+    expect(JSON.parse(markedCall[markedCall.indexOf('--marks') + 1]!)).toEqual(defs.map(({ id, pattern, flags }) => ({ id, pattern, flags: flags ?? '' })))
+    // Without core-supplied marks the adapter asks the host for its SoC's boot marks (and caches them).
+    const two = await backend.serial.logs!(config, target, { boot: 2 })
+    expect(two.lines).toEqual(lines.slice(6))
+    expect(calls.some(argv => argv.includes('boot-marks'))).toBe(true)
+    expect(bootSliceLines(lines, defs, 3)).toEqual(bootSliceLines(lines, defs, 99))
+  })
+
+  it('ignores a host without --marks for the boot scan, falls back to the old host log, and refuses a truncated mark scan', async () => {
+    const { BOOT_MARKS } = await import('boardlab')
+    const k3: import('boardlab').BootMark[] = [{ id: 'rom', title: 'Boot ROM', pattern: 'sys: 0x10001200', flags: '', stage: 0, tone: 'rom' }]
+    const lines = ['sys: 0x10001200', 'U-Boot SPL 2022.10', 'OpenSBI v1.3', 'U-Boot 2022.10 (x)', 'Linux version 6.6.0 (x)', 'first', 'sys: 0x10001200', 'U-Boot SPL 2022.10', 'OpenSBI v1.3', 'U-Boot 2022.10 (x)', 'Linux version 6.6.0 (x)', 'second']
+    const oldRun: BoardctrlRunner = async argv => {
+      if (argv.includes('--marks') || argv.includes('--from-line') || argv.includes('--meta')) {
+        return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'invalid', message: "unknown parameter(s) ['marks']" } }), stderr: '' }
+      }
+      if (argv.includes('list')) return { code: 0, stdout: JSON.stringify({ ok: true, result: [{ id: 'k3-a', host: 'h1', console: 'ttyUSB1', soc: 'k3' }] }), stderr: '' }
+      if (argv.includes('boot-marks')) return { code: 0, stdout: JSON.stringify({ ok: true, result: { marks: [] } }), stderr: '' }
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: { lines, positions: lines.map((_, at) => `2026-12-20:${at * 10}`), numbers: lines.map((_, at) => at), total: lines.length, origin: '2026-12-20:0' } }), stderr: '' }
+    }
+    const backend = boardctrlLab({ run: oldRun, bin: join(dir, 'no-such-boardctrl') })
+    const config = { url: 'http://lab.test:8080', username: '', password: '' } as never
+    const target = { board: 'k3-a', device: 'k3-a', lease: null, die: 'die0', usbPath: null, port: null, gate: null, baud: 115200 } as never
+    // The mark scan cannot ask an old host, so the boot cut is not applied, but the query is still answered from its
+    // last lines by the old-host fallback (not an error from the missing --marks flag).
+    const got = await backend.serial.logs!(config, target, { boot: 1 })
+    expect(got.lines).toEqual(lines)
+    // Truncated mark scan: refuse rather than pick a wrong boot.
+    const many: BoardctrlRunner = async argv => {
+      if (argv.includes('--marks')) return { code: 0, stdout: JSON.stringify({ ok: true, result: { lines: [], matched: 0, marks: [], marks_truncated: true } }), stderr: '' }
+      if (argv.includes('boot-marks')) return { code: 0, stdout: JSON.stringify({ ok: true, result: { marks: k3 } }), stderr: '' }
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: { lines: [] } }), stderr: '' }
+    }
+    const refusing = boardctrlLab({ run: many, bin: join(dir, 'no-such-boardctrl') })
+    await expect(refusing.serial.logs!(config, target, { boot: 1, marks: [...BOOT_MARKS, ...k3], maxMarks: 100_000 })).rejects.toThrow(/启动标记超过 100000/)
+  })
+})

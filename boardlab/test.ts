@@ -40,8 +40,38 @@ class Bench implements Backend {
     enterDownload: async (_config, target) => { this.calls.push(`fastboot ${target.device}`) },
     confirm: async (_config, target, note) => { this.calls.push(`confirm ${target.device}`); this.listed[1] = { ...this.listed[1]!, attention: null }; return `已确认 ${note || ''}`.trim() },
   }
+  /** Console logs for the fake host's boards: full lines, with an optional day position per line. */
+  logLines: Record<string, string[]> = {}
+  logPositions: Record<string, string[]> = {}
+  logTruncatedMarks = false
+  logQueries: Array<{ device: string, query: Record<string, unknown> }> = []
   serial: Backend['serial'] = {
     // One serial port per board: every session on it sees what it prints.
+    bootMarks: async (_config, target) => target.soc === 'k3' ? [{ id: 'rom', title: 'Boot ROM', pattern: 'sys: 0x10001200', flags: '', stage: 0, tone: 'rom' }] : target.soc === 'k1' ? [{ id: 'rom', title: 'Boot ROM', pattern: 'sys: 0x1200\\b', flags: '', stage: 0, tone: 'rom' }] : [],
+    logs: async (_config, target, query) => {
+      this.logQueries.push({ device: target.device, query: query as never })
+      const lines = this.logLines[target.device] ?? [`${target.device} login:`]
+      const positions = this.logPositions[target.device] ?? lines.map((_, at) => `2026-12-20:${at * 10}`)
+      const { readLog, findBootLines, BOOT_MARKS } = await import('boardlab')
+      const { bootMarksForSoc } = await import('../serial-mux/boot.ts')
+      const base = 0
+      if (query.marks?.length && !query.grep && query.boot === undefined) {
+        const found = findBootLines({ length: lines.length, at: index => lines[index]! }, base, query.marks, query.maxMarks ?? 100_000)
+        return { lines: [], matched: 0, truncated: false, total: lines.length, base, origin: positions[0] ?? null, positions: [], numbers: [], marks: found.marks, marksTruncated: found.marksTruncated || this.logTruncatedMarks }
+      }
+      if (query.boot !== undefined) {
+        const defs = [...BOOT_MARKS, ...bootMarksForSoc(target.soc ?? null)]
+        const found = findBootLines({ length: lines.length, at: index => lines[index]! }, base, defs, query.maxMarks ?? 100_000)
+        const { bootStartLine } = await import('boardlab')
+        const start = bootStartLine(found.marks, defs, query.boot) ?? 0
+        const rest = lines.slice(start)
+        const result = readLog(rest, base + start, 'host', { ...query, boot: undefined, fromLine: start + base }, undefined, undefined)
+        return { ...result, total: lines.length, base, origin: positions[0] ?? null, positions: result.numbers?.map(number => positions[number] ?? `2026-12-20:${number * 10}`) ?? [], numbers: result.numbers, source: 'backend' as never }
+      }
+      const result = readLog(lines, base, 'host', query, undefined, undefined)
+      const positionAt = query.at != null && !query.at.startsWith('line:') && query.at !== 'start' && query.at !== 'end' && positions.includes(query.at) ? positions.indexOf(query.at) : null
+      return { ...result, ...(positionAt !== null ? { at: `bhost:${positionAt}`, snapped: false } : {}), total: lines.length, base, origin: positions[0] ?? null, positions: result.numbers?.map(number => positions[number] ?? `2026-12-20:${number * 10}`) ?? [], source: 'backend' as never }
+    },
     config: async (_config, target) => ({ supported: true, reason: null, baud: this.bauds.get(target.device) ?? 115200, presets: [115200, 921600, 1500000, 3000000] }),
     setBaud: async (_config, target, baud) => {
       const previous = this.bauds.get(target.device) ?? 115200
@@ -247,4 +277,56 @@ describe('serial baud through a hub', () => {
       session.close()
     } finally { await one.running.close() }
   })
+})
+
+describe('serial logs and boot slicing through a hub', () => {
+  const bootLines = (extra: string) => ['sys: 0x10001200', 'U-Boot SPL 2022.10', 'OpenSBI v1.3', 'U-Boot 2022.10 (Dec 21 2026)', 'Linux version 6.6.0 (builder)', extra]
+  it('slices the last N boots over the host boardd and forwards marks', async () => {
+    const one = await host()
+    try {
+      one.bench.logLines['k3-a'] = [...bootLines('first'), ...bootLines('second'), ...bootLines('third')]
+      const central = await hub({ lab1: portOf(one.running) })
+      const board = 'lab1-boardctrl-k3-a'
+      const marks = await central.consoles.bootMarks(board)
+      expect(marks.map(mark => mark.id)).toEqual(['spl', 'edk2', 'opensbi', 'uboot', 'linux', 'rom'])
+      const all = await central.consoles.logs(board, undefined, {})
+      expect(all.source).toBe('backend')
+      expect(all.lines).toHaveLength(18)
+      const oneBoot = await central.consoles.logs(board, undefined, { boot: 1 })
+      expect(oneBoot.lines).toEqual(bootLines('third'))
+      expect(oneBoot.numbers).toEqual([12, 13, 14, 15, 16, 17])
+      expect(oneBoot.source).toBe('backend')
+      const twoBoots = await central.consoles.logs(board, undefined, { boot: 2 })
+      expect(twoBoots.lines).toEqual([...bootLines('second'), ...bootLines('third')])
+      expect((await central.consoles.logs(board, undefined, { boot: 1, grep: 'third' })).lines).toEqual(['third'])
+      expect((await central.consoles.logs(board, undefined, { boot: 1, grep: 'third', hits: true })).hits).toEqual([17])
+    } finally { await one.running.close() }
+  }, 30_000)
+
+  it('falls back to the core boot marks when an older host has no /api/boot-marks', async () => {
+    const one = await host()
+    try {
+      one.bench.logLines['k3-a'] = [...bootLines('first'), ...bootLines('second')]
+      // A host boardd from before /api/boot-marks: hub's bootMarks catches its 404 as an empty list, and the hub's
+      // own boot cut still finds the starts from the core stage banners.
+      const original = one.lab.api.match.bind(one.lab.api)
+      one.lab.api.match = (method, path) => path === '/api/boot-marks' ? null : original(method, path)
+      const central = await hub({ lab1: portOf(one.running) })
+      const board = 'lab1-boardctrl-k3-a'
+      expect(await central.backends.get('lab1').backend.serial.bootMarks!({ url: `http://127.0.0.1:${portOf(one.running)}`, username: '', password: '' } as never, { board, device: 'k3-a', die: 'die0' } as never)).toEqual([])
+      const sliced = await central.consoles.logs(board, undefined, { boot: 1 })
+      expect(sliced.lines).toEqual(bootLines('second'))
+      expect(sliced.lines[0]).toBe('sys: 0x10001200')
+    } finally { await one.running.close() }
+  }, 30_000)
+
+  it('refuses a host whose mark scan is truncated rather than slicing the wrong boot', async () => {
+    const one = await host()
+    try {
+      one.bench.logLines['k3-a'] = bootLines('first')
+      one.bench.logTruncatedMarks = true
+      const central = await hub({ lab1: portOf(one.running) })
+      await expect(central.consoles.logs('lab1-boardctrl-k3-a', undefined, { boot: 1 })).rejects.toThrow(/启动标记超过 100000/)
+    } finally { await one.running.close() }
+  }, 30_000)
 })

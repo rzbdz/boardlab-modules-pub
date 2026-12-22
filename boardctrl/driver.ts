@@ -7,13 +7,13 @@
 import { Duplex } from 'node:stream'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { CancelledError, CHANNEL_ACTIONS, noticing, type BoardStep, type FlashPlan, type LabConfig, type LabDevice, type BuildMethod, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type Progress, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
+import { BOOT_MARKS, CancelledError, CHANNEL_ACTIONS, noticing, type BoardStep, type FlashPlan, type LabConfig, type LabDevice, type BuildMethod, type LabFinding, type Backend, type LabHolder, type LabNews, type LabSlots, type Notice, type Progress, type BootMark, type DiscoveryContext, type DiscoveryMethod, type DiscoveryValues, type ConsoleSession } from 'boardlab'
 import { muxSession } from '../serial-mux/client.ts'
 import { boardctrlSerialConfig, boardctrlSerialSetBaud } from './serial-config.ts'
 import { cliEnv } from './cli-env.ts'
 import { boardctrlDebug } from './debug.ts'
 import { hostUrl, isHostUrl, statePath } from './address.ts'
-import { bootMarksOf, isMeta, logArgs, logMetaOf, logRange, newerQuery, OLD_HOST_LINES, oldHostLog, olderHost, oldMetaQuery, type HostLog } from './logs.ts'
+import { bootCut, bootMarksOf, indexedQuery, isMeta, logArgs, logMetaOf, logRange, newerQuery, OLD_HOST_LINES, oldHostLog, olderHost, oldMetaQuery, type HostLog } from './logs.ts'
 import { openRaw } from './console.ts'
 import { cancellable, EXIT_CANCELLED, runCli, runRpc, spawnPipe } from './process.ts'
 import { nothingToCancel } from './cancel.ts'
@@ -137,6 +137,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
   const noMeta = new Set<string>()
   // The board controller CLI; `bsp` is its old name, still installed on machines set up before the rename.
   const bin = () => cliAt(options.bin, options.treeCli)
+  const customRun = !!options.run
   const run: BoardctrlRunner = options.run ?? ((args, options) => runCli(bin(), args, options))
   const cancelGraceMs = options.cancelGraceMs
   const start: BoardctrlSpawner = options.spawn ?? ((args, env) => spawnPipe(bin(), args, env))
@@ -162,7 +163,9 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
   /** Run a boardctrl command; `signal` stops it as `cancellable` says (`dut`/`job cancel` under the lease of `on`, the board). */
   /** Short read commands reuse an `rpc` worker when the CLI has one; anything else runs the CLI as before. */
   const runOnce = async (config: LabConfig, args: string[], host: string | undefined, options: { env: NodeJS.ProcessEnv, timeoutMs: number, onStderr?: (line: string) => void, signal?: AbortSignal }): Promise<BoardctrlResult> => {
-    if (!options.onStderr && args[0] === 'dut' && (args[1] === 'logs' || args[1] === 'boot-marks')) {
+    // A caller that supplied its own runner (tests, a host CLI stand-in) sees every command itself; RPC is only for
+    // the real `boardctrl` CLI, whose one-shot startup is what the pool saves.
+    if (!options.onStderr && !customRun && args[0] === 'dut' && (args[1] === 'logs' || args[1] === 'boot-marks')) {
       // A request signal (a cancelled download) kills this worker, which closes its connection; the host stops its
       // read when the client disconnects. A worker is replaced on the next call.
       const quick = await runRpc(bin(), [...global(config, host), ...args], { env: options.env, timeoutMs: Math.min(options.timeoutMs, 120_000), signal: options.signal }).catch(() => null)
@@ -552,6 +555,20 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
       // The board host keeps each console's log by day; boardctrl reads a range of it there and searches it, or reads a
       // window of it around a line, each line numbered and named by its place in the day's file.
       async logs(config, { device }, query, signal) {
+        // Boot slicing is the core's contract: find the first line of the last N boots from the boot marks and marked
+        // lines, then read the log from there on. A pinned host has no --boot flag, so the adapter cuts it itself.
+        // Use the marks the core supplied when it did (the core's own banners plus the backend's); otherwise ask the
+        // host for its marks.
+        if (query.boot !== undefined) {
+          const defs = query.marks?.length ? query.marks : [...BOOT_MARKS, ...await bootMarks(config, device).catch(() => [])]
+          let marked: HostLog = { lines: [] }
+          try { marked = await boardctrlCli<HostLog>(config, logArgs(device, { marks: defs, maxMarks: 100_000 }), 120_000, undefined, undefined, signal) }
+          catch (error) { if (signal?.aborted || !olderHost(error)) throw error }
+          if (marked.marks_truncated) throw new Error('日志里的启动标记超过 100000 个，无法定位最近 N 次启动')
+          const found = (marked.marks ?? []).filter(mark => mark && typeof mark.line === 'number' && typeof mark.id === 'string')
+          const start = bootCut(found, defs, query.boot)
+          query = start === null ? { ...query, boot: undefined } : { ...query, boot: undefined, fromLine: Math.max(start, query.fromLine ?? start) }
+        }
         // A host that refused `--meta` once (an indexed host from before that flag) is not asked for it again.
         const metaKey = `${config.url}\0${config.username ?? ''}`
         if (isMeta(query) && noMeta.has(metaKey)) {
@@ -561,7 +578,7 @@ export function boardctrlLab(options: BoardctrlOptions = {}): BoardctrlBackend {
         try { return logRange(await boardctrlCli<HostLog>(config, logArgs(device, query), 120_000, undefined, undefined, signal), query.at != null) }
         catch (error) {
           if (signal?.aborted) throw error
-          if (!olderHost(error) || !newerQuery(query)) throw error
+          if (!olderHost(error) || !indexedQuery(query)) throw error
           // A host from before `--meta` still indexes its log and answers an indexed window: its shape (size, numbering,
           // origin) comes from the log's first line, not from reading its last twenty thousand lines.
           if (isMeta(query)) {

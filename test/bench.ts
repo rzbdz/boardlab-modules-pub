@@ -16,6 +16,8 @@ import type { HaClient } from '../home-assistant/client.ts'
 import type { ScriptRunner, SerialAdapter, UsbDevice } from '../local/hardware.ts'
 import { local, type Hardware, type LocalApi, type Mux } from '../local/index.ts'
 import type { ScanTiming } from '../local/scan.ts'
+import { readMuxLog } from '../serial-mux/logs.ts'
+import { bootMarksForSoc } from '../serial-mux/boot.ts'
 import { homeAssistant as haModule, type HomeAssistantApi } from '../home-assistant/index.ts'
 import { scriptSlots, type ScriptSlotsApi } from '../script-slots/index.ts'
 import { boardctrl } from '../boardctrl/index.ts'
@@ -73,6 +75,9 @@ export class Bench {
   baudFails: ((alias: string, baud: number) => 'rollback' | 'no-change' | 'throw' | null) | null = null
   /** serial-mux input gates by alias: the token input needs, and the note refused clients see. */
   gates = new Map<string, { token: string, note: string }>()
+  /** serial-mux day logs by alias (what the daemon appends), and what each daemon's console history holds. */
+  logs = new Map<string, Record<string, string>>()
+  history = new Map<string, string[]>()
   /** Daemons from a serial-mux that has no input gate. */
   oldMux = new Set<string>()
   /** Slot scripts run, with the environment boardd gave them. */
@@ -116,7 +121,7 @@ export class Bench {
           this.listeners.set(alias, this.listeners.get(alias) ?? new Set())
           const all = this.listeners.get(alias)!
           const session: ConsoleSession = {
-            hello: { alias, device: null, baud: this.bauds.get(alias) ?? 115200, transport: 'serial' }, history: ['[t] old line'],
+            hello: { alias, device: null, baud: this.bauds.get(alias) ?? 115200, transport: 'serial' }, history: this.history.get(alias) ?? ['[t] old line'],
             send: data => {
               // A gated daemon drops input that does not carry its token.
               const gate = this.gates.get(alias)
@@ -171,6 +176,13 @@ export class Bench {
           // Existing sessions see the daemon's broadcast and follow the verified speed.
           return { board: alias, die: 'die0', baud, previous, verified: true, rolledBack: false, message: `已切换到 ${baud}` }
         },
+        logs: async (alias, query, signal) => {
+          const home = join(dir, 'mux-files')
+          mkdirSync(join(home, 'logs', alias), { recursive: true })
+          for (const [day, body] of Object.entries(this.logs.get(alias) ?? {})) writeFileSync(join(home, 'logs', alias, day), body)
+          return readMuxLog(home, alias, query, signal)
+        },
+        bootMarks: (_alias, soc) => bootMarksForSoc(soc),
       },
       hardware: {
         usb: () => [...this.usbPresent],

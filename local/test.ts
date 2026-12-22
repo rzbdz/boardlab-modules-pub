@@ -328,3 +328,61 @@ describe('serial baud switching on local boards', () => {
     expect(svc.boards.get('b2').chips[0]!.baud).toBe(1500000)
   })
 })
+
+describe('serial logs and boot slicing on local boards', () => {
+  const boot = (rom: string, extra = '') => `${rom}\nU-Boot SPL 2022.10\nOpenSBI v1.3\nU-Boot 2022.10 (Dec 21 2026)\nLinux version 6.6.0 (builder)\n${extra}`
+  it('reads the serial-mux day logs through the local backend, and --boot slices the last N boots on K3', async () => {
+    const bench = new Bench([])
+    bench.logs.set('com260', {
+      '2026-12-20.log': [boot('sys: 0x10001200', 'first boot'), boot('sys: 0x10001200', 'second boot'), boot('sys: 0x10001200', 'third boot')].join('\n') + '\n',
+    })
+    const svc = service(bench)
+    const all = await svc.logs.query('com260', undefined, { grep: 'boot', limit: 100 })
+    expect(all).toMatchObject({ source: 'backend', total: 18 })
+    expect(all.lines.filter(line => line.includes('boot'))).toEqual(['first boot', 'second boot', 'third boot'])
+    const one = await svc.logs.query('com260', undefined, { boot: 1 })
+    expect(one.lines.slice(0, 2)).toEqual(['sys: 0x10001200', 'U-Boot SPL 2022.10'])
+    expect(one.lines).toHaveLength(6)
+    expect(one.lines.at(-1)).toBe('third boot')
+    expect(one.numbers).toEqual([12, 13, 14, 15, 16, 17])
+    expect(one.positions?.[0]).toBe(`2026-12-20:${Buffer.byteLength([boot('sys: 0x10001200', 'first boot'), boot('sys: 0x10001200', 'second boot')].join('\n') + '\n')}`)
+    const two = await svc.logs.query('com260', undefined, { boot: 2 })
+    expect(two.lines).toHaveLength(12)
+    expect(two.lines[0]).toBe('sys: 0x10001200')
+    expect(two.lines.at(-1)).toBe('third boot')
+    expect((await svc.logs.query('com260', undefined, { boot: 99 })).lines).toHaveLength(18)
+    // Search after a boot cut and marks come through the local adapter too.
+    expect((await svc.logs.query('com260', undefined, { boot: 2, grep: 'second' })).lines).toEqual(['second boot'])
+    expect((await svc.logs.query('com260', undefined, { boot: 1, grep: 'third', hits: true })).hits).toEqual([17])
+    const defs = await svc.consoles.bootMarks('com260')
+    expect(defs.find(mark => mark.id === 'rom')).toMatchObject({ pattern: 'sys: 0x10001200', stage: 0, tone: 'rom' })
+    // A K1 board gets its own boot ROM mask, in addition to the core's stage banners.
+    svc.boards.add('user:dana', { name: 'k1b', slot: 2, soc: 'k1', product: 'k1_board', chips: [{ serialPath: '/dev/ttyUSB2', alias: 'k1b' }] })
+    expect((await svc.consoles.bootMarks('k1b')).find(mark => mark.id === 'rom')?.pattern).toBe('sys: 0x1200\\b')
+  })
+
+  it('uses the K3 boot ROM mark only for K3 boards; an unknown SoC falls back to the core banners', async () => {
+    const bench = new Bench([])
+    bench.logs.set('com260', {
+      '2026-12-20.log': [boot('sys: 0x10001200', 'k3 one'), 'sys: 0x1200\nU-Boot SPL 2022.10\nOpenSBI v1.3\nU-Boot 2022.10 (x)\nLinux version 6.6.0 (x)\nk1 line'].join('\n') + '\n',
+    })
+    const svc = service(bench)
+    const k3Marks = await svc.consoles.bootMarks('com260')
+    expect(k3Marks.filter(mark => mark.id === 'rom')).toHaveLength(1)
+    expect(k3Marks.find(mark => mark.id === 'rom')?.pattern).toBe('sys: 0x10001200')
+    // The second boot has a full SPL/OpenSBI/U-Boot/Linux sequence, so the last boot starts at its SPL line; the
+    // k1-looking `sys: 0x1200` line after Linux does not match K3's ROM mark and does not start a boot of its own.
+    const last = await svc.logs.query('com260', undefined, { boot: 1 })
+    expect(last.lines[0]).toBe('U-Boot SPL 2022.10')
+    expect(last.lines.at(-1)).toBe('k1 line')
+    expect(last.lines).toHaveLength(5)
+    // An unknown SoC board gets only the core marks.
+    const bench2 = new Bench([])
+    bench2.logs.set('other', { '2026-12-20.log': 'just text\n' })
+    const svc2 = makeLab(bench2.options(openDatabase(join(dir, 'unknown.sqlite'))))
+    svc2.boards.add('user:dana', { name: 'other', slot: 2, soc: 'unknown-soc', product: 'other-product', chips: [{ serialPath: '/dev/ttyUSB2', alias: 'other' }] })
+    const marks = await svc2.consoles.bootMarks('other')
+    expect(marks.map(mark => mark.id)).toEqual(['spl', 'edk2', 'opensbi', 'uboot', 'linux'])
+    expect((await svc2.logs.query('other', undefined, { boot: 1 })).lines).toEqual(['just text'])
+  })
+})
