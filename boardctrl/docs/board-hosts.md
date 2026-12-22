@@ -47,6 +47,8 @@ boardd 会 ssh 过去，传一份 boardctrl，装好 boardctrld 服务，再把�
 
 boardctrl registry（若使用）负责主机 rendezvous 和 SDK/catalog 分发；boardd 的板子、锁、队列、页面和人工请求不放在 registry 里，也不在客户端另建一份。SDK 的大文件由板卡主机通过 SSH/SCP、HTTP(S) 或显式 `host:/absolute/path` 获取；工作站上的本机文件由 `boardlab` CLI 先 scp 到 registry/boardd，再由 boardctrl 用 scp 送到板卡主机。网页上传已禁用。recipe 可以在 download 或 fastboot load 前执行显式的 `scp` 等步骤。
 
+刷机（`flash`）在主机上怎么走、用哪个刷机工具、在哪插手看日志，见 `boardlab docs boardctrl/flash`。
+
 ## 命令行
 
 ```sh

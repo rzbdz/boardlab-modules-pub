@@ -67,6 +67,10 @@ download: {status: todo, notes: "暂时只能内存启动", steps: []}
 
 这时 `boardlab boot` 会显示 `notes` 里的话，不会执行任何步骤。
 
+## 刷机与调试
+
+`boardlab flash`/`boot` 在主机上的实际流程、flasher 选择和调试开洞（`--dry-run`、`--plan`、`--partitions`、`--break`、`--no-reset`、运行日志与串口时间对齐）见 `boardlab docs boardctrl/flash`。
+
 ## 步骤
 
 步骤在板卡主机上按顺序执行，每一步是一个带 `do:` 的映射。
