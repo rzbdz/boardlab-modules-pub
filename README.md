@@ -29,7 +29,7 @@ enabled is simply not present; nothing else changes.
 
 | Module | What it brings | Tags |
 | --- | --- | --- |
-| [`nexus-images`](nexus-images/index.ts) | An image market over a Nexus raw repository: a folder is a folder of the market, a file is an image. | `images` `market` |
+| [`nexus-images`](nexus-images/index.ts) | An image market over a Nexus raw repository: a folder is a folder of the market, a file is an image. Also the daily (UTC+8 08:00) auto-cache of newer versions of a rule's image, off by default, with a per-rule YAML file, storage guard and host cache upload; adds `boardlab autocache`. | `images` `market` |
 | [`human`](human) | Human requests: an agent asks a person to plug a cable, seat a board or press a button, and waits for the answer; adds `boardlab ask`. | `human` |
 | [`feedback`](feedback) | Feedback: requests an agent files while using boardlab, for a maintainer to read and close; adds `boardlab feedback`. | `feedback` |
 | [`alerts`](alerts) | A notification bus: failures, waiting human requests and aging-test hits reach a configured chat channel or the page; adds `boardlab alerts`. | `notifications` `alerts` |
