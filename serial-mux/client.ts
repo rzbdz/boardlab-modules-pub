@@ -165,10 +165,28 @@ export class SerialMux {
   }
 }
 
-/**
- * A serial-mux session over a stream that speaks its protocol: the daemon's Unix socket, or a pipe to a daemon on
- * another machine (`boardctrl dut pipe`). Closing the session ends the stream.
- */
+/** A serial-mux daemon's state for the serial line, as hello_ack reports it after `serial-state` was added. */
+type MuxLineState = 'open' | 'waiting' | 'none'
+
+/** The daemon's serial line state: the explicit field of a new daemon (a waiting daemon has no device), or null
+ *  when the daemon is older and may be an SSH-only one with no device bound but still serving. */
+function lineStateOf(ack: Record<string, unknown>): MuxLineState | null {
+  const state = ack.serial_state
+  return state === 'open' || state === 'waiting' || state === 'none' ? state : null
+}
+
+/** Why a serial-mux session is ending, in the client's own words (what the console shows as "串口断开：<reason>"). */
+const lineLost = (name: string, message: Record<string, unknown>) => {
+  if (message.serial_state === 'waiting' || message.waiting === true) {
+    return `serial-mux ${name} 的串口在等 USB 设备回来${message.usb_port ? `（${message.usb_port}）` : ''}`
+  }
+  return `serial-mux ${name} 丢了串口${message.reason ? `：${message.reason}` : ''}`
+}
+
+/** A serial-mux session over a stream that speaks its protocol: the daemon's Unix socket, or a pipe to a daemon on
+ *  another machine (`boardctrl dut pipe`). Closing the session ends the stream. A daemon that is waiting for its USB
+ *  port (serial_state "waiting") is not a live console: opening it fails with that reason instead of handing back a
+ *  session that can print nothing and take no input. */
 export function muxSession(stream: Duplex, name: string, options: { token?: string | null, timeoutMs?: number } = {}): Promise<ConsoleSession> {
   const timeoutMs = options.timeoutMs ?? 5000
   return new Promise((resolve, reject) => {
@@ -191,8 +209,12 @@ export function muxSession(stream: Duplex, name: string, options: { token?: stri
       for (const message of messages) {
         // serial-mux writes the time it read a line as `[YYYY-MM-DD HH:MM:SS] ` at the line's start (its day log,
         // and the history a session gets): the page is told that, so it draws the time without knowing this format.
-        if (message.type === 'hello_ack') hello = { alias: String(message.alias), device: (message.device as string) ?? null, baud: Number(message.baud), transport: String(message.transport), stamp: '^\\[\\d{4}-\\d\\d-\\d\\d (\\d\\d:\\d\\d:\\d\\d)\\] ?' }
-        else if (message.type === 'history' && hello && !settled) {
+        if (message.type === 'hello_ack') {
+          hello = { alias: String(message.alias), device: (message.device as string) ?? null, baud: Number(message.baud), transport: String(message.transport), stamp: '^\\[\\d{4}-\\d\\d-\\d\\d (\\d\\d:\\d\\d:\\d\\d)\\] ?' }
+          if (lineStateOf(message) === 'waiting' && String(message.transport ?? 'serial') === 'serial') {
+            fail(new Error(lineLost(name, { serial_state: 'waiting', usb_port: message.usb_port })))
+          }
+        } else if (message.type === 'history' && hello && !settled) {
           settled = true
           clearTimeout(timer)
           resolve({
@@ -211,7 +233,11 @@ export function muxSession(stream: Duplex, name: string, options: { token?: stri
           // reported speed follows, so a page that later reads the session's hello sees the real speed.
           hello.baud = Number(message.baud)
         } else if (message.type === 'error' && !settled) fail(new Error(`serial-mux ${name}：${message.message}`))
-        else if (message.type === 'serial_lost') end(`serial-mux ${name} 丢了串口${message.reason ? `：${message.reason}` : ''}`)
+        else if (message.type === 'serial_lost') {
+          const reason = lineLost(name, message)
+          if (!settled) fail(new Error(reason))
+          else end(reason)
+        }
       }
     })
   })
