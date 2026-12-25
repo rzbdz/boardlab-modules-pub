@@ -1,14 +1,14 @@
 {
   "tree": {
     "repository": "https://github.com/rzbdz/boardctrl.git",
-    "commit": "1adf34b3a50bf6896a64bd38925ecf297bf0818f",
-    "sha256": "f10adbb959bd135e48f8119bb3fb406c6e29d27086a57c904070c966ede90488"
+    "commit": "898f4b82a59d228ba4c18b48e4c6fbc26784aa00",
+    "sha256": "3fb504a70896662ce6dccaa32d918734d79da73124efaf80eea6aa7ea8f78075"
   },
   "submodules": {
     "providers/smtty/serial-mux": {
       "repository": "https://github.com/rzbdz/serial-mux.git",
-      "commit": "c457fbf59038ff93d3a8cee153af751c0295f2c7",
-      "sha256": "ec60ad36c43e25b2c0f519291b28868558550cffc2309d7ba989927a74feb50b"
+      "commit": "af7296892dadcee448c1ecabe1a6667c4d788b66",
+      "sha256": "2b0fef533dd0765678b1834f4624aa4391b7504188422554a5560e224464abc7"
     }
   }
 }
