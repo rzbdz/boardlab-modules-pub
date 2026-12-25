@@ -32,6 +32,107 @@ boardlab jtag detach k3-75                # 拔下：结束 gdb/tmux，停掉它
 
 在任意一块板子的详情页（Modern 前端）上，串口的左下角有一个插头的悬浮按钮，点开就是这个调试器的管理窗口：「管理」里标记接上/拔下，接上后多一个「Shell」标签，就是一个完整的 gdb；「管理」里还有一个折叠着的 **OpenOCD 日志**。窗口可以拖动、拉大；标题栏上只有一个 ×，关掉它窗口就消失（Shell 的连接不断，点插头再开就回来了），位置记在这个浏览器里。离开板子详情页，插头和窗口一起收起。重开调试时窗口会被一层进度遮罩盖住，期间不能往里打字。
 
+## 状态、场景与验证（feedback #128/#129）
+
+`boardlab jtag status <debugger>` 一次给出：当前场景/模式、实际生效的 gdb 与 OpenOCD 设置（`gdbVirt2Phys`、`gdbMemAccess`、OpenOCD 实际 argv 里的 `-c set VAR VALUE` / `riscv set_command_timeout_sec`、`CLUSTERS`/`CLUSTERx_COREIDS`、`-f` 配置文件、日志路径）、目标状态、gdb 是否在线，以及从 OpenOCD 日志尾部和快照得出的诊断摘要；窗口里「当前模式与 OpenOCD 实际设置」用同样的数据。
+
+```sh
+boardlab jtag status k3-75                   # 模式、实际 OpenOCD 设置、目标、gdb、诊断摘要（--json 给结构化答案）
+boardlab jtag settings k3-75                 # 同上（页面/脚本用）
+boardlab jtag attach k3-75 board-1 --mode linux-virtual --topology 4x4 --virt2phys sw --mem-access none --timeout 10 --cfg /opt/jtag/run/k3.cfg --log /var/log/openocd-k3.log
+boardlab jtag attach k3-75 board-1 --profile k3-brom-1x1 --running   # 套内置 profile，连上后让目标继续运行
+boardlab jtag verify k3-75                   # 验证探针：TCL 读 targets/PC + OpenOCD 日志无错误
+```
+
+选项含义（`attach` / `reset` 都接受，默认与之前行为一致）：
+
+| 选项 | 作用 |
+| --- | --- |
+| `--mode <scenario>` | `physical`（物理/MMIO）、`linux-virtual`、`firmware`；决定 `virt2phys` 与 `set_mem_access` 的默认值 |
+| `--topology <NxM\|custom>`、`--clusters`、`--coreids` | 显式注入 `CLUSTERS` / `CLUSTERx_COREIDS`；`--cores` 是 `--topology` 的别名 |
+| `--virt2phys <off\|on\|sw\|hw\|none>` | gdb 启动时的 `monitor riscv virt2phys_mode <值>` |
+| `--mem-access <sysbus\|progbuf\|abstract\|none>` | gdb 启动时的 `monitor riscv set_mem_access <值>` |
+| `--timeout <秒>` | `riscv set_command_timeout_sec`（gdb monitor 与 OpenOCD 启动参数都带上），默认 5 |
+| `--cfg <path>` / `--log <path>` | 覆盖该调试器的 `-f` 配置与 OpenOCD 日志路径 |
+
+三种场景（`jtag-debugger/profiles.ts` 的 `SCENARIOS`）：
+
+| 场景 | virt2phys | mem_access | 适用 |
+| --- | --- | --- | --- |
+| `physical` | `off` | `sysbus` | 外设寄存器 / MMIO / BROM 物理地址读写 |
+| `linux-virtual` | `sw`（可显式改 `hw`） | 不强制（OpenOCD 默认，`none`） | Linux 内核虚拟地址调试（页表遍历） |
+| `firmware` | `off` | `sysbus` | BROM / U-Boot / 固件启动阶段 |
+
+切换场景/设置（页面上的「切换设置并验证」、`POST /api/jtag/settings`、或 `attach --mode …`）后会**探针验证**（`verifyProbe`）：TCL 读一次 `targets` 与 `reg pc`，并检查 OpenOCD 日志没有记错误（良性 `unsupported access size` 噪声会被过滤）。失败时返回日志尾部、诊断分类与处理建议，而不是只说保存成功。
+
+`riscv set_command_timeout_sec` 的自动放宽（`jtag-debugger/openocd.ts`）：宿主可配置默认值；bringup 时日志出现 DMI 超时（`Timed out after Ns` / `DMI`）或等待 examination 超时且没有致命错误时，模块把超时自动放宽到 `relaxToSec`（默认 30s，或配置值的两倍取大）并**重试一次**，结果里报告 `relaxedTimeoutSec`。DM busy / LIBUSB / dmstatus 这类致命错误不会重试。页面/CLI 用 `--timeout N` 可显式指定。
+
+### 页面里的 attach 向导与当前模式
+
+「管理」窗口对未接上的调试器给出**向导**（一个分步表单）：选板子 → 拓扑（1x1/2x2/4x4/自定义）→ 场景 → 确认 `-f` 配置与日志路径 → 确认上电状态（已上电到目标阶段 / 需要先断电重上电）→ 接上并重开 OpenOCD+gdb，验证 examination 与 gdb 连接；默认勾选"连上后让目标继续运行"。失败时窗口显示日志片段，并给出恢复按钮（见下）。已接上的调试器展开「当前模式与 OpenOCD 实际设置」可看当前场景/实际 OpenOCD argv，并可在此切换（切换后同样跑 verified 探针）。
+
+### profile 保存/加载
+
+内置 profile：`k3-brom-1x1`（1x1 + firmware，timeout 5）、`k3-linux-virtual`（4x4 + linux-virtual，timeout 10）、`physical-mmio`（physical，拓扑沿用主机）。页面的「场景 profile（保存 / 加载）」把当前设置存成命名 profile，或一键加载（触发重开 + 验证；`--verify`）。CLI：
+
+```sh
+boardlab jtag profiles list
+boardlab jtag profiles save my-k3 --mode firmware --topology 1x1 --timeout 8 --cfg /opt/jtag/run/k3.cfg
+boardlab jtag profiles delete my-k3
+```
+
+### 恢复按钮
+
+失败/掉线时窗口提供三个恢复入口（`GET /api/jtag/status` 的 `recovery` 与页面的折叠区）：**重开 OpenOCD + gdb**（`POST /api/jtag/attach/verify` 带 `verify: true`）、**我已断电重上电**（先人工断电重上电、确认串口到目标阶段后再重开并验证）、**detach 清理**（结束 gdb/tmux、停 OpenOCD、等端口释放并报告清理结果）。都在返回前验证，不靠"进程起来了"就报成功。
+
+### 日志打开 / 下载
+
+页面「日志下载」和 `boardlab jtag logs` 可以打开/下载 OpenOCD 与 gdb 的日志（`GET /api/jtag/logs?debugger=<id>&kind=openocd|gdb&format=txt|zip`）：txt 为纯文本尾部/全文，zip 为最小 store-only 压缩包（无新依赖）。
+
+### 分段 dump 与命名快照
+
+```sh
+boardlab jtag dump k3-75 0xd428285c 256 --segment 256 --width 4 --name gpio-before
+boardlab jtag snapshots k3-75
+boardlab jtag snapshots save k3-75 before-reset
+boardlab jtag snapshots export k3-75 gpio-before --format zip --out gpio.zip
+boardlab jtag snapshots compare k3-75 gpio-before gpio-after
+boardlab jtag snapshots delete k3-75 gpio-before
+```
+
+- **分段读取**：`dump` 按 `--segment` 字节一段（默认 256，最大 64 KiB 总量）执行 `x/<n>wx`；遇到真实错误立即停止并保留已读段（`stoppedAt`/`error`），不会继续读坏后面的区间。良性噪声（`unsupported access size`）在解析时被过滤并计数（`filteredBenign`）。目标在运行时先 halt，读完在 `finally` 里恢复运行。
+- **命名快照**：`dump --name` 或 `snapshots save` 把结果存进 boardd 数据库的 `jtag_snapshots`（`Registers`/`dump`），按名字列出、导出（txt / zip）、对比（地址+值差异）和删除。
+- **快照/导出/对比** 的接口：`GET/POST /api/jtag/snapshots`、`GET /api/jtag/snapshots/export`、`GET /api/jtag/snapshots/compare`、`POST /api/jtag/snapshots/delete`。
+
+## 目标被 halt：先 `continue` 再串口/启动（feedback #132/#134）
+
+attach / reset（以及 gdb 的 `target remote`）之后目标停在 **halted**，这是预期行为；但此后如果直接刷机、走 fastboot 或看串口，板子不跑，常表现为 `Write to device failed (Protocol error)` / 启动没有输出。这时先让目标真正跑起来：
+
+```sh
+boardlab jtag continue k3-75      # 别名：boardlab jtag resume k3-75
+```
+
+`continue` 会把 `continue` 发进同一个 tmux gdb 会话，然后用 TCL 读 `targets` 验证所有可用目标确实处于 `running`；没跑起来就返回 `ok: false`、当前目标状态、OpenOCD 日志尾部和处理建议。`reset --running` 或页面 attach 向导默认的"连上后让目标继续运行"会在重开后自动做这一步。页面在目标处于 halted 时会在调试器卡片显示提示和「继续运行」按钮。模块侧的提示（`HALTED_HINT` / `status.advice`）会提示这一点；核心的 pre-boot 检查目前没有专门的 jtag 钩子，这一提示仅在 jtag-debugger 的页面/CLI 输出里（若需要接入核心 pre-boot 流程需要 boardlab 核心配合）。
+
+## 错误速查（feedback #129）
+
+OpenOCD / gdb 日志里的常见模式 → 含义 → 现场怎么办（`jtag-debugger/diagnose.ts` 的 `ERROR_SHEET`；`boardlab jtag errors` 打印同一张表，页面诊断也按它分类）：
+
+| 日志模式 | 含义 | 建议 |
+| --- | --- | --- |
+| `Can't find …cfg` / `invalid command name` / `syntax error` | 配置缺失或语法错 | 修正 `-f` 配置（放持久目录或 `openocdConfig`）后重开；不需要断电 |
+| `LIBUSB_ERROR_NO_DEVICE` / `Failed to send data to device` / `tap-disabled` | 探针掉线或复位中 | 重新插紧探针并给板子上电，等串口到目标阶段后重开；必要时断电重上电 |
+| `Unexpected read/write of s1` / `progbuf=failed` | 内存访问走了 program buffer | 改用物理地址 + sysbus（`physical`/`firmware` 场景默认）；卡住时断电重上电 |
+| `abstractcs=0x…` / `waiting for busy to go low` / `riscv_reg_get` / `E0E` | Debug Module 卡在 busy | 停止重试/halt/resume/大范围 dump；断电重上电；之后用 sysbus+virt2phys off |
+| `no more connections allowed` | gdb 端口被残留 gdb 占用 | `jtag reset` 或 `detach` 后再 `attach`；仍失败再断电重上电 |
+| `dmstatus=0x0` / `dtmcs.version changed` / `Could not read dtmcontrol` | DM/JTAG 状态异常（上电时序） | 先上电、等串口到目标阶段再启动 OpenOCD；必要时断电重上电 |
+| `Examination failed` / `not examined` / `Polling failed, trying to reexamine` | 目标没通过 examination | 上电后重开 OpenOCD；单核板用 `cores: "1x1"` 或 `--topology 1x1` |
+| `Timed out after Ns` / `DMI` / `sbbusy` | 访问超时（慢 DM 或外设页） | 停止这次操作；调大 `--timeout` 或让模块自动放宽一次；仍失败则断电重上电 |
+| `unsupported access size` | gdb 连接时读 0x0–0x62 半字的良性噪声 | 忽略（解析时已过滤） |
+| `Remote communication error` / `Target disconnected` / `Remote connection closed` | gdb 与目标断开 | 点「重开调试」/ `jtag reset` |
+
+`boardlab jtag errors [pattern]` 可按关键字过滤打印这张表。
+
 ## 锁与安全
 
 - attach/detach 只是记下物理接线，**不拿锁**。当你点 attach 的时候，探针在物理上已经接好了，这是个事实。

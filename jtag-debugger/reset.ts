@@ -27,6 +27,10 @@ export interface ResetDeps {
   stopLost: (state: LostState) => void
   /** Clear the stop and the reconnect budget, and wake any stream waiting on the stopped debugger. */
   resume: () => void
+  /** After the verified gdb connect: release the halt and verify the target is running (only when `wantRunning`). */
+  waitRunning?: (host: HostSetting) => Promise<{ ok: boolean, note: string, logTail?: string, state?: string, targets?: unknown }>
+  /** The caller asked for the target to be running after the reset (the wizard, `--running`, `jtag continue`'s attach). */
+  wantRunning?: boolean
   killSessions: (host: HostSetting) => Promise<void>
   /** Release the debugger's gdb/tmux/relay/OpenOCD chain before the fresh bring-up (same cleanup as detach). */
   cleanup: (host: HostSetting, timings: BringupTimings) => Promise<CleanupReport>
@@ -52,7 +56,7 @@ export async function startConnectedWith(
 }
 
 export function resetOf(deps: ResetDeps): Promise<unknown> {
-  const { host, timings, paused, restarts, shells, reconnects, invalidate, readSnapshot, stopLost, resume, killSessions, cleanup, startShell, bringup, record } = deps
+  const { host, timings, paused, restarts, shells, reconnects, invalidate, readSnapshot, stopLost, resume, killSessions, cleanup, startShell, bringup, record, wantRunning, waitRunning } = deps
   // Concurrent resets of one debugger share one run: the page's click, a CLI `jtag reset` and a second click all wait
   // for the same bring-up and get the same verified result.
   const known = restarts.get(host.id)
@@ -136,17 +140,24 @@ export function resetOf(deps: ResetDeps): Promise<unknown> {
       invalidate()
       const snap = await readSnapshot().catch(() => undefined)
       const targetsOk = snap ? snap.examined !== false : false
-      const ok = gdb && targetsOk
+      // A wizard / `--running` attach (feedback #132/#134): gdb attach leaves the target halted; release it and verify
+      // the harts really run before reporting success (otherwise serial and `boardlab boot` stall with a protocol error).
+      const running = gdb && targetsOk && wantRunning && waitRunning ? await waitRunning(host).catch((error: Error) => ({ ok: false, note: `继续运行失败：${error.message}`, logTail: undefined })) : undefined
+      const ok = gdb && targetsOk && (!running || running.ok)
       const note = !gdb
         ? started.note
         : !targetsOk
           ? `OpenOCD 已重开、gdb 已起来，但目标仍未识别：${snap?.lostReason ?? 'examination 未通过'}`
-          : ''
+          : running && !running.ok
+            ? running.note
+            : ''
       record(`${host.id} 重开（${openocd.restarted ? '含 OpenOCD' : '只 gdb'}）：${ok ? '已连上' : note}`, ok)
       if (ok) reconnects.delete(host.id)
       return {
         ok, openocd: openocd.restarted, gdb,
         note,
+        ...(running?.ok ? { running: true } : {}),
+        ...(running && !running.ok ? { runningError: running.note, logTail: running.logTail ?? openocd.logTail ?? '' } : {}),
         ...(snap ? { snapshot: snap } : {}),
       }
     } finally { paused.delete(host.id) }

@@ -9,20 +9,31 @@
 import type { HostSetting } from './settings.ts'
 import {
   EXAM_FAILURE, EXAM_SUCCESS, SESSION, TMUX_DIR, isUnavailable, logVerdict, parseTargets, quote,
-  shellHost, shellRun, shellWords, sshRun, stripAnsi, tcl, targetUsable, type Target,
+  shellHost, shellRun, sshRun, stripAnsi, tcl, targetUsable, type Target,
 } from './shell.ts'
-export { shellWords } from './shell.ts'
-import { diagnoseGdbOutput, diagnoseLog, POWER_CYCLE_ADVICE, type CommDiagnosis } from './diagnose.ts'
+import { diagnoseGdbOutput, diagnoseLog, isSlowDmi, logErrors, POWER_CYCLE_ADVICE, type CommDiagnosis } from './diagnose.ts'
 import {
   alivePids, establishedClients, gdbScanScript, listeningOn, onMachine, parseProcRows, portOf, scanOpenocdProcesses,
   signalPids, type KilledProcess,
 } from './procs.ts'
+import {
+  DEFAULT_COMMAND_TIMEOUT_SEC, DEFAULT_OPENOCD_LOG, RELAXED_COMMAND_TIMEOUT_SEC, configFilesOf, coresSets, effectiveSets,
+  openocdArgv as argvOf, openocdCommand as commandOf, openocdConfigPath, openocdLogPath, openocdSetsOf, shellWords,
+} from './profiles.ts'
 export { SESSION, shellCommand } from './shell.ts'
 export { diagnoseLog, diagnoseGdbOutput, POWER_CYCLE_ADVICE } from './diagnose.ts'
 export type { CommDiagnosis } from './diagnose.ts'
+export {
+  DEFAULT_OPENOCD_LOG, coresSets, configFilesOf, effectiveSets, openocdConfigPath, openocdLogPath, openocdSetsOf,
+  shellWords, replaceConfig,
+} from './profiles.ts'
+
+/** The host's OpenOCD command as argv, with `-c set VAR VALUE` and a configured command timeout before the first `-f`. */
+export const openocdArgv = (host: HostSetting): string[] => argvOf(host)
+/** The effective OpenOCD command line, shell-quoted (what is actually run and logged). */
+export const openocdCommand = (host: HostSetting): string => commandOf(host)
 
 /** Where OpenOCD's log goes when `openocdLog` is not configured: the remote user's state dir, not `/tmp`. */
-export const DEFAULT_OPENOCD_LOG = '~/.local/state/boardlab/openocd.log'
 
 export interface BringupTimings {
   /** Total time the target has to pass examination (across restarts of OpenOCD). */
@@ -38,6 +49,8 @@ export interface BringupTimings {
   /** How long a fresh gdb may take to reach `target remote` and show its prompt. */
   gdbTimeoutMs: number
   gdbPollMs: number
+  /** What a slow-DMI timeout widens `riscv set_command_timeout_sec` to before retrying once (default 30 s). */
+  relaxToSec?: number
 }
 
 export const DEFAULT_BRINGUP: BringupTimings = {
@@ -45,54 +58,10 @@ export const DEFAULT_BRINGUP: BringupTimings = {
   // stops at once and asks for a power cycle (feedback #126 §5). `restartAfterMs` / `attempts` stay for config
   // compatibility; they are not used to restart an OpenOCD that reported a communication failure.
   timeoutMs: 60_000, pollMs: 1000, restartAfterMs: 15_000, attempts: 1, stopTimeoutMs: 5000,
-  gdbTimeoutMs: 25_000, gdbPollMs: 400,
+  gdbTimeoutMs: 25_000, gdbPollMs: 400, relaxToSec: 30,
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
-
-/** `1x1` → `{ CLUSTERS: '{0}', CLUSTER0_COREIDS: '{0}' }`, `2x4` → two clusters of four cores; null if not `NxM`. */
-export function coresSets(cores: string): Record<string, string> | null {
-  const found = /^(\d+)x(\d+)$/.exec(cores.trim())
-  if (!found) return null
-  const clusters = Number(found[1])
-  const perCluster = Number(found[2])
-  if (!Number.isInteger(clusters) || !Number.isInteger(perCluster) || clusters < 1 || perCluster < 1 || clusters > 64 || perCluster > 64) return null
-  const ids = (count: number) => `{${Array.from({ length: count }, (_, index) => index).join(' ')}}`
-  const sets: Record<string, string> = { CLUSTERS: ids(clusters) }
-  for (let cluster = 0; cluster < clusters; cluster++) sets[`CLUSTER${cluster}_COREIDS`] = ids(perCluster)
-  return sets
-}
-
-/** The TCL variables a host sets before its OpenOCD config is sourced: `cores` first, then `openocdSets` over it. */
-export function openocdSetsOf(host: HostSetting): Record<string, string> {
-  const sets: Record<string, string> = {}
-  if (host.cores) Object.assign(sets, coresSets(host.cores) ?? {})
-  for (const [key, value] of Object.entries(host.openocdSets ?? {})) {
-    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) sets[key] = String(value)
-  }
-  return sets
-}
-
-/** Where an `openocdConfig` written by the module lives: a persistent path, never `/tmp`. */
-export const openocdConfigPath = (host: HostSetting) => host.openocdConfigPath || `~/.local/state/boardlab/jtag/${host.id}.cfg`
-
-/** The host's OpenOCD command as argv, with `-c {set VAR VALUE}` injected before the first `-f` config. */
-export function openocdArgv(host: HostSetting): string[] {
-  if (!host.openocd) return []
-  const words = shellWords(host.openocd)
-  if (!words.length) return []
-  const sets = openocdSetsOf(host)
-  const inserts = Object.entries(sets).flatMap(([key, value]) => ['-c', `set ${key} ${value}`])
-  if (inserts.length) {
-    let at = words.findIndex((word, index) => index > 0 && (word === '-f' || /^-f./.test(word)))
-    if (at < 0) at = 1
-    words.splice(at, 0, ...inserts)
-  }
-  // A config the module generates from the host settings (`openocdConfig`): written to a persistent path and passed
-  // with `-f` when the command itself names none, so no file has to be copied by hand.
-  if (host.openocdConfig && !configFilesOf(words.join(' ')).length) words.push('-f', openocdConfigPath(host))
-  return words
-}
 
 /** Write the host's `openocdConfig` to `openocdConfigPath` on the board host (atomic: temp then mv), persistent dir. */
 export async function writeOpenocdConfig(host: HostSetting): Promise<{ ok: boolean, path?: string, why?: string }> {
@@ -108,29 +77,7 @@ export async function writeOpenocdConfig(host: HostSetting): Promise<{ ok: boole
   return { ok: true, path }
 }
 
-/** The effective OpenOCD command line, shell-quoted (what is actually run and logged). */
-export function openocdCommand(host: HostSetting): string {
-  return openocdArgv(host).map(quote).join(' ')
-}
-
-/** Every config file an OpenOCD command line names with `-f` (or `-fFILE`). */
-export function configFilesOf(command: string): string[] {
-  const words = shellWords(command)
-  const files: string[] = []
-  for (let at = 0; at < words.length; at++) {
-    const word = words[at]!
-    // The value of another option (`-c "set CLUSTERS ..."`) is not a config file, even if it has a space in it.
-    if (word === '-c' || word === '-s') { at++; continue }
-    if (word === '-f' && words[at + 1]) { files.push(words[at + 1]!); at++ }
-    else if (word.startsWith('-f') && word.length > 2) files.push(word.slice(2))
-  }
-  return [...new Set(files)]
-}
-
 export const openocdConfigFiles = (host: HostSetting) => configFilesOf(host.openocd ?? '')
-
-/** Where the host's OpenOCD log lives: `openocdLog`, or the persistent default (never `/tmp`). */
-export const openocdLogPath = (host: HostSetting) => host.openocdLog || DEFAULT_OPENOCD_LOG
 
 /** A path as shell text, with a leading `~/` resolved against the remote user's home. */
 export function shellPath(path: string): string {
@@ -312,6 +259,8 @@ export interface BringupResult {
   advice?: string
   /** Machine kind from `diagnoseLog` (`dm-busy`, `probe`, `dm`, `examine`, `timeout`, `config`). */
   diagnosis?: string
+  /** A slow-DMI timeout widened `riscv set_command_timeout_sec` to this many seconds and retried once. */
+  relaxedTimeoutSec?: number
 }
 
 /**
@@ -324,7 +273,7 @@ export interface BringupResult {
  * advice: retrying examine/halt/resume only makes the Debug Module worse (feedback #126 §5). Only a slow start with no
  * error yet is waited out up to `timeoutMs`; configuration errors (`Can't find …cfg`) are reported as `配置缺失`.
  */
-export async function bringupOpenocd(host: HostSetting, timings: BringupTimings): Promise<BringupResult> {
+export async function bringupOpenocd(host: HostSetting, timings: BringupTimings, options: { relaxSlowDmi?: boolean } = {}): Promise<BringupResult> {
   if (!host.openocd) return { ok: true, restarted: false, note: '没有配置 OpenOCD 的启动命令（hosts[].openocd），只重开了 gdb' }
   const missing = await missingOpenocdConfigs(host).catch(() => [] as string[])
   if (missing.length) {
@@ -332,6 +281,16 @@ export async function bringupOpenocd(host: HostSetting, timings: BringupTimings)
     const reason = `配置缺失：${missing.join('、')}（hosts[].openocd 引用的 -f 配置不存在，建议放持久目录如 /opt/jtag/run/，或用 openocdConfig 由模块生成）`
     return { ok: false, restarted: false, stage: 'config', note: tail ? `${reason}；日志：${summarizeLog(tail)}` : reason, logTail: tail || undefined, diagnosis: 'config' }
   }
+  const relax = options.relaxSlowDmi !== false
+  const configured = host.commandTimeoutSec
+  const relaxTo = typeof timings.relaxToSec === 'number' && timings.relaxToSec > 0
+    ? timings.relaxToSec
+    : Math.max(RELAXED_COMMAND_TIMEOUT_SEC, (configured ?? DEFAULT_COMMAND_TIMEOUT_SEC) * 2)
+  // A slow DMI (deep sleep) start: wait out the first attempt, then widen `riscv set_command_timeout_sec` and retry once (#126/#129).
+  const widenMs = Math.max(1, Math.min(timings.timeoutMs, Math.min(timings.restartAfterMs || 15_000, 20_000)))
+  let widenedTo: number | undefined
+  let relaxCount = 0
+  let relaxed = false
   const ports = openocdPorts(host)
   const logFile = openocdLogPath(host)
   const pidFile = `${logFile}.pid`
@@ -350,23 +309,41 @@ export async function bringupOpenocd(host: HostSetting, timings: BringupTimings)
     await killLeftoverGdb(host)
     await sleep(Math.max(20, Math.min(timings.pollMs, 300)))
   }
-  for (let attempt = 1; attempt <= Math.max(1, timings.attempts); attempt++) {
+  let attempt = 0
+  const maxAttempts = Math.max(1, timings.attempts)
+  while (attempt < maxAttempts) {
+    attempt += 1
     if (Date.now() >= deadline) break
     const stop = await stopOpenocd(host, timings)
     if (!stop.ok) return { ok: false, restarted: false, stage: 'stop', note: stop.why ?? '老的 OpenOCD 停不掉', logTail: lastTail || undefined }
-    const started = await startOpenocd(host)
+    const hostNow: HostSetting = widenedTo !== undefined ? { ...host, commandTimeoutSec: widenedTo } : host
+    const widened = widenedTo !== undefined
+    const started = await startOpenocd(hostNow)
     if (!started.ok) {
       const config = started.why?.includes('写不了生成的') || started.why?.includes('配置')
-      return { ok: false, restarted: false, stage: config ? 'config' : 'start', note: `${started.why}（看 ${logFile}）`, logTail: await openocdLogTail(host) || undefined, diagnosis: config ? 'config' : undefined }
+      return { ok: false, restarted: false, stage: config ? 'config' : 'start', note: `${started.why}（看 ${logFile}）`, logTail: await openocdLogTail(hostNow) || undefined, diagnosis: config ? 'config' : undefined }
     }
     startedOnce = true
+    // Widen once: on a slow-DMI timeout, or when a start stays unexamined for `widenMs` without a fatal error.
+    const mayRelax = relax && relaxCount < 1 && !widened
+    const widen = (): boolean => {
+      if (!mayRelax) return false
+      relaxCount += 1
+      widenedTo = relaxTo
+      relaxed = true
+      return true
+    }
+    const attemptDeadline = Date.now() + widenMs
+    let again = false
     while (Date.now() < deadline) {
       await sleep(Math.max(1, Math.min(timings.pollMs, Math.max(1, deadline - Date.now()))))
-      const state = await processState(host, pidFile)
+      const state = await processState(hostNow, pidFile)
       if (state === 'dead') {
-        const tail = await openocdLogTail(host)
+        const tail = await openocdLogTail(hostNow)
         const diag = diagnoseLog(tail)
         const why = summarizeLog(tail) || '日志里没有原因'
+        // A slow-DMI timeout (deep sleep): widen `riscv set_command_timeout_sec` and retry once before giving up.
+        if (isSlowDmi(tail) && widen()) { again = true; break }
         // OpenOCD dying on a comm error is the same "stop, power-cycle" advice; a config error is not.
         return {
           ok: false, restarted: false, stage: diag.kind === 'config' ? 'config' : 'start',
@@ -375,19 +352,21 @@ export async function bringupOpenocd(host: HostSetting, timings: BringupTimings)
         }
       }
       let targets: Target[] | null = null
-      try { targets = parseTargets(await tcl(host, 'targets', 3500, 2000)) } catch { targets = null }
+      try { targets = parseTargets(await tcl(hostNow, 'targets', 3500, 2000)) } catch { targets = null }
       if (targets && targets.length && targets.some(target => targetUsable(target.state))) {
-        return { ok: true, restarted: true, note: '' }
+        return { ok: true, restarted: true, note: widened ? `慢 DMI：已把 riscv set_command_timeout_sec 放宽到 ${widenedTo} 秒并重试成功` : '', ...(widened ? { relaxedTimeoutSec: widenedTo } : {}) }
       }
-      const tail = await openocdLogTail(host)
+      const tail = await openocdLogTail(hostNow)
       if (tail) lastTail = tail
       // A fatal communication error in the log stops the bring-up at once: no examine retry, no halt/resume, no restart
-      // loop — ask the operator to power-cycle the board (feedback #126 §5).
+      // loop — ask the operator to power-cycle the board (feedback #126 §5). A slow-DMI timeout is the one exception:
+      // widen the command timeout once and try again (deep sleep, #126/#129).
       const diag = diagnoseLog(tail)
       if (diag.kind === 'config') {
         return { ok: false, restarted: false, stage: 'config', note: `配置错误：${summarizeLog(tail) || diag.reason}（看 ${logFile}）；${diag.advice}`, logTail: tail, diagnosis: 'config' }
       }
       if (diag.fatal) {
+        if (isSlowDmi(tail) && widen()) { again = true; break }
         return {
           ok: false, restarted: false, stage: 'examine',
           note: `OpenOCD 起来后 examination 未通过（JTAG 通信异常）：${summarizeLog(tail) || diag.reason || '未识别'}；${diag.advice ?? POWER_CYCLE_ADVICE}`,
@@ -399,28 +378,84 @@ export async function bringupOpenocd(host: HostSetting, timings: BringupTimings)
         // Several harts unavailable at once usually means the board only brings one core online: suggest 1x1.
         const unavailable = targets.filter(target => isUnavailable(target.state)).length
         if (unavailable >= 2 && targets.length >= 2) lastReason += '；若这块板只 online 一个核，hosts 项配 cores: "1x1"'
-      } else if (state !== 'alive' && !(await listeningAny(host, ports))) {
+      } else if (state !== 'alive' && !(await listeningAny(hostNow, ports))) {
         // No pid yet and nothing listening: OpenOCD is still starting; keep waiting (the deadline bounds it).
         continue
       }
+      // Nothing fatal and nothing examined yet: a slow DMI line, or a start that ran long without a worker, is a slow DMI.
+      if ((isSlowDmi(tail) || (Date.now() >= attemptDeadline && !(targets && targets.length))) && widen()) { again = true; break }
+    }
+    if (again) {
+      await stopOpenocd(hostNow, timings)
+      // The widened retry gets one attempt of its own even if `attempts` was 1 (the default).
+      if (attempt >= maxAttempts) attempt = maxAttempts - 1
+      continue
     }
     lastTail = await openocdLogTail(host) || lastTail
     if (lastTail) lastReason = summarizeLog(lastTail) || lastReason
-    // The old single-attempt default stops here. A test that sets attempts > 1 only retries when nothing fatal was
-    // logged (a slow start); a fatal error has already returned above.
-    if (attempt < Math.max(1, timings.attempts) && Date.now() < deadline) {
+    // A test that sets attempts > 1 retries a slow start; a fatal error has already returned above.
+    if (attempt < maxAttempts && Date.now() < deadline) {
       await stopOpenocd(host, timings)
     }
   }
   if (!startedOnce) return { ok: false, restarted: false, stage: 'examine', note: 'OpenOCD 没有启动（超时前没有时间重试）', logTail: lastTail || undefined }
   const diag = diagnoseLog(lastTail)
   const advice = diag.fatal && diag.advice ? diag.advice : undefined
+  const relaxedNote = relaxed && widenedTo !== undefined ? `（已把 riscv set_command_timeout_sec 放宽到 ${widenedTo} 秒重试一次仍未通过）` : ''
   return {
     ok: false, restarted: false, stage: 'examine',
-    note: `OpenOCD 已启动但 examination 未通过：${lastReason || '目标没有被识别'}（看 ${logFile}）${advice ? `；${advice}` : ''}`,
+    note: `OpenOCD 已启动但 examination 未通过：${lastReason || '目标没有被识别'}（看 ${logFile}）${relaxedNote}${advice ? `；${advice}` : ''}`,
     logTail: lastTail || undefined,
+    ...(relaxed && widenedTo !== undefined ? { relaxedTimeoutSec: widenedTo } : {}),
     ...(advice ? { needsPowerCycle: diag.kind !== 'config', advice, diagnosis: diag.kind } : {}),
   }
+}
+
+/**
+ * Whether every usable target reports `running`: the halt was released and the board can run (serial, fastboot).
+ * `debug` counts as not running (gdb may still hold the hart), `halted` is explicitly stopped.
+ */
+export function allRunning(targets: Target[]): boolean {
+  const usable = targets.filter(target => targetUsable(target.state))
+  return usable.length > 0 && usable.every(target => /^running$/i.test(target.state))
+}
+
+/** What TCL `targets` says about the harts as a whole: running (any running, none halted), halted, or unknown/none. */
+export function runStateOf(targets: Target[]): 'running' | 'halted' | 'unknown' | 'none' {
+  if (!targets.length) return 'none'
+  const usable = targets.filter(target => targetUsable(target.state))
+  if (!usable.length) return 'unknown'
+  if (usable.some(target => /^running$/i.test(target.state))) return 'running'
+  return 'halted'
+}
+
+/**
+ * Wait until the target is really running again (feedback #132/#134): poll TCL `targets` until every usable hart is
+ * `running`; a hart that stays `halted` (a breakpoint, or gdb holding it) or a TCL error that does not clear fails with
+ * the last state and OpenOCD's log tail so the caller can say why.
+ */
+export async function waitForRunning(host: HostSetting, timings: Pick<BringupTimings, 'gdbTimeoutMs' | 'gdbPollMs'>, options: { timeoutMs?: number } = {}): Promise<{ ok: boolean, targets: Target[], state: string, note: string, logTail?: string }> {
+  const deadline = Date.now() + Math.max(1, options.timeoutMs ?? timings.gdbTimeoutMs)
+  let targets: Target[] = []
+  let lastError = ''
+  while (Date.now() < deadline) {
+    try {
+      targets = parseTargets(await tcl(host, 'targets', 3500, 2000))
+      lastError = ''
+    } catch (error) {
+      lastError = (error as Error).message
+    }
+    if (allRunning(targets)) return { ok: true, targets, state: 'running', note: '' }
+    await sleep(Math.max(1, Math.min(timings.gdbPollMs, Math.max(1, deadline - Date.now()))))
+  }
+  const state = runStateOf(targets)
+  const unusable = targets.filter(target => isUnavailable(target.state))
+  const tail = await openocdLogTail(host)
+  const errors = logErrors(tail)
+  const why = errors.length
+    ? errors.slice(-3).join(' / ')
+    : lastError || (unusable.length ? `目标 ${unusable.map(target => `${target.name}=${target.state}`).join('、')}` : `目标仍是 ${state}（${targets.map(target => `${target.name}=${target.state}`).join('、') || '没有目标'}）`)
+  return { ok: false, targets, state, note: `目标没有进入 running：${why}`, logTail: tail || undefined }
 }
 
 /**
