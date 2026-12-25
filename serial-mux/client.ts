@@ -191,7 +191,7 @@ export function muxSession(stream: Duplex, name: string, options: { token?: stri
   const timeoutMs = options.timeoutMs ?? 5000
   return new Promise((resolve, reject) => {
     const decoder = new FrameDecoder()
-    const outputs = new Set<(data: Buffer) => void>()
+    const outputs = new Set<(data: Buffer, at?: number) => void>()
     const closes: Array<(reason: string) => void> = []
     let hello: ConsoleHello | null = null
     let settled = false, closed = false
@@ -217,17 +217,24 @@ export function muxSession(stream: Duplex, name: string, options: { token?: stri
         } else if (message.type === 'history' && hello && !settled) {
           settled = true
           clearTimeout(timer)
+          const lines = (message.lines as string[]) ?? []
+          // A daemon from serial-mux's read-time release (`ts` on output, `times` on history) hands each line the moment
+          // its read loop got it (epoch seconds); an older daemon sends neither and the host times each line itself.
+          const rawTimes = Array.isArray(message.times) ? message.times as unknown[] : []
+          const historyAt = lines.map((_, index) => typeof rawTimes[index] === 'number' ? Math.round((rawTimes[index] as number) * 1000) : null)
           resolve({
             hello,
-            history: (message.lines as string[]) ?? [],
+            history: lines,
+            ...(rawTimes.length ? { historyAt } : {}),
             send: data => { stream.write(encodeMessage({ type: 'input', data: Buffer.from(data).toString('base64') })) },
-            onOutput: listener => { outputs.add(listener); return () => outputs.delete(listener) },
+            onOutput: listener => { outputs.add(listener); return () => { outputs.delete(listener) } },
             onClose: listener => { closes.push(listener) },
             close: () => { stream.end(); stream.destroy() },
           })
         } else if (message.type === 'output') {
           const data = Buffer.from(String(message.data), 'base64')
-          outputs.forEach(fn => fn(data))
+          const at = typeof message.ts === 'number' ? Math.round(message.ts * 1000) : undefined
+          outputs.forEach(fn => fn(data, at))
         } else if (message.type === 'baud_ack' && hello && Number(message.baud) > 0) {
           // The daemon broadcasts a verified speed to every open session; an existing watch stays open and only its
           // reported speed follows, so a page that later reads the session's hello sees the real speed.

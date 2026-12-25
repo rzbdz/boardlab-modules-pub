@@ -38,12 +38,12 @@ describe('serial-mux protocol', () => {
           received.push(message)
           if (message.type === 'hello') {
             const ack = encodeMessage({ type: 'hello_ack', alias: 'com260', device: '/dev/ttyUSB1', baud: 115200, transport: 'serial', terminal_owner: false })
-            const history = encodeMessage({ type: 'history', lines: ['[2026-10-28 10:00:00] login:'] })
+            const history = encodeMessage({ type: 'history', lines: ['[2026-10-28 10:00:00] login:'], times: [1793160000.25] })
             // Split frames across writes to exercise the decoder.
             const both = Buffer.concat([ack, history])
             socket.write(both.subarray(0, 7)); socket.write(both.subarray(7))
           }
-          if (message.type === 'input') socket.write(encodeMessage({ type: 'output', data: Buffer.from('echo:' + Buffer.from(String(message.data), 'base64')).toString('base64') }))
+          if (message.type === 'input') socket.write(encodeMessage({ type: 'output', data: Buffer.from('echo:' + Buffer.from(String(message.data), 'base64')).toString('base64'), ts: 1793160001.5 }))
         }
       })
     })
@@ -52,9 +52,11 @@ describe('serial-mux protocol', () => {
     // The page is told how serial-mux stamps the time it read a line, so it can draw it without knowing this format.
     expect(session.hello).toEqual({ alias: 'com260', device: '/dev/ttyUSB1', baud: 115200, transport: 'serial', stamp: '^\\[\\d{4}-\\d\\d-\\d\\d (\\d\\d:\\d\\d:\\d\\d)\\] ?' })
     expect(session.history).toEqual(['[2026-10-28 10:00:00] login:'])
-    const output = new Promise<string>(resolve => session.onOutput(data => resolve(data.toString())))
+    // A daemon that reports when its read loop got each line and each output hands those times on, in milliseconds.
+    expect(session.historyAt).toEqual([1793160000250])
+    const output = new Promise<{ text: string, at?: number }>(resolve => session.onOutput((data, at) => resolve({ text: data.toString(), at })))
     session.send('ls\n')
-    expect(await output).toBe('echo:ls\n')
+    expect(await output).toEqual({ text: 'echo:ls\n', at: 1793160001500 })
     expect(received[0]).toEqual({ type: 'hello', interactive: false })
     session.close()
   })
