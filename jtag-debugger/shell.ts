@@ -329,32 +329,8 @@ const REGISTERS = ['pc', 'sp', 'ra', 'mcause', 'mstatus']
  * The relay command gdb's `target remote | …` runs for a given GDB port: the host's configured `relay` with `{port}`
  * substituted, or the default `ssh -W`. Also the exact command line a leftover relay process carries.
  */
-/** A shell command line split into words, honouring its quotes (a host's setting is shell text). */
-export function shellWords(command: string): string[] {
-  const words: string[] = []
-  let current = ''
-  let quoteChar: string | null = null
-  let started = false
-  for (let at = 0; at < command.length; at++) {
-    const char = command[at]!
-    if (quoteChar) {
-      if (char === quoteChar) { quoteChar = null; continue }
-      if (quoteChar === '"' && char === '\\' && at + 1 < command.length && /["\\$`]/.test(command[at + 1]!)) {
-        current += command[++at]!
-        continue
-      }
-      current += char
-      continue
-    }
-    if (char === "'" || char === '"') { quoteChar = char; started = true; continue }
-    if (/\s/.test(char)) { if (started) { words.push(current); current = ''; started = false } continue }
-    if (char === '\\' && at + 1 < command.length) { current += command[++at]!; started = true; continue }
-    current += char
-    started = true
-  }
-  if (started) words.push(current)
-  return words
-}
+export { shellWords } from './profiles.ts'
+import { shellWords } from './profiles.ts'
 export const shellWordsOf = shellWords
 
 export function relayCommand(host: HostSetting, port: string): string {
@@ -375,6 +351,7 @@ export function shellCommand(host: HostSetting): string {
   const monitors: string[] = []
   if (host.gdbVirt2Phys !== 'none') monitors.push(`monitor riscv virt2phys_mode ${host.gdbVirt2Phys ?? 'off'}`)
   if (host.gdbMemAccess !== 'none') monitors.push(`monitor riscv set_mem_access ${host.gdbMemAccess ?? 'sysbus'}`)
+  if (host.commandTimeoutSec !== undefined) monitors.push(`monitor riscv set_command_timeout_sec ${host.commandTimeoutSec}`)
   const init = monitors.map(item => ` -ex ${quote(item)}`).join('')
   return `${gdb} -q -nx -ex ${quote('set pagination off')} -ex ${quote('set confirm off')} -ex ${quote('set width 0')} ` +
     `-ex ${quote(`set architecture ${host.arch ?? 'riscv:rv64'}`)} -ex ${quote(remote)}${init}${select}`

@@ -1,29 +1,19 @@
 /**
  * The `jtag-debugger` module: a board host's JTAG debugger, attached to a board, used from the page as a real GDB shell.
- *
- * A **debugger** is one host's OpenOCD — a scarce resource, not a slot. Marking it attached to a board records a
- * physical fact (the probe is wired there) and needs no lock; anything that *acts* on the core (a gdb command, a key
- * typed into it, a restart of OpenOCD) needs the board's lock, checked here and not only promised in the docs.
- *
- * The shell is the console's shape, and nothing more: a `tmux` session on the host runs one `gdb`; boardd holds **one
- * ssh** to it (`tmux attach`), and the page reads that stream (SSE) and writes keys into it (POST). One process, one
- * connection, the same for a person and an agent, so nobody fights over OpenOCD's single GDB client. The tmux session
- * outlives the page, boardd and the ssh: gdb is where it was left until the debugger is detached.
- *
- * The entry is TypeScript run directly by boardd (Node 24 strips types), so copying the directory into a market and
- * naming it in `market.json` is the whole deployment.
+ * A debugger is one host's OpenOCD — a resource, not a slot: attach records a wiring fact and takes no lock; anything
+ * that acts on the core (a gdb command, a key, an OpenOCD restart) checks the board's lock. One tmux session on the
+ * host runs one gdb; boardd holds one ssh to it and the page shares that stream (SSE / POST). The entry is TypeScript
+ * run directly by boardd (Node 24 strips types); copying the directory into a market and naming it in `market.json` is
+ * the whole deployment.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { join } from 'node:path'
 import { BoardError, EventStream, isHuman, type Module } from 'boardlab'
+import { LEGACY, SESSION, SSH, TMUX_DIR, quote, readSnapshotOf, replyOf, sendKeys, shellCommand, shellHost, shellRun,
+  sshRun, stripAnsi, tcl, useControl, type Shell, type Snapshot } from './shell.ts'
 import {
-  LEGACY, SESSION, SSH, TMUX_DIR, quote, readSnapshotOf, replyOf, sendKeys, shellCommand, shellHost, shellRun,
-  sshRun, stripAnsi, useControl, type Shell, type Snapshot,
-} from './shell.ts'
-import {
-  bringupOpenocd, diagnoseGdbOutput, diagnoseLog, gdbLostInOutput, logVerdict, openocdLogPath, openocdLogTail,
-  type BringupTimings,
+  bringupOpenocd, diagnoseGdbOutput, diagnoseLog, gdbLostInOutput, logVerdict, waitForRunning, type BringupTimings,
 } from './openocd.ts'
 import { lostNotice, type LostState, type ReconnectPolicy } from './reconnect.ts'
 import { readHosts, readReconnect, readTimings, type HostSetting, type JtagSettings } from './settings.ts'
@@ -31,26 +21,13 @@ import { shellStreamOf } from './stream.ts'
 import { resetOf } from './reset.ts'
 import { cleanupDebugger, type CleanupReport } from './cleanup.ts'
 import { detachAuthorizer, detachOf, reapGoneBoards } from './detach.ts'
+import { applyOverride, describeSettings, targetStateOf } from './profiles.ts'
+import { ensureSchema, readOverride } from './store.ts'
+import * as opsModule from './ops.ts'
+import { extraEndpoints } from './api-extra.ts'
+import { logFile, logTail, watchLog } from './logview.ts'
 
-export { cleanupDebugger, cleanupReportLine } from './cleanup.ts'
-export { parseEstablished, parseListening } from './procs.ts'
-export type { CleanupReport } from './cleanup.ts'
-
-export { parseTargets, sendKeys, shellCommand, shellHost, shellRun, sshRun, tcl, useControl, DEFAULT_TIMEOUT } from './shell.ts'
-export type { Snapshot, SnapshotOptions } from './shell.ts'
-export {
-  DEFAULT_OPENOCD_LOG, DEFAULT_BRINGUP, bringupOpenocd, configFilesOf, coresSets, diagnoseGdbOutput, diagnoseLog,
-  gdbConnected, killLeftoverGdb, killTmuxServer, logVerdict, missingOpenocdConfigs, openocdArgv, openocdCommand,
-  openocdConfigFiles, openocdConfigPath, openocdLogPath, openocdLogTail, openocdPorts, openocdSetsOf, shellWords,
-  stopOpenocd, summarizeLog, waitForGdb, writeOpenocdConfig, POWER_CYCLE_ADVICE,
-} from './openocd.ts'
-export {
-  MAX_RECONNECT_DELAY_MS, RECONNECT, RECONNECT_STOPPED_ADVICE, lostNotice, nextReconnect, reconnectStopped,
-} from './reconnect.ts'
-export type { LostState, ReconnectPolicy } from './reconnect.ts'
-export type { BringupTimings } from './openocd.ts'
-export type { HostSetting, JtagReconnect, JtagSettings, JtagTimings } from './settings.ts'
-export { addressOk } from './settings.ts'
+export * from './public-api.ts'
 
 /** Where a debugger stands: being carried around, or strapped to a board. */
 export interface Attachment {
@@ -79,13 +56,18 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       const reconnectOf = (_host: HostSetting): ReconnectPolicy => reconnectBase
       // One ssh connection per machine, reused: the page polls every few seconds and each draw runs several commands.
       useControl(ctx.stateDir ? join(ctx.stateDir, 'jtag-ssh') : '')
-      const find = (id: string) => {
+      const rawFind = (id: string) => {
         const host = hosts.find(item => item.id === id)
         if (!host) throw new BoardError('not-found', `没有调试器 ${id}（有：${hosts.map(item => item.id).join('、') || '无'}）`)
         return host
       }
       lab.kernel.schema(`CREATE TABLE IF NOT EXISTS jtag_attachments (
         debugger TEXT PRIMARY KEY, board TEXT NOT NULL, holder TEXT NOT NULL, since TEXT NOT NULL)`)
+      const db = lab.kernel.db as never as import('./store.ts').DbLike
+      ensureSchema(db)
+      // `find` answers the effective host: the boardd.json entry with this debugger's stored override (scenario,
+      // topology, timeout, cfg, log) applied — what OpenOCD/gdb actually run and `jtag status` shows.
+      const find = (id: string) => applyOverride(rawFind(id), readOverride(db, id))
       // The last snapshot per debugger: the page asks every 4 s and the panel is opened often, while `targets` over
       // ssh is a round trip each time. A read answers from what it has at once — however old — and refreshes behind it,
       // so a draw never waits on the host; a forced read (attach, reset, the state watch) waits, because it is what a
@@ -250,32 +232,6 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
        * should not answer from a cache an examination failure has invalidated). The caller stops it when the session
        * ends (`stopLog`), and it stops itself once that session has gone, so it never polls for a dead screen.
        */
-      const watchLog = (host: HostSetting, onText: (text: string) => void) => {
-        let seen = -1
-        let stopped = false
-        let timer: NodeJS.Timeout | undefined
-        // The watcher is bound to the shell that started it: once that screen is replaced or stopped, it ends.
-        let isActive: () => boolean = () => true
-        const poll = async () => {
-          if (stopped || !isActive()) return
-          try {
-            if (seen < 0) {
-              seen = (await logTail(host, 0)).size
-            } else {
-              const next = await logTail(host, seen)
-              if (next.reset) { seen = next.size; if (next.text) onText(next.text) }
-              else { seen = next.size; if (next.text) onText(next.text) }
-            }
-          } catch { /* the next tick tries again */ }
-          if (!stopped && isActive()) timer = setTimeout(poll, 1500)
-        }
-        const handle = {
-          bind: (active: () => boolean) => { isActive = active },
-          stop: () => { stopped = true; if (timer) clearTimeout(timer) },
-        }
-        void poll()
-        return handle
-      }
       const sessionAlive = async (host: HostSetting) => {
         try { await shellRun(host, `tmux -L ${TMUX_DIR} has-session -t ${SESSION(host)} 2>/dev/null`); return true } catch { return false }
       }
@@ -491,22 +447,6 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
       }
       const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-      /**
-       * OpenOCD's own log, as lines for the page: read from the file OpenOCD's output is redirected to on the board host
-       * (the configured `openocdLog`, or the same default a restart uses). Read-only — nothing is typed into it, so no
-       * pty or tmux is involved. A page gets the tail it has not seen yet, then polls the file's growth; a restart of
-       * OpenOCD (a shorter file, or one starting over) replays it from the top.
-       */
-      const logFile = (host: HostSetting) => host.openocdLog || openocdLogPath(host)
-      const logTail = async (host: HostSetting, last: number) => {
-        const file = openocdLogPath(host).startsWith('~/') ? `"$HOME"/${quote(openocdLogPath(host).slice(2))}` : quote(openocdLogPath(host))
-        const size = Number((await sshRun(host, `stat -c %s ${file} 2>/dev/null || echo 0`, 8000).catch(() => '0')).trim()) || 0
-        // Started over (a restart truncates it): read from the beginning again, and say so rather than dropping the gap.
-        const from = size < last ? 0 : last
-        const text = size > from ? await sshRun(host, `tail -c +${from + 1} ${file} 2>/dev/null || true`, 15_000).catch(() => '') : ''
-        return { size, text, reset: from === 0 && last > 0 }
-      }
-
       const attach = async (debuggerId: string, boardRef: string, purpose: string, caller: { holder: string }) => {
         const host = find(debuggerId)
         // A slot (`slot:3`, `host/s3`, `lab/host/s3`) names a board as it does for lock, console and flash: resolved
@@ -547,6 +487,66 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
         pollMs: timings.pollMs,
       })
 
+      const ops: import('./ops.ts').OpsDeps = {
+        db, find, rawFind, timingsOf,
+        attachedBoard: id => attachmentOf(id)?.board ?? null,
+        acting: (host, caller, token) => acting(host, caller, token),
+        readSnapshotNow: host => readSnapshot(host),
+        command: (host, text, timeoutMs) => command(host, text, timeoutMs),
+        ensureSession: host => ensureSession(host),
+        gdbScreen: async host => stripAnsi(await shellRun(host, `tmux -L ${TMUX_DIR} capture-pane -p -t ${SESSION(host)} -S -200 2>/dev/null || true`, 8000).catch(() => '')).replace(/\r/g, '').trimEnd(),
+        gdbAlive: async host => sessionOpen(host.id) || await sessionAlive(host),
+        stoppedError: host => stoppedError(host),
+        record: (host, kind, line, ok) => { const attachment = attachmentOf(host.id); lab.kernel.record(attachment?.holder ?? 'jtag', attachment?.board ?? host.id, kind, line, ok, null) },
+        reset: async (host, options) => await resetOf({
+          host, board: attachmentOf(host.id)?.board ?? host.id, timings: timingsOf(host), paused, restarts, shells, reconnects,
+          invalidate: () => { generation.set(host.id, (generation.get(host.id) ?? 0) + 1); cache.delete(host.id) },
+          readSnapshot: async () => { const snap = await readSnapshot(host, { background: true }).catch(() => undefined); if (snap) cache.set(host.id, { at: Date.now(), snap }); return snap },
+          stopLost: state => stopLost(host, state), resume: () => resume(host), killSessions,
+          cleanup: (target, t) => cleanupDebugger(target, { mode: 'reset', stopTimeoutMs: t.stopTimeoutMs, pollMs: t.pollMs }),
+          startShell, bringup: bringupOpenocd,
+          wantRunning: options?.running === true,
+          waitRunning: async target => { await tcl(target, 'continue').catch(() => {}); return waitForRunning(target, timingsOf(target), { timeoutMs: Math.max(1000, timingsOf(target).gdbTimeoutMs) }) },
+          record: (line, ok) => { lab.kernel.record('jtag', attachmentOf(host.id)?.board ?? host.id, 'jtag-reset', line, ok, null) },
+        }) as Record<string, unknown>,
+      }
+      // The debugger as `/api/jtag/debuggers` / the CLI see it (gdb state, attachment), reused by status/settings routes.
+      const debuggerView = async (host: HostSetting, snap?: Snapshot) => {
+        const attachment = attachmentOf(host.id)
+        const running = attachment ? shells.get(host.id) : undefined
+        const usable = attachment ? await sessionAlive(host) : false
+        const stop = stopped.get(host.id)
+        const seen = snap ?? cache.get(host.id)?.snap
+        const lostReason = stop?.reason ?? (running?.lost && running.lostReason ? running.lostReason : seen?.examined === false ? seen.lostReason ?? '目标 Examination failed / 未识别' : undefined)
+        const advice = stop?.advice ?? (running?.lost && running.advice ? running.advice : seen?.examined === false && seen.advice ? seen.advice : undefined)
+        const diagnosis = seen?.examined === false ? seen.diagnosis : undefined
+        return {
+          id: host.id, title: host.title ?? host.id, ssh: host.ssh, shellOn: shellHost(host),
+          state: attachment ? 'attached' as const : 'idle' as const,
+          board: attachment?.board ?? null, holder: attachment?.holder ?? null, since: attachment?.since ?? null,
+          shell: usable,
+          gdb: !attachment ? 'idle' : stop || running?.lost || seen?.examined === false ? 'lost' : running && usable ? 'live' : 'starting',
+          settings: describeSettings(host, readOverride(db, host.id)),
+          targetState: seen ? targetStateOf(seen.targets) : 'none',
+          ...(lostReason ? { lostReason } : {}),
+          ...(advice ? { advice } : {}),
+          ...(diagnosis ? { diagnosis } : {}),
+        }
+      }
+      // After a settings/scenario switch on an attached debugger: restart OpenOCD + gdb (only when OpenOCD is
+      // configured) and run the probe verification; when idle, verify what the host answers now (if it answers).
+      const switchAndVerify = async (host: HostSetting, verifyAfter: boolean, options: { running?: boolean } = {}) => {
+        const attached = attachmentOf(host.id)
+        let reset: Record<string, unknown> | undefined
+        if (attached && host.openocd) {
+          cache.delete(host.id)
+          reset = await ops.reset(host, options)
+          if (reset.ok !== true) return { reset, verify: opsModule.failedVerify(`切换后重开失败：${String(reset.note ?? '未通过验证')}`, String(reset.logTail ?? '')) }
+        }
+        const verify = verifyAfter ? await opsModule.verifyProbe(ops, host) : undefined
+        return { ...(reset ? { reset } : {}), ...(verify ? { verify } : {}) }
+      }
+
       lab.api.add('jtag-debugger', [
         {
           method: 'GET', path: '/api/jtag/debuggers',
@@ -554,30 +554,11 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
           handle: async () => {
             const list = await snapshots(hosts)
             return {
-            debuggers: await Promise.all(hosts.map(async host => {
-              const attachment = attachmentOf(host.id)
-              const running = attachment ? shells.get(host.id) : undefined
-              const usable = attachment ? await sessionAlive(host) : false
-              const snap = list.find(item => item.host === host.id)
-              const stop = stopped.get(host.id)
-              // A target OpenOCD could not examine (board reset, examination failed): the debugger is lost even if
-              // its gdb screen is still up, and the reason OpenOCD said is handed along to the page.
-              const lostReason = stop?.reason ?? (running?.lost && running.lostReason ? running.lostReason : snap?.examined === false ? snap.lostReason ?? '目标 Examination failed / 未识别' : undefined)
-              const advice = stop?.advice ?? (running?.lost && running.advice ? running.advice : snap?.examined === false && snap.advice ? snap.advice : undefined)
-              const diagnosis = snap?.examined === false ? snap.diagnosis : undefined
-              return {
-                id: host.id, title: host.title ?? host.id, ssh: host.ssh, shellOn: shellHost(host),
-                state: attachment ? 'attached' : 'idle',
-                attached: attachment?.board ?? null, holder: attachment?.holder ?? null, since: attachment?.since ?? null,
-                shell: usable,
-                // `live` is a gdb screen that is really there: an attached debugger whose shell nobody opened yet is
-                // `starting`, not `live`, so the page does not offer `重开` for a session that is only not started.
-                // A debugger whose reconnects stopped (`stop`) is `lost` even when no screen is left to carry the mark.
-                gdb: !attachment ? 'idle' : stop || running?.lost || snap?.examined === false ? 'lost' : running && usable ? 'live' : 'starting',
-                ...(lostReason ? { lostReason } : {}),
-                ...(advice ? { advice } : {}),
-                ...(diagnosis ? { diagnosis } : {}),
-              }
+            // The list is the effective hosts (the stored override applied), so the page sees what OpenOCD/gdb run.
+            debuggers: await Promise.all(hosts.map(async raw => {
+              const host = find(raw.id)
+              const view = await debuggerView(host, list.find(item => item.host === host.id))
+              return { ...view, attached: view.board }
             })),
             snapshots: list,
             }
@@ -758,6 +739,14 @@ export function module(settings: JtagSettings = { hosts: [] }): Module {
             return { ok: true }
           },
         },
+        ...extraEndpoints({
+          ops, find, rawFind, attachmentOf, attachedTo, acting,
+          invalidate: host => { generation.set(host.id, (generation.get(host.id) ?? 0) + 1); cache.delete(host.id) },
+          switchAndVerify, debuggerView,
+          authorizeSwitch: (attachment, caller, token) => {
+            if (!isHuman(caller.holder)) lab.locks.authorize(attachment.board, { holder: caller.holder, token: typeof token === 'string' ? token : null })
+          },
+        }),
       ])
 
       // A restart must not forget the wiring; a debugger whose board is gone goes back to idle. Its gdb goes too: a

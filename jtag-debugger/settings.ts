@@ -7,6 +7,7 @@ import {
   DEFAULT_BRINGUP, configFilesOf, coresSets, openocdLogPath, type BringupTimings,
 } from './openocd.ts'
 import { RECONNECT, type ReconnectPolicy } from './reconnect.ts'
+import { VIRT2PHYS_MODES, parseTimeoutSec, type Virt2PhysMode } from './profiles.ts'
 
 /** `host:port`, with a bracketed IPv6 address allowed: what a TCL or GDB port has to look like. */
 export const addressOk = (value: string) => {
@@ -56,14 +57,21 @@ export interface HostSetting {
   arch?: string
   /**
    * `monitor riscv virt2phys_mode <value>` gdb runs right after `target remote`: `off` by default (peripheral register /
-   * BROM debugging: physical addresses, no virtual translation). `none` skips the monitor; `on` restores the other mode.
+   * BROM debugging: physical addresses, no virtual translation). `none` skips the monitor; `on` / `sw` / `hw` restore
+   * virtual translation (Linux kernel debugging; the K3 OpenOCD names the software/hardware walk `sw` / `hw`).
    */
-  gdbVirt2Phys?: 'off' | 'on' | 'none'
+  gdbVirt2Phys?: Virt2PhysMode
   /**
    * `monitor riscv set_mem_access <value>` gdb runs right after `target remote`: `sysbus` by default (DM system-bus
    * master, not the program buffer — writing MMIO via progbuf hangs the DM busy → gdb E0E). `none` skips it.
    */
   gdbMemAccess?: 'sysbus' | 'abstract' | 'progbuf' | 'none'
+  /**
+   * `riscv set_command_timeout_sec <value>` for slow DMI (deep sleep): default 5 s. The gdb session runs the matching
+   * `monitor` right after connecting; a configured value is also passed to OpenOCD's command line, and a slow-start
+   * DMI timeout automatically widens it (to at least 30 s) and retries once.
+   */
+  commandTimeoutSec?: number
   /**
    * How to start OpenOCD on the board host, e.g. `/opt/jtag/openocd -f /opt/jtag/run/k3.cfg`. Set, and `重开调试`
    * also restarts OpenOCD — a board that was reset leaves the running OpenOCD unexamined for good, and only a fresh
@@ -127,12 +135,16 @@ export function readHosts(settings: JtagSettings | undefined, config: Record<str
     const openocdConfig = item.openocdConfig ? String(item.openocdConfig) : undefined
     const openocdConfigPathValue = item.openocdConfigPath ? String(item.openocdConfigPath) : undefined
     const gdbVirt2Phys = item.gdbVirt2Phys ? String(item.gdbVirt2Phys) : undefined
-    if (gdbVirt2Phys && !['off', 'on', 'none'].includes(gdbVirt2Phys)) {
-      warn(`jtag-debugger：${id} 的 gdbVirt2Phys "${gdbVirt2Phys}" 不是 off/on/none，用默认 off`)
+    if (gdbVirt2Phys && !VIRT2PHYS_MODES.includes(gdbVirt2Phys as Virt2PhysMode)) {
+      warn(`jtag-debugger：${id} 的 gdbVirt2Phys "${gdbVirt2Phys}" 不是 ${VIRT2PHYS_MODES.join('/')}，用默认 off`)
     }
     const gdbMemAccess = item.gdbMemAccess ? String(item.gdbMemAccess) : undefined
     if (gdbMemAccess && !['sysbus', 'abstract', 'progbuf', 'none'].includes(gdbMemAccess)) {
       warn(`jtag-debugger：${id} 的 gdbMemAccess "${gdbMemAccess}" 不是 sysbus/abstract/progbuf/none，用默认 sysbus`)
+    }
+    const commandTimeoutSec = item.commandTimeoutSec !== undefined && item.commandTimeoutSec !== null ? parseTimeoutSec(item.commandTimeoutSec) : undefined
+    if (item.commandTimeoutSec !== undefined && item.commandTimeoutSec !== null && commandTimeoutSec === null) {
+      warn(`jtag-debugger：${id} 的 commandTimeoutSec "${String(item.commandTimeoutSec)}" 不是正数秒，忽略`)
     }
     const cores = item.cores ? String(item.cores).trim() : undefined
     if (cores && !coresSets(cores)) {
@@ -186,8 +198,9 @@ export function readHosts(settings: JtagSettings | undefined, config: Record<str
       openocdConfig,
       openocdConfigPath: openocdConfigPathValue,
       openocdLog,
-      ...(gdbVirt2Phys && ['off', 'on', 'none'].includes(gdbVirt2Phys) ? { gdbVirt2Phys: gdbVirt2Phys as HostSetting['gdbVirt2Phys'] } : {}),
+      ...(gdbVirt2Phys && VIRT2PHYS_MODES.includes(gdbVirt2Phys as Virt2PhysMode) ? { gdbVirt2Phys: gdbVirt2Phys as HostSetting['gdbVirt2Phys'] } : {}),
       ...(gdbMemAccess && ['sysbus', 'abstract', 'progbuf', 'none'].includes(gdbMemAccess) ? { gdbMemAccess: gdbMemAccess as HostSetting['gdbMemAccess'] } : {}),
+      ...(commandTimeoutSec !== null && commandTimeoutSec !== undefined ? { commandTimeoutSec } : {}),
       cores: cores && coresSets(cores) ? cores : undefined,
       ...(Object.keys(openocdSets).length ? { openocdSets } : {}),
       ...(item.timings && typeof item.timings === 'object' ? { timings: readTimings(undefined, { timings: item.timings }) } : {}),

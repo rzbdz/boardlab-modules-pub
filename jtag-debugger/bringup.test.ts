@@ -260,6 +260,54 @@ describe('verified OpenOCD bring-up', () => {
   })
 })
 
+describe('slow-DMI command timeout auto-relax (#128/#129)', () => {
+  it('widens riscv set_command_timeout_sec and retries once when the first start times out in DMI', async () => {
+    const fake = fakeHost(BRINGUP_SSH)
+    try {
+      // The first start dies with a slow-DMI timeout; the widened second start is examined.
+      writeFileSync(join(fake.state, 'log'), "Error: DMI operation didn't complete within 5s\n")
+      writeFileSync(join(fake.state, 'targets.default'), table('unknown'))
+      // The second start (after the retry) sees a halted target: the fake counts starts in `started`.
+      const ssh = join(fake.state, 'ssh')
+      const source = readFileSync(ssh, 'utf8')
+      const patched = source.replace(
+        '*"nohup setsid"*) [ -f "$S/start-exits" ] || touch "$S/running"; echo 4242 > "$S/started" ;;',
+        '*"nohup setsid"*) [ -f "$S/start-exits" ] || touch "$S/running"; echo 4242 > "$S/started"; n=$(cat "$S/starts" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$S/starts"; if [ "$n" = 1 ]; then printf "Error: DMI operation didn\x27t complete within 5s\n" > "$S/log"; rm -f "$S/running"; else printf "Info : Examination succeed\n" > "$S/log"; printf "    TargetName  Type  Endian TapName  State\n 0  k3.x100.0  riscv  little  k3.cpu  halted\n" > "$S/targets.default"; fi ;;',
+      )
+      writeFileSync(ssh, patched)
+      writeFileSync(join(fake.state, 'log'), "Error: DMI operation didn't complete within 5s\n")
+      const result = await bringupOpenocd({ ...HOST, commandTimeoutSec: 5 }, { ...FAST, attempts: 1, relaxToSec: 30 })
+      expect(result.ok).toBe(true)
+      expect(result.relaxedTimeoutSec).toBe(30)
+      expect(result.note).toContain('30 秒')
+      // The widened OpenOCD command line carries riscv set_command_timeout_sec 30.
+      expect(fake.calls()).toContain('riscv set_command_timeout_sec 30')
+      expect(fake.calls()).toContain('riscv set_command_timeout_sec 5')
+      expect(fake.calls().match(/nohup setsid/g)?.length).toBe(2)
+    } finally { fake.restore() }
+  })
+
+  it('does not retry a DM-busy timeout: it still asks for a power cycle at once', async () => {
+    const fake = fakeHost(BRINGUP_SSH)
+    try {
+      writeFileSync(join(fake.state, 'targets.default'), table('unknown'))
+      writeFileSync(join(fake.state, 'log'), 'Error: abstractcs=0x2001002 busy\nError: Timed out after 5s waiting for busy to go low\n')
+      const result = await bringupOpenocd(HOST, { ...FAST, attempts: 3 })
+      expect(result.ok).toBe(false)
+      expect(result.needsPowerCycle).toBe(true)
+      expect(result.relaxedTimeoutSec).toBeUndefined()
+      expect(fake.calls().match(/nohup setsid/g)?.length).toBe(1)
+    } finally { fake.restore() }
+  })
+
+  it('readTimings reads relaxToSec, and configure --timeout reaches both gdb and OpenOCD', () => {
+    expect(readTimings(undefined, {})).toMatchObject({ relaxToSec: 30 })
+    expect(readTimings({ hosts: [], timings: { relaxToSec: 45 } }, {})).toMatchObject({ relaxToSec: 45 })
+    expect(shellCommand({ ...HOST, commandTimeoutSec: 12 })).toContain('monitor riscv set_command_timeout_sec 12')
+    expect(openocdArgv({ ...HOST, commandTimeoutSec: 12 })).toContain('riscv set_command_timeout_sec 12')
+  })
+})
+
 describe('gdb connection verification', () => {
   it('is connected only with Remote debugging using followed by a (gdb) prompt and no disconnect', () => {
     expect(gdbConnected('Remote debugging using 127.0.0.1:3340\n0x0 in ?? ()\n(gdb) ')).toBe(true)
