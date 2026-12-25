@@ -85,6 +85,28 @@ describe('serial-mux protocol', () => {
     await closed
     expect(reasons).toEqual(['serial-mux com260 丢了串口：device unplugged', 'serial-mux com260 关闭了连接'])
   })
+
+  it('refuses to open a daemon whose serial line is waiting for its USB port, and names it a lost line', async () => {
+    // A daemon waiting for an unplugged USB-UART (serial_state waiting) keeps its socket: a watcher reconnecting at
+    // once must not be handed a live session that can print nothing. It fails with the words the page shows.
+    const home = join(dir, 'mux')
+    mkdirSync(join(home, 'sock'), { recursive: true })
+    let reply: Record<string, unknown> = { type: 'hello_ack', alias: 'com260', device: null, baud: 115200, transport: 'serial', serial_state: 'waiting', usb_port: 'p1', capabilities: ['serial-state'] }
+    server = createServer(socket => {
+      const decoder = new FrameDecoder()
+      socket.on('data', chunk => {
+        for (const message of decoder.push(chunk)) {
+          if (message.type === 'hello') socket.write(Buffer.concat([encodeMessage(reply), encodeMessage({ type: 'history', lines: [] })]))
+        }
+      })
+    })
+    await new Promise<void>(resolve => server.listen(join(home, 'sock', 'com260.sock'), resolve))
+    await expect(new SerialMux(home).open('com260')).rejects.toThrow(/serial-mux com260 的串口在等 USB 设备回来（p1）/)
+    // An older daemon without serial-state whose device is null is not assumed waiting (it may be an SSH-only daemon).
+    reply = { type: 'hello_ack', alias: 'com260', device: null, baud: 115200, transport: 'serial' }
+    const old = await new SerialMux(home).open('com260')
+    old.close()
+  })
 })
 
 describe('serial-mux input gate', () => {
