@@ -109,6 +109,11 @@
       "paths": ["targets/boardlab-mainline/*/*.mjs"],
       "may": ["module-shared", "core"],
       "$comment": "Mainline process adapters use generic contracts and shared module logic."
+    },
+    "module-compat-target": {
+      "paths": ["targets/better-boardlab/*/*.ts"],
+      "may": ["module"],
+      "$comment": "Release-compatible target entries re-export the established market module."
     }
   },
   "maxLines": 800,
