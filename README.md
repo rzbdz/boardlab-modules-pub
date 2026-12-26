@@ -25,6 +25,14 @@ boardlab market show pub
 Then name the modules you want in boardd's `boardd.json` under `modules` and restart boardd. A module that is not
 enabled is simply not present; nothing else changes.
 
+This branch also carries target-specific packages for BoardLab mainline. The no-argument build and check commands
+continue to validate the better-boardlab release market; use these commands to validate mainline packages:
+
+```sh
+node build.mjs --target boardlab-mainline
+node scripts/check.mjs --target boardlab-mainline
+```
+
 ## What is in the market
 
 | Module | What it brings | Tags |
