@@ -1,16 +1,15 @@
-export function normalizeBoard(item, detail = {}) {
-  const dut = detail?.result ?? detail
+export function normalizeBoard(item, detail = null) {
+  const dut = detail?.result ?? detail ?? item
   const id = String(item?.id ?? dut?.id ?? '')
   if (!id) return null
   const consoleAlias = item.console ?? dut?.console?.alias ?? null
-  const fastboot = dut?.fastboot ?? {}
   const stage = String(dut?.stage ?? item?.stage ?? '').toLowerCase()
   const mode = stage.includes('fastboot') ? 'fastboot' : stage && !['unknown', 'offline'].includes(stage) ? 'normal' : 'unknown'
   const leaseInfo = dut?.lease && typeof dut.lease === 'object' ? dut.lease : null
   const lease = leaseInfo ? {
-    id: String(leaseInfo.id ?? leaseInfo.token ?? ''), board: id,
+    id: String(leaseInfo.id ?? `${id}:${leaseInfo.holder ?? ''}:${leaseInfo.acquired ?? leaseInfo.started_at ?? ''}`), board: id,
     holder: String(leaseInfo.holder ?? ''), purpose: String(leaseInfo.purpose ?? 'boardctrl'),
-    startedAt: typeof leaseInfo.started_at === 'string' ? leaseInfo.started_at : new Date(0).toISOString(),
+    startedAt: typeof leaseInfo.acquired === 'string' ? leaseInfo.acquired : typeof leaseInfo.started_at === 'string' ? leaseInfo.started_at : new Date(0).toISOString(),
     status: 'held', endedAt: null, endReason: null,
   } : null
   return {
@@ -24,10 +23,10 @@ export function normalizeBoard(item, detail = {}) {
     source: 'remote',
     mode,
     chips: consoleAlias ? [{
-      board: id, die: 'die0', serialPath: `USBTest-Master:${consoleAlias}`, baud: 115200,
+      board: id, die: 'die0', serialPath: `${item.host ?? dut?.host ?? 'boardctrl'}:${consoleAlias}`, baud: 115200,
       alias: consoleAlias, downloadUsbPath: typeof item.usb === 'string' && item.usb ? item.usb : null,
       usbId: null, lastSeenAt: null,
-      online: typeof dut?.slot_online === 'boolean' ? dut.slot_online : false, gateError: null,
+      online: typeof dut?.slot_online === 'boolean' ? dut.slot_online : typeof item?.slot_online === 'boolean' ? item.slot_online : false, gateError: null,
     }] : [],
     lease,
     waiters: [],
@@ -36,8 +35,8 @@ export function normalizeBoard(item, detail = {}) {
     remote: {
       moduleId: 'boardctrl', peerId: String(item.host ?? 'boardctrl'), peerLabel: String(item.host ?? 'boardctrl'),
       remoteBoard: id, remoteSlot: Number.isInteger(dut?.slot) ? dut.slot : null, connected: true,
-      canReset: Boolean(item.control && item.control !== 'human'), canFastboot: Boolean(item.control && item.control !== 'human' && item.usb),
-      permissions: { consoleRead: Boolean(consoleAlias), control: Boolean(item.control && item.control !== 'human'), ramBoot: false, flash: false, steal: false },
+      canReset: Boolean(item.control), canFastboot: Boolean(item.control && item.usb),
+      permissions: { consoleRead: Boolean(consoleAlias), control: Boolean(item.control), ramBoot: false, flash: false, steal: false },
     },
   }
 }

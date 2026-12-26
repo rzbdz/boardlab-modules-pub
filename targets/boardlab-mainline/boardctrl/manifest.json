@@ -7,5 +7,5 @@
   "entry": "node index.mjs",
   "contracts": [],
   "capabilities": ["external-boards", "console-backend"],
-  "ui": { "title": "Boardctrl", "description": "Boardctrl host connection", "editMode": true, "fields": [{ "key": "url", "label": "Boardctrl URL", "type": "text", "required": true }] }
+  "ui": { "title": "Boardctrl", "description": "Boardctrl 主机连接", "editMode": true, "fields": [{ "key": "url", "label": "Boardctrl URL", "type": "text", "required": true }, { "key": "token", "label": "访问令牌", "type": "password", "required": false }, { "key": "sshKey", "label": "SSH 私钥路径", "type": "text", "required": false }] }
 }
