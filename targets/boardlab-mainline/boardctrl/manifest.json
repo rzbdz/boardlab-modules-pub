@@ -1,0 +1,11 @@
+{
+  "id": "boardctrl",
+  "name": "Boardctrl external boards",
+  "category": "boards",
+  "version": "0.1.0",
+  "description": "Expose a boardctrld host through generic external-board and console contracts.",
+  "entry": "node index.mjs",
+  "contracts": [],
+  "capabilities": ["external-boards", "console-backend"],
+  "ui": { "title": "Boardctrl", "description": "Boardctrl host connection", "editMode": true, "fields": [{ "key": "url", "label": "Boardctrl URL", "type": "text", "required": true }] }
+}
