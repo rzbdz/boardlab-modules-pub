@@ -88,7 +88,8 @@
         "*/*/*.ts"
       ],
       "may": [
-        "core"
+        "core",
+        "module-shared"
       ],
       "typeOnly": [
         "core"

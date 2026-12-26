@@ -10,9 +10,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { SerialConfig, SerialConfigResult } from 'boardlab'
 import type { ConsoleHello, ConsoleSession } from 'boardlab-core/core/console.ts'
+import { encodeMessage, FrameDecoder } from '../shared/serial-mux/protocol.mjs'
 
-/** The protocol's own limit (serial-mux allows 16 MB): a console that printed a lot has a large history frame. */
-const MAX_MSG_SIZE = 16 * 1024 * 1024
 const DEFAULT_BAUD = 115200
 /** Speeds a person most often needs for firmware consoles; a daemon that cannot use one reports it on verification. */
 export const BAUD_PRESETS = [115200, 921600, 1500000, 3000000]
@@ -29,37 +28,7 @@ export interface MuxBaudOptions {
   closeMs?: number
 }
 
-export function encodeMessage(message: unknown): Buffer {
-  const body = Buffer.from(JSON.stringify(message), 'utf8')
-  const header = Buffer.alloc(4)
-  header.writeUInt32BE(body.length)
-  return Buffer.concat([header, body])
-}
-
-/** Incremental decoder for the 4-byte big-endian framing. */
-export class FrameDecoder {
-  private buffer: Buffer = Buffer.alloc(0)
-  /** Chunks of a frame still arriving, joined once it is whole (a large history comes in many pieces). */
-  private pending: Buffer[] = []
-  private pendingBytes = 0
-  push(chunk: Buffer): Array<Record<string, unknown>> {
-    if (this.buffer.length >= 4) {
-      const need = 4 + this.buffer.readUInt32BE(0)
-      if (this.buffer.length + this.pendingBytes + chunk.length < need) { this.pending.push(chunk); this.pendingBytes += chunk.length; return [] }
-    }
-    this.buffer = this.pending.length || this.buffer.length ? Buffer.concat([this.buffer, ...this.pending, chunk]) : chunk
-    this.pending = []; this.pendingBytes = 0
-    const messages: Array<Record<string, unknown>> = []
-    while (this.buffer.length >= 4) {
-      const length = this.buffer.readUInt32BE(0)
-      if (length > MAX_MSG_SIZE) throw new Error(`serial-mux 消息过大：${length}`)
-      if (this.buffer.length < 4 + length) break
-      messages.push(JSON.parse(this.buffer.subarray(4, 4 + length).toString('utf8')))
-      this.buffer = this.buffer.subarray(4 + length)
-    }
-    return messages
-  }
-}
+export { encodeMessage, FrameDecoder }
 
 export class SerialMux {
   readonly home: string
