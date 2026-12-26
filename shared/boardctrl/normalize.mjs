@@ -1,20 +1,48 @@
-export function normalizeBoard(raw) {
-  const dut = raw?.dut ?? raw
-  const id = String(dut?.id ?? dut?.name ?? dut?.dut ?? '')
+export function normalizeBoard(item, detail = {}) {
+  const dut = detail?.result ?? detail
+  const id = String(item?.id ?? dut?.id ?? '')
   if (!id) return null
-  const status = String(dut?.status ?? dut?.state ?? 'offline').toLowerCase()
+  const consoleAlias = item.console ?? dut?.console?.alias ?? null
+  const fastboot = dut?.fastboot ?? {}
+  const stage = String(dut?.stage ?? item?.stage ?? '').toLowerCase()
+  const mode = stage.includes('fastboot') ? 'fastboot' : stage && !['unknown', 'offline'].includes(stage) ? 'normal' : 'unknown'
+  const leaseInfo = dut?.lease && typeof dut.lease === 'object' ? dut.lease : null
+  const lease = leaseInfo ? {
+    id: String(leaseInfo.id ?? leaseInfo.token ?? ''), board: id,
+    holder: String(leaseInfo.holder ?? ''), purpose: String(leaseInfo.purpose ?? 'boardctrl'),
+    startedAt: typeof leaseInfo.started_at === 'string' ? leaseInfo.started_at : new Date(0).toISOString(),
+    status: 'held', endedAt: null, endReason: null,
+  } : null
   return {
     name: id,
-    title: String(dut?.title ?? dut?.description ?? id),
-    soc: typeof dut?.soc === 'string' ? dut.soc : undefined,
-    serial: typeof dut?.console?.alias === 'string' ? dut.console.alias : undefined,
-    downloadUsbPath: typeof dut?.fastboot?.usb === 'string' ? dut.fastboot.usb : undefined,
-    online: !['offline', 'missing', 'absent'].includes(status),
+    slot: null,
+    serial: typeof dut?.identity?.serial === 'string' ? dut.identity.serial : null,
+    product: typeof item.board === 'string' && item.board !== 'unknown' ? item.board : null,
+    baseMac: null,
+    soc: typeof item.soc === 'string' ? item.soc : null,
+    notes: typeof item.description === 'string' ? item.description : null,
     source: 'remote',
+    mode,
+    chips: consoleAlias ? [{
+      board: id, die: 'die0', serialPath: `USBTest-Master:${consoleAlias}`, baud: 115200,
+      alias: consoleAlias, downloadUsbPath: typeof item.usb === 'string' && item.usb ? item.usb : null,
+      usbId: null, lastSeenAt: null,
+      online: typeof dut?.slot_online === 'boolean' ? dut.slot_online : false, gateError: null,
+    }] : [],
+    lease,
+    waiters: [],
+    lastSeenAt: null,
+    lab: null,
+    remote: {
+      moduleId: 'boardctrl', peerId: String(item.host ?? 'boardctrl'), peerLabel: String(item.host ?? 'boardctrl'),
+      remoteBoard: id, remoteSlot: Number.isInteger(dut?.slot) ? dut.slot : null, connected: true,
+      canReset: Boolean(item.control && item.control !== 'human'), canFastboot: Boolean(item.control && item.control !== 'human' && item.usb),
+      permissions: { consoleRead: Boolean(consoleAlias), control: Boolean(item.control && item.control !== 'human'), ramBoot: false, flash: false, steal: false },
+    },
   }
 }
 
-export function normalizeList(value) {
-  const list = Array.isArray(value) ? value : value?.result ?? value?.boards ?? value?.duts ?? []
-  return list.map(normalizeBoard).filter(Boolean)
+export function normalizeList(envelope, details = new Map()) {
+  const list = Array.isArray(envelope?.result) ? envelope.result : Array.isArray(envelope) ? envelope : []
+  return list.map(item => normalizeBoard(item, details.get(item.id))).filter(Boolean)
 }

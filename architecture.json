@@ -25,12 +25,16 @@
         "*/test.ts",
         "*/ui.test.ts",
         "*/*.test.ts",
-        "*/*/*.test.ts"
+        "*/*/*.test.ts",
+        "shared/**/*.test.mjs",
+        "targets/*/*/*.test.mjs"
       ],
       "may": [
         "module",
         "module-ui",
         "module-cli",
+        "module-shared",
+        "module-target",
         "core"
       ],
       "packages": [
@@ -94,6 +98,16 @@
         "yaml"
       ],
       "$comment": "a module's entry and its server side: what it registers on the core, through the SDK a release carries"
+    },
+    "module-shared": {
+      "paths": ["shared/**/*.mjs"],
+      "may": ["core"],
+      "$comment": "Target-neutral module logic with no market or host configuration."
+    },
+    "module-target": {
+      "paths": ["targets/boardlab-mainline/*/*.mjs"],
+      "may": ["module-shared", "core"],
+      "$comment": "Mainline process adapters use generic contracts and shared module logic."
     }
   },
   "maxLines": 800,

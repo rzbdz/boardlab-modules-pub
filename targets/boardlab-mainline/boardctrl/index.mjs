@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { normalizeList } from '../../../shared/boardctrl/normalize.mjs'
 
 const upstream = new URL(process.env.BOARDCTRL_URL ?? 'http://127.0.0.1:8765')
-const token = process.env.BOARDCTRL_TOKEN
+const token = process.env.BOARDCTRL_TOKEN ?? ''
 const socketPath = process.env.BOARDLAB_MODULE_SOCKET ?? join(process.env.BOARDS_MODULE_DATA_DIR ?? '/tmp', 'boardctrl.sock')
 const pathFor = path => path.startsWith('/api/v1/') ? path : `/api/v1${path}`
 const json = (res, status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
