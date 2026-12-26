@@ -14,7 +14,7 @@
  * boardd's own `sdk.browser.js`, so a market brings no copy of boardlab with it. Only that one name is external:
  * anything else a `ui` file imports is bundled in, or the build fails and says which import it could not resolve.
  */
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { build } from 'esbuild'
 
@@ -33,9 +33,14 @@ if (target === 'boardlab-mainline') {
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
     if (manifest.id !== module.name || typeof manifest.entry !== 'string' || !Array.isArray(manifest.capabilities)) throw new Error(`${module.name}: invalid mainline manifest`)
     const entry = manifest.entry.split(/\s+/).at(-1)
-    if (!existsSync(join(root, module.name, entry))) throw new Error(`${module.name}: missing entry ${entry}`)
-    if (entry.endsWith('.mjs')) await build({ entryPoints: [join(root, module.name, entry)], bundle: false, write: false, platform: 'node', format: 'esm', target: 'node24' })
-    console.log(`checked ${module.name}`)
+    const source = join(root, module.name, entry)
+    if (!existsSync(source)) throw new Error(`${module.name}: missing entry ${entry}`)
+    if (!entry.endsWith('.mjs')) throw new Error(`${module.name}: mainline entry must be an .mjs file`)
+    const output = join(here, '.build', target, module.name)
+    mkdirSync(output, { recursive: true })
+    await build({ entryPoints: [source], outfile: join(output, 'index.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node24' })
+    writeFileSync(join(output, 'manifest.json'), `${JSON.stringify({ ...manifest, entry: 'node index.mjs' }, null, 2)}\n`)
+    console.log(`built ${module.name}: ${join('.build', target, module.name)}`)
   }
   process.exit(0)
 }

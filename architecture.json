@@ -8,7 +8,8 @@
     "scripts",
     "build.mjs",
     "vitest.config.ts",
-    "examples"
+    "examples",
+    ".build"
   ],
   "aliases": {
     "boardlab-core/": "core/src/",

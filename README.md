@@ -33,6 +33,9 @@ node build.mjs --target boardlab-mainline
 node scripts/check.mjs --target boardlab-mainline
 ```
 
+The mainline build writes self-contained module packages with `manifest.json` and a bundled `index.mjs` under
+`.build/boardlab-mainline/<module>/`; these directories are suitable package roots for local registry generation.
+
 ## What is in the market
 
 | Module | What it brings | Tags |

@@ -29,6 +29,7 @@ execFileSync(process.execPath, [checker, root], { stdio: 'inherit' })
 
 if (target === 'boardlab-mainline') {
   const targetRoot = join(root, 'targets', target)
+  const packageRoot = join(root, '.build', target)
   const modules = readdirSync(targetRoot).filter(name => statSync(join(targetRoot, name), { throwIfNoEntry: false })?.isDirectory())
   const problems = []
   for (const name of modules) {
@@ -39,6 +40,9 @@ if (target === 'boardlab-mainline') {
       if (!entry || !existsSync(join(targetRoot, name, entry))) problems.push(`${name}: entry is missing`)
       if (!Array.isArray(manifest.capabilities)) problems.push(`${name}: capabilities must be an array`)
       if (new Set(manifest.capabilities ?? []).size !== (manifest.capabilities ?? []).length) problems.push(`${name}: duplicate capabilities`)
+      const packagedManifest = JSON.parse(readFileSync(join(packageRoot, name, 'manifest.json'), 'utf8'))
+      if (packagedManifest.id !== name || packagedManifest.entry !== 'node index.mjs') problems.push(`${name}: package manifest is invalid`)
+      if (!existsSync(join(packageRoot, name, 'index.mjs'))) problems.push(`${name}: bundled package entry is missing`)
     } catch (error) { problems.push(`${name}: ${error.message}`) }
   }
   if (problems.length) { for (const problem of problems) console.error(`!! ${problem}`); process.exit(1) }
