@@ -1,0 +1,23 @@
+{
+  "id": "alerts",
+  "name": "Alerts",
+  "category": "notifications",
+  "version": "0.1.0",
+  "description": "Store module alerts, emit generic notifications, and optionally post to a webhook.",
+  "entry": "node index.mjs",
+  "contracts": ["module.state@1", "module.events@1"],
+  "capabilities": [],
+  "mcp": {
+    "tools": [
+      { "name": "list", "description": "List recent alerts", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "minimum": 1 } }, "additionalProperties": false }, "readOnlyHint": true },
+      { "name": "raise", "description": "Raise a generic alert", "inputSchema": { "type": "object", "properties": { "topic": { "type": "string", "enum": ["failed", "attention", "aging", "free", "granted", "stolen"] }, "title": { "type": "string", "minLength": 1 }, "body": { "type": "string" }, "board": { "type": "string" }, "tags": { "type": "array", "items": { "type": "string" } } }, "required": ["topic", "title"], "additionalProperties": false }, "destructiveHint": false }
+    ]
+  },
+  "ui": {
+    "title": "Alerts",
+    "description": "Recent generic alerts and optional webhook delivery.",
+    "editMode": true,
+    "fields": [{ "key": "webhookUrl", "label": "Webhook URL", "type": "password", "optional": true }],
+    "actions": [{ "id": "list", "label": "List recent alerts" }, { "id": "raise", "label": "Raise an alert" }]
+  }
+}
