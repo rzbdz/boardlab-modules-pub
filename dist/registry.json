@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "name": "BoardLab mainline modules",
+  "modules": [
+    {
+      "id": "alerts",
+      "name": "Alerts",
+      "category": "notifications",
+      "description": "Store module alerts, emit generic notifications, and optionally post to a webhook.",
+      "contracts": [
+        "module.state@1",
+        "module.events@1"
+      ],
+      "versions": [
+        {
+          "version": "0.1.0",
+          "downloadUrl": "https://raw.githubusercontent.com/rzbdz/boardlab-modules-pub/market-mainline-registry/dist/alerts-0.1.0.tgz",
+          "sha256": "9c90b0e0da4c618b22662eb9d5e3d7186286c5483063778dff797d014c924761"
+        }
+      ]
+    },
+    {
+      "id": "boardctrl",
+      "name": "Boardctrl external boards",
+      "category": "boards",
+      "description": "Expose a boardctrld host through generic external-board and console contracts.",
+      "contracts": [],
+      "versions": [
+        {
+          "version": "0.1.0",
+          "downloadUrl": "https://raw.githubusercontent.com/rzbdz/boardlab-modules-pub/market-mainline-registry/dist/boardctrl-0.1.0.tgz",
+          "sha256": "d950796fb82164584494645badc4f695fd4e1a2e3b201d3ca46e9f2f40b057d5"
+        }
+      ]
+    },
+    {
+      "id": "console-watch",
+      "name": "Console watch",
+      "category": "monitoring",
+      "description": "Poll read-only console history for configured patterns and raise generic alerts.",
+      "contracts": [
+        "module.state@1",
+        "module.events@1"
+      ],
+      "versions": [
+        {
+          "version": "0.1.0",
+          "downloadUrl": "https://raw.githubusercontent.com/rzbdz/boardlab-modules-pub/market-mainline-registry/dist/console-watch-0.1.0.tgz",
+          "sha256": "cdb9fa9cc058d01fc6ad9fc23f6ff18e7094586ee41268e3415ddb005c6ffcbc"
+        }
+      ]
+    },
+    {
+      "id": "feedback",
+      "name": "Feedback inbox",
+      "category": "community",
+      "description": "Durable feedback submitted by BoardLab users and agents.",
+      "contracts": [
+        "module.state@1"
+      ],
+      "versions": [
+        {
+          "version": "0.1.0",
+          "downloadUrl": "https://raw.githubusercontent.com/rzbdz/boardlab-modules-pub/market-mainline-registry/dist/feedback-0.1.0.tgz",
+          "sha256": "11ac40bd7336557155bcc6aeeefe2108c95ebe89d30040e64b19f81bf1e4223b"
+        }
+      ]
+    },
+    {
+      "id": "human",
+      "name": "Human requests",
+      "category": "workflow",
+      "description": "Create durable requests for a person and read their answers.",
+      "contracts": [
+        "module.request-answer@1"
+      ],
+      "versions": [
+        {
+          "version": "0.1.0",
+          "downloadUrl": "https://raw.githubusercontent.com/rzbdz/boardlab-modules-pub/market-mainline-registry/dist/human-0.1.0.tgz",
+          "sha256": "3f96cdeb5887c6e59476d9ff6323c8a8f1e83b8460ee9ea5f95ef91d7b6517ec"
+        }
+      ]
+    },
+    {
+      "id": "nyaterm",
+      "name": "nyaterm shared serial ports",
+      "category": "boards",
+      "description": "Expose shared nyaterm serial ports as console-only external boards.",
+      "contracts": [],
+      "versions": [
+        {
+          "version": "0.1.0",
+          "downloadUrl": "https://raw.githubusercontent.com/rzbdz/boardlab-modules-pub/market-mainline-registry/dist/nyaterm-0.1.0.tgz",
+          "sha256": "dee7b0642f65dcf9493413431dfeaf4535a3fb2334adc19def78f7a7139a2b05"
+        }
+      ]
+    },
+    {
+      "id": "serial-mux",
+      "name": "serial-mux console backend",
+      "category": "console",
+      "description": "Expose local serial-mux daemons through the generic console-backend contract.",
+      "contracts": [],
+      "versions": [
+        {
+          "version": "0.1.0",
+          "downloadUrl": "https://raw.githubusercontent.com/rzbdz/boardlab-modules-pub/market-mainline-registry/dist/serial-mux-0.1.0.tgz",
+          "sha256": "ba22dc9fe2016eeefc2f8817c31034eb7b612e4afe7492554a4301574655851c"
+        }
+      ]
+    }
+  ]
+}
