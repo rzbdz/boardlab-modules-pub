@@ -160,6 +160,7 @@ interface SiteStatus {
   images: { ok: boolean, message: string, missing: string[], optional?: string[] } | null
 }
 interface SyncExit { ok: boolean, message: string, revision?: string, results?: Array<{ lab: string, ok: boolean, message: string }> }
+interface HostToolsResult { lab: string, ok: boolean, arch?: string, tools?: string[], dirs?: string[], installed?: string[], problem?: string | null, error?: string }
 
 /** The words a person uses for a kind of site document, and the kind the site keeps it under. */
 const SITE_KINDS: Record<string, string> = { sdk: 'instances', instance: 'instances', server: 'servers', workspace: 'workspaces', family: 'families' }
@@ -168,6 +169,8 @@ const SITE_USAGE = `用法：
   boardlab site show skill <id>           打印站点里一个 SDK 的 skill（SKILL.md 原文）
   boardlab site pull | push               git 来源：拉取、推送
   boardlab site sync [--lab <主机>]        把站点同步到所有 boardctrl 主机（或一台）
+  boardlab site tools [--lab <主机>] [--fix]
+                                          看各主机的工具（host-tools/ 里按架构放的，如 goflash）齐不齐；--fix 补上缺的或不对的（校验 sha256）
   boardlab site set <种类> <id> -f <YAML 文件|->
                                           添加或改写一个文档（- 从标准输入读）
   boardlab site set skill <id> -f <Markdown 文件|->
@@ -274,6 +277,22 @@ async function siteCommand({ client, args, argv, flag, json, out }: RemoteContex
     if (!exit.ok) process.exitCode = 1
     return
   }
+  if (what === 'tools') {
+    const lab = flag('lab')
+    const fix = argv.includes('--fix')
+    const path = `/api/boardctrl/host-tools${!fix && lab ? `?lab=${encodeURIComponent(lab)}` : ''}`
+    const result = await client.call<{ results: HostToolsResult[] }>(fix ? 'POST' : 'GET', path, fix ? (lab ? { lab } : {}) : undefined)
+    out(result, () => {
+      for (const item of result.results) {
+        if (item.error) { console.log(`${item.lab}  失败：${item.error}`); continue }
+        const installed = item.installed?.length ? `，补上了 ${item.installed.join('、')}` : ''
+        const tools = item.tools?.length ? item.tools.join('、') : '（这个市场没有它架构的工具）'
+        console.log(`${item.lab}  ${item.ok ? '齐了' : '缺'}  ${item.arch ?? ''}  ${tools}${item.problem ? `  ${item.problem}` : ''}${installed}  ${(item.dirs ?? []).join('、')}`)
+      }
+    })
+    if (result.results.some(item => !item.ok)) process.exitCode = 1
+    return
+  }
   if (what === 'set' && word === 'skill') {
     const file = flag('file') ?? shortFile()
     if (!id || !file) throw new BoardsApiError(400, `要给 skill 的 id 和 -f <文件|->\n${SITE_USAGE}`, 'invalid')
@@ -310,7 +329,7 @@ async function siteCommand({ client, args, argv, flag, json, out }: RemoteContex
 }
 
 const site: Command = {
-  name: 'site', noBoard: true, usage: ['site show | pull | push | sync | set <种类> <id> -f <文件> | remove <种类> <id>\tbsp 站点：SDK、编译服务器和 SoC 资料，boardd 保存、同步到每台板卡主机；skill <id> 是 SDK 自己的 SKILL.md（boardlab site help 看全部）'],
+  name: 'site', noBoard: true, usage: ['site show | pull | push | sync | tools [--fix] | set <种类> <id> -f <文件> | remove <种类> <id>\tbsp 站点：SDK、编译服务器和 SoC 资料，boardd 保存、同步到每台板卡主机；tools 看/补主机工具（goflash 等）；skill <id> 是 SDK 自己的 SKILL.md（boardlab site help 看全部）'],
   run: siteCommand,
 }
 
