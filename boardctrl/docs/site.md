@@ -81,6 +81,7 @@ boardlab sdk skill <sdk> --install -g        # 写到这台机器上每个装了
 boardlab site show                    # 来源、版本、问题、SDK 和编译服务器
 boardlab site pull | push             # git 来源：拉取、推送
 boardlab site sync                    # 同步到所有主机
+boardlab site tools                   # 看每台主机的工具（host-tools/，如 goflash）齐不齐；--fix 补上
 boardlab site set server build-a --file build-a.yaml
 boardlab site set sdk vendor-bsp-a --file vendor-bsp-a.yaml
 boardlab site remove sdk vendor-bsp-a

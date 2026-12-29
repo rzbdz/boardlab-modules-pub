@@ -52,8 +52,10 @@
 - `spacemit-pkg` 要主机 PATH 上有 `fastboot`（`apt install fastboot` / android-sdk-platform-tools），它用
   `-s usb:<总线>-<端口>` 绑定到板子的下载口。下载口按板子登记里的 USB 路径找；板子以 SuperSpeed 重新枚举后会换到同一
   root hub 下 USB 3 的 peer 口，boardctrl 的 fastboot 提供者会跟过去（不用手工改路径）。
-- `goflash` 由主机工具（模块市场的 `host-tools/host-tools.json` 按架构放一个二进制，装主机时放到
-  `/opt/boardctrl/tools`）或站点 `socs/<soc>/soc.yaml` 的镜像 `goflash-<arch>` 提供，也接受主机 PATH 里已有的；
+- `goflash` 由主机工具（模块市场的 `host-tools/host-tools.json` 按架构放一个二进制，装机或同步站点时按主机架构放到
+  主机的 `<prefix>/tools`，boardctrld 的 unit 把它放在 PATH 最前并记在 `BOARDCTRL_TOOLS`；用 `deploy/deploy.sh` 部署的主机在
+  `<INSTALL_DIR>/tools`）或站点 `socs/<soc>/soc.yaml` 的镜像 `goflash-<arch>` 提供，也接受主机 PATH 里已有的；
+  缺了用 `boardlab site tools` 看、`boardlab site tools --fix` 从市场补装（校验 sha256）；
   它要 `libusb-1.0`，不需要 `fastboot` 命令。站点可自带自己的 flasher 钩子（比如厂商的 goflash），用
   `boardlab docs <模块>/<页>` 问的是引入这个钩子的模块（这里就是 boardctrl）的机制说明。
 - 刷机包由主机自己取：本机文件、`http(s)` 链接（主机下载进 artifact 缓存，按 URL 缓存，带 ETag/Last-Modified 时每次条件请求；

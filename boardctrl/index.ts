@@ -6,12 +6,14 @@
  */
 import { createReadStream, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { EventStream, BoardError, instances, sha256File, hostsFor, text, type BoardLab as Lab, type Module, type PluginContext } from 'boardlab'
 import { boardctrlLab, cliAt, cliOnPath, FDL_STRATEGIES, type BoardctrlBackend, type BoardctrlBoardChange } from './driver.ts'
 import { boardctrlTree, cachedTree, ensureTreeCli, treeCli, type VendorOptions } from './vendor.ts'
 import { hostUrl, statePath } from './address.ts'
-import { installHost, uninstallHost } from './provision.ts'
+import { hostOf, installHost, root, uninstallHost } from './provision.ts'
+import { ensureHostTools } from './host-tools.ts'
 import { forgetBootMarks } from './logs.ts'
 import { panelEndpoints } from './panel.ts'
 import { Site } from './site.ts'
@@ -63,6 +65,18 @@ export function boardctrl(options: BoardctrlOptions = {}): Module<BoardctrlApi> 
         return null
       }
       const cli = () => cliAt(options.bin, treePart)
+      // The tools a vendor market ships (a vendor flasher, say) are made sure of on every host when the module comes up:
+      // a boardd upgraded to a module that ships them, a module enabled later or a host added before them gets them
+      // installed (or updated) without reinstalling the host. The host's sync does the same before swapping the site.
+      if (hosts && options.hostTools) {
+        ctx.effect(() => {
+          const timer = setTimeout(() => {
+            void reconcileHostTools(lab, hosts, options.hostTools!, line => ctx.log(line)).catch(error => ctx.log(`host-tools: ${(error as Error).message}`))
+          }, 0)
+          timer.unref?.()
+          return () => clearTimeout(timer)
+        })
+      }
       for (const id of options.instances ?? ['boardctrl']) lab.backends.register(id, boardctrlLab({ bin: options.bin, treeCli: treePart, sshKey, stateDir: options.stateDir }))
       // Boot records: the backend this board sits on, added through the core's extension point.
       ctx.bootInfo(() => ({ backend: 'boardctrl' }))
@@ -297,9 +311,31 @@ export function boardctrl(options: BoardctrlOptions = {}): Module<BoardctrlApi> 
             end()
           })
         },
-      }, ...(site ? siteEndpoints(lab, site, hosts) : []), ...panelEndpoints(lab, { sshKey })])
+      }, ...(site ? siteEndpoints(lab, site, hosts, options.hostTools ?? null) : []), ...panelEndpoints(lab, { sshKey })])
       return api
     },
+  }
+}
+
+/**
+ * Make sure every boardctrl host has the host tools (`hostTools`, a host-tools/ directory) for its architecture: installs
+ * or updates what is missing or not what host-tools.json says. One host that fails does not stop the others; what it
+ * did (and what went wrong) is said through `say`.
+ */
+export async function reconcileHostTools(lab: Lab, hosts: ReturnType<typeof hostsFor>, hostTools: string, say: (line: string) => void): Promise<void> {
+  for (const item of lab.backends.labSettings().filter(entry => entry.addedAs === 'boardctrl')) {
+    const where = hostOf(item.url)
+    if (!where) continue
+    try {
+      const exec = await hosts.reach(where.access, () => {})
+      const sudo = await root(exec)
+      const machine = (await exec.run('uname -m')).stdout.split('\n')[0] ?? ''
+      const staging = `/tmp/boardlab-tools-${randomBytes(4).toString('hex')}`
+      try {
+        const got = await ensureHostTools(exec, sudo, hostTools, machine, staging, line => say(`host-tools ${item.id}: ${line}`))
+        if (got.installed.length) say(`host-tools ${item.id}: 装了 ${got.installed.join('、')}（${machine}）→ ${got.dirs.join('、')}`)
+      } finally { await exec.run(`${sudo}rm -rf ${staging}`).catch(() => {}) }
+    } catch (error) { say(`host-tools ${item.id}: ${(error as Error).message}`) }
   }
 }
 

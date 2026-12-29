@@ -3,18 +3,20 @@
  * facts, what each host has), changing it (its source, pulling and pushing, SDKs and build servers, any catalog
  * document as YAML, taking one out), and syncing it to every boardctrl host, streamed like an install.
  */
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventStream, BoardError, type Endpoint, type BoardLab, type Hosts } from 'boardlab'
 import { forgetBootMarks } from './logs.ts'
-import { SiteSyncError, syncHost } from './provision.ts'
+import { SiteSyncError, hostOf, root, syncHost } from './provision.ts'
+import { ensureHostTools, hostArch, hostToolsStatus } from './host-tools.ts'
 import type { Site } from './site.ts'
 
 /** The labs that are boardctrl board hosts. */
 const boardctrlLabs = (lab: BoardLab) => lab.backends.labSettings().filter(item => item.addedAs === 'boardctrl')
 
-export function siteEndpoints(lab: BoardLab, site: Site, hosts: Hosts | null): Endpoint[] {
+export function siteEndpoints(lab: BoardLab, site: Site, hosts: Hosts | null, hostTools: string | null = null): Endpoint[] {
   const done = <T>(holder: string, what: string, run: () => Promise<T>, say: (out: T) => string = out => String(out)) => run().then(
     out => { lab.kernel.record(holder, null, 'boardctrl-site', what, true, say(out).slice(0, 200)); return out },
     error => { lab.kernel.record(holder, null, 'boardctrl-site', what, false, (error as Error).message.slice(0, 200)); throw error })
@@ -42,7 +44,7 @@ export function siteEndpoints(lab: BoardLab, site: Site, hosts: Hosts | null): E
         out(`— ${item.id}`)
         try {
           const message = await lab.kernel.doing([`lab:${item.id}`], 'site-sync', '同步站点中', holder, line =>
-            syncHost(hosts, item.url, bundle, text => { out(`  ${text}`); line(text) }, undefined, signal), { cancellable: true })
+            syncHost(hosts, item.url, bundle, text => { out(`  ${text}`); line(text) }, undefined, signal, hostTools), { cancellable: true })
           out(`  ${message}`)
           results.push({ lab: item.id, ok: true, message })
         } catch (error) {
@@ -63,6 +65,45 @@ export function siteEndpoints(lab: BoardLab, site: Site, hosts: Hosts | null): E
       site.syncing = false
       rmSync(dir, { recursive: true, force: true })
     }
+  }
+
+  /** The labs whose host tools are asked about, or why none can be: a tools directory must be configured for the module. */
+  const toolLabs = (only: string | null) => {
+    const labs = boardctrlLabs(lab).filter(item => !only || item.id === only)
+    if (only && !labs.length) throw new BoardError('not-found', `没有 boardctrl 主机 ${only}`)
+    if (!labs.length) throw new BoardError('invalid', '还没有 boardctrl 主机：先添加一台')
+    if (!hosts) throw new BoardError('invalid', '这个 boardd 不能连主机')
+    if (!hostTools) throw new BoardError('invalid', '没有配置主机工具：给 boardctrl 模块设置 hostTools（厂商市场里 host-tools/ 目录的路径），它才把主机工具（如 goflash）带到主机')
+    return labs
+  }
+  /** Each host's host tools for its architecture: whether they are there (and right), or with `fix`, install them. */
+  const hostToolsFor = async (holder: string, only: string | null, fix: boolean) => {
+    const labs = toolLabs(only)
+    const results: Array<Record<string, unknown>> = []
+    for (const item of labs) {
+      const where = hostOf(item.url)
+      if (!where) { results.push({ lab: item.id, ok: false, error: '这台主机还没装好（不知道怎么连它）' }); continue }
+      try {
+        const result = await lab.kernel.doing([`lab:${item.id}`], 'host-tools', fix ? '装主机工具中' : '检查主机工具中', holder, async () => {
+          const exec = await hosts!.reach(where.access, () => {})
+          const sudo = await root(exec)
+          const machine = (await exec.run('uname -m')).stdout.split('\n')[0] ?? ''
+          if (!fix) {
+            const status = await hostToolsStatus(exec, sudo, hostTools ?? undefined, machine)
+            return { lab: item.id, ...status }
+          }
+          const staging = `/tmp/boardlab-tools-${randomBytes(4).toString('hex')}`
+          try {
+            const got = await ensureHostTools(exec, sudo, hostTools ?? undefined, machine, staging, () => {})
+            return { lab: item.id, ok: true, arch: hostArch(machine), tools: got.tools.map(tool => tool.name), dirs: got.dirs, installed: got.installed, problem: null }
+          } finally { await exec.run(`${sudo}rm -rf ${staging}`).catch(() => {}) }
+        })
+        const last = result as { ok?: boolean, installed?: string[], problem?: string | null, error?: string }
+        if (fix) lab.kernel.record(holder, null, 'boardctrl-host-tools', item.id, last.ok !== false, last.installed?.join(',') ?? '')
+        results.push(result as Record<string, unknown>)
+      } catch (error) { results.push({ lab: item.id, ok: false, error: (error as Error).message }) }
+    }
+    return { results }
   }
 
   return [{
@@ -127,5 +168,11 @@ export function siteEndpoints(lab: BoardLab, site: Site, hosts: Hosts | null): E
       } catch (error) { emit('exit', { ok: false, message: (error as Error).message }) }
       end()
     }),
+  }, {
+    method: 'GET', path: '/api/boardctrl/host-tools', about: '每台 boardctrl 主机的工具（boardctrl 模块 hostTools 里的 host-tools/<arch>/<name>，如 goflash）齐不齐、sha256 对不对、放在哪些目录（lab 指定一台）；不改主机',
+    handle: ({ query, caller }) => hostToolsFor(caller.holder, query.get('lab') ? String(query.get('lab')) : null, false),
+  }, {
+    method: 'POST', path: '/api/boardctrl/host-tools', about: '把主机工具（host-tools/ 里这台主机架构的，如 goflash）装到每台 boardctrl 主机（或 lab 指定的一台）：已齐的不动，缺的或不对的补上，校验 sha256',
+    handle: ({ body, caller }) => hostToolsFor(caller.holder, typeof body.lab === 'string' && body.lab ? body.lab : null, true),
   }]
 }

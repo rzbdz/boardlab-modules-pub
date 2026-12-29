@@ -1,8 +1,8 @@
 {
   "tree": {
     "repository": "https://github.com/rzbdz/boardctrl.git",
-    "commit": "898f4b82a59d228ba4c18b48e4c6fbc26784aa00",
-    "sha256": "3fb504a70896662ce6dccaa32d918734d79da73124efaf80eea6aa7ea8f78075"
+    "commit": "5c5bca93df2a00a3f4628ccfa5ac30c55bb8f97c",
+    "sha256": "521e51e51575653dc5f697925b9e66115780b7acca9446b5e74ecf4a2e907fcf"
   },
   "submodules": {
     "providers/smtty/serial-mux": {
