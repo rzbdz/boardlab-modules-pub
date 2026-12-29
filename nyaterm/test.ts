@@ -26,6 +26,12 @@ interface Bench {
   lose: (port: string, reason: string) => void
   /** What the optional `/logs` endpoint was asked (an older bridge answers 404 for it). */
   logRequests: URL[]
+  /** Share toggles the module asked the bridge for (`PUT /v1/ports/<port>/share`). */
+  shareRequests: Array<{ port: string, shared: boolean }>
+  /** Change what the fake bridge lists: a port closed in nyaterm, unplugged, or back. */
+  setShared: (port: string, shared: boolean) => void
+  unplug: (port: string) => void
+  plug: (port: { id: string, alias?: string | null, uid?: string | null }) => void
   stop: () => Promise<void>
 }
 
@@ -38,11 +44,21 @@ function dir(): string {
   return made
 }
 
-async function bench(options: { history?: string[], logs?: (url: URL) => { status: number, body: string } | null } = {}): Promise<Bench> {
+async function bench(options: { history?: string[], logs?: (url: URL) => { status: number, body: string } | null, sharing?: boolean, shareFails?: boolean } = {}): Promise<Bench> {
   const typed: Buffer[] = []
   const presence: Array<{ path: string, label: string | null, typing: boolean | null }> = []
   const streams = new Map<string, ServerResponse[]>()
   const logRequests: URL[] = []
+  const shareRequests: Array<{ port: string, shared: boolean }> = []
+  const sharing = options.sharing !== false
+  // The fake bridge lists every port; a newer bridge adds `shared` to each, so a
+  // port closed in nyaterm is listed with `shared: false`. An older bridge has
+  // neither `shared` nor the share route.
+  let ports: Array<{ id: string, device: string, alias: string | null, baud: number, state: string, usb: null, note: null, shared?: boolean }> = [
+    { id: '/dev/ttyUSB0', device: '/dev/ttyUSB0', alias: null, baud: 115200, state: 'open', usb: null, note: null, ...(sharing ? { shared: true } : {}) },
+    { id: '/dev/ttyUSB1', device: '/dev/ttyUSB1', alias: null, baud: 115200, state: 'closed', usb: null, note: null, ...(sharing ? { shared: true } : {}) },
+    { id: '/dev/ttyS9', device: '/dev/ttyS9', alias: 'spare', baud: 115200, state: 'closed', usb: null, note: null, ...(sharing ? { shared: true } : {}) },
+  ]
   const server: Server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://bridge')
     const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
@@ -66,18 +82,29 @@ async function bench(options: { history?: string[], logs?: (url: URL) => { statu
     }
     if (request.headers.authorization !== 'Bearer token-1') { response.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'token 不对' })); return }
     if (segments.length === 2 && segments[0] === 'v1' && segments[1] === 'health') {
-      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, service: 'nyaterm-serial-bridge', ports: 2, hosts: 1, detail: '' }))
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, service: 'nyaterm-serial-bridge', ports: ports.length, hosts: 1, detail: '' }))
       return
     }
     if (segments.length === 2 && segments[0] === 'v1' && segments[1] === 'ports') {
-      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ports: [
-        { id: '/dev/ttyUSB0', device: '/dev/ttyUSB0', alias: null, baud: 115200, state: 'open', usb: null, note: null },
-        { id: '/dev/ttyUSB1', device: '/dev/ttyUSB1', alias: null, baud: 115200, state: 'closed', usb: null, note: null },
-        { id: '/dev/ttyS9', device: '/dev/ttyS9', alias: 'spare', baud: 115200, state: 'closed', usb: null, note: null },
-      ] }))
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ports }))
       return
     }
     const port = segments[2]
+    if (request.method === 'PUT' && segments.length === 4 && segments[3] === 'share' && port) {
+      const chunks: Buffer[] = []
+      request.on('data', chunk => chunks.push(chunk))
+      request.on('end', () => {
+        if (!sharing) { response.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: '没有这个接口' })); return }
+        if (options.shareFails) { response.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'bridge broke' })); return }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { shared?: boolean }
+        const shared = body.shared === true
+        shareRequests.push({ port, shared })
+        const found = ports.find(item => item.id === port)
+        if (found) found.shared = shared
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ port, shared }))
+      })
+      return
+    }
     if (segments.length === 4 && segments[3] === 'console' && port) {
       response.writeHead(200, { 'content-type': 'application/x-ndjson' })
       response.write(JSON.stringify({ t: 'hello', port, device: port, baud: 115200 }) + '\n')
@@ -126,6 +153,16 @@ async function bench(options: { history?: string[], logs?: (url: URL) => { statu
     say: (port, text) => { for (const stream of streams.get(port) ?? []) stream.write(JSON.stringify({ t: 'o', d: Buffer.from(text).toString('base64') }) + '\n') },
     lose: (port, reason) => { for (const stream of streams.get(port) ?? []) { stream.write(JSON.stringify({ t: 'lost', reason }) + '\n'); stream.end() } },
     logRequests,
+    shareRequests,
+    setShared: (port, shared) => {
+      const found = ports.find(item => item.id === port)
+      if (found && sharing) found.shared = shared
+    },
+    unplug: port => { ports = ports.filter(item => item.id !== port) },
+    plug: port => {
+      if (ports.some(item => item.id === port.id)) return
+      ports.push({ id: port.id, device: port.id, alias: port.alias ?? null, baud: 115200, state: 'closed', usb: null, note: null, ...(sharing ? { shared: true } : {}) })
+    },
     stop: async () => { await new Promise<void>(resolve => server.close(() => resolve())) },
   }
 }
@@ -338,6 +375,91 @@ describe('nyaterm backend', () => {
     const devices = await backend.inventory!.devices(config(bench1.base) as never)
     expect(devices.some(device => device.name === 'bench-b')).toBe(true)
     expect(devices.some(device => device.name === 'bench-a')).toBe(false)
+  })
+})
+
+describe('nyaterm port sharing and removal', () => {
+  it('reports only shared ports, and keeps a binding hidden until its port is shared again', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    // A port closed in nyaterm is still listed by the bridge (shared:false) but is not a board.
+    bench1.setShared('/dev/ttyUSB1', false)
+    let devices = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(devices.some(device => device.address === '/dev/ttyUSB1')).toBe(false)
+    expect(devices.some(device => device.name === 'bench-a')).toBe(true)
+    // Registering it shares it again through the bridge.
+    const made = await backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB1', name: 'second', model: 'k3', soc: 'k3' }, {})
+    expect(made.name).toBe('second')
+    expect(bench1.shareRequests).toContainEqual({ port: '/dev/ttyUSB1', shared: true })
+    devices = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(devices.find(device => device.name === 'second')).toMatchObject({ address: '/dev/ttyUSB1', serialConnected: true })
+    // Closed again: the board is not reported, but the binding is kept...
+    bench1.setShared('/dev/ttyUSB1', false)
+    devices = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(devices.some(device => device.address === '/dev/ttyUSB1')).toBe(false)
+    // ...and sharing it again brings the same board back.
+    bench1.setShared('/dev/ttyUSB1', true)
+    devices = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(devices.find(device => device.name === 'second')).toMatchObject({ model: 'k3', soc: 'k3', serialConnected: true })
+  })
+
+  it('removes a board by closing its port through the bridge', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    await backend.inventory!.remove!(config(bench1.base) as never, '/dev/ttyUSB0')
+    expect(bench1.shareRequests).toContainEqual({ port: '/dev/ttyUSB0', shared: false })
+    const devices = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(devices.some(device => device.name === 'bench-a')).toBe(false)
+    expect(devices.some(device => device.address === '/dev/ttyUSB0')).toBe(false)
+    // The closed port is still offered by discovery, marked as not shared; registering it shares it again.
+    const [method] = await backend.discovery!.methods(config(bench1.base) as never, {})
+    const option = method!.fields!.find(field => field.id === 'port')!.options!.find(item => item.value === '/dev/ttyUSB0')!
+    expect(option.label).toContain('未共享')
+    await backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB0', name: 'bench-a' }, {})
+    expect(bench1.shareRequests.at(-1)).toEqual({ port: '/dev/ttyUSB0', shared: true })
+    const back = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(back.find(device => device.name === 'bench-a')).toMatchObject({ address: '/dev/ttyUSB0' })
+  })
+
+  it('keeps an unplugged port as an offline board until it comes back', async () => {
+    const bench1 = await bench()
+    const backend = nyatermBackendFor(bench1.lab)
+    await backend.inventory!.devices(config(bench1.base) as never)
+    bench1.unplug('/dev/ttyUSB0')
+    const offline = (await backend.inventory!.devices(config(bench1.base) as never)).find(device => device.name === 'bench-a')!
+    expect(offline).toMatchObject({ address: '/dev/ttyUSB0', serialConnected: false })
+    expect(offline.slot).toBe('nyaterm//dev/ttyUSB0')
+    bench1.plug({ id: '/dev/ttyUSB0' })
+    const online = (await backend.inventory!.devices(config(bench1.base) as never)).find(device => device.name === 'bench-a')!
+    expect(online.serialConnected).toBe(true)
+    // An unregistered port seen once also stays offline and returns by itself.
+    bench1.unplug('/dev/ttyUSB1')
+    const unnamed = (await backend.inventory!.devices(config(bench1.base) as never)).find(device => device.address === '/dev/ttyUSB1')!
+    expect(unnamed).toMatchObject({ name: 'ttyUSB1', serialConnected: false })
+    bench1.plug({ id: '/dev/ttyUSB1' })
+    expect((await backend.inventory!.devices(config(bench1.base) as never)).some(device => device.address === '/dev/ttyUSB1' && device.serialConnected)).toBe(true)
+  })
+
+  it('hides a removed port on an older bridge that cannot close ports, until it is registered again', async () => {
+    const bench1 = await bench({ sharing: false })
+    const backend = nyatermBackendFor(bench1.lab)
+    await backend.inventory!.remove!(config(bench1.base) as never, '/dev/ttyUSB0')
+    expect(bench1.shareRequests).toEqual([])
+    const devices = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(devices.some(device => device.name === 'bench-a')).toBe(false)
+    expect(devices.some(device => device.address === '/dev/ttyUSB0')).toBe(false)
+    // Re-registering it makes it a board again (the ignore record is cleared).
+    await backend.discovery!.compose!(config(bench1.base) as never, 'register', { port: '/dev/ttyUSB0', name: 'bench-a' }, {})
+    const back = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(back.some(device => device.name === 'bench-a')).toBe(true)
+  })
+
+  it('keeps the board when the bridge cannot close its port', async () => {
+    const bench1 = await bench({ shareFails: true })
+    const backend = nyatermBackendFor(bench1.lab)
+    await expect(backend.inventory!.remove!(config(bench1.base) as never, '/dev/ttyUSB0')).rejects.toThrow(/关不掉/)
+    const devices = await backend.inventory!.devices(config(bench1.base) as never)
+    expect(devices.some(device => device.name === 'bench-a')).toBe(true)
   })
 })
 

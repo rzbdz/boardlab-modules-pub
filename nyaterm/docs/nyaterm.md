@@ -37,6 +37,16 @@ boardlab lab compose bench --method register --set port=COM17 --set name=bench-a
 - 板名改了，nyaterm 窗口上显示的别名跟着改；登记记录跟着模块存在 boardd 的状态目录里。
 - 一台机器上可以开多个 nyaterm：每个实验室一份设置（`lab add <名字> --kind nyaterm`）。
 
+## 关闭端口与移除板子
+
+nyaterm 的串口面板里每个串口都标着「已共享」或「未共享」，可以单独点「关闭」，也可以「全部关闭」；再点「打开」就重新共享。
+boardlab 这边看到的是**共享中的串口**：
+
+- 在 nyaterm 里关闭一个串口：它不再是板子（nyaterm 那边还会把它的标签页关掉）；打开它，板子回来，原来登记的名字、型号、SoC 都还在。
+- 在 boardlab 里移除一块板子（页面上「移除这块板子」、`boardlab boards remove <板名>`）：模块让 nyaterm 关掉这个串口（`PUT /v1/ports/<port>/share`），并忘掉这块板子的登记记录；nyaterm 窗口里那个串口变成「未共享」，标签页关掉。之后在「发现板子」里重新登记或点「打开」，它才会回来。
+- 串口只是拔掉了（桥还列着这个串口，但列表里已经没有它）：板子留在列表里显示离线（`serialConnected: false`），插回来后自己恢复，不会被当成移除。
+- 旧版 nyaterm 桥没有 `shared` 字段和共享开关接口：桥列出的每个串口都当共享；移除板子时模块在本地记一条忽略记录把它藏起来，重新登记即可恢复。升级到新版 nyaterm 后，以桥上的开/关为准。
+
 ## 板子能做什么
 
 只有串口：`console` / `send` / `log`，和其余只读命令。**没有**复位、下载模式、刷机——这些命令会直说这块板子只接了串口，而不是假装做了。
@@ -77,6 +87,7 @@ curl http://<主机>:57223/v1/debug            # 桥、hub 里每个串口的状
 curl 'http://<主机>:57223/v1/debug/log?lines=200'   # 程序自己的诊断日志（JSONL）最后 200 行
 curl -X PUT http://<主机>:57223/v1/aliases -d '{"COM17":"bench-a"}'   # 给串口起名，和面板里改名一样
 curl -X PUT http://<主机>:57223/v1/aliases -d '{"@host":"BENCH-PC"}'  # boardlab 给这台机器起的名字，页面上的主机名跟着变
+curl -X PUT http://<主机>:57223/v1/ports/COM17/share -d '{"shared":false}'  # 关闭这个串口（boardlab 移除板子时调用的就是它）；true 重新共享
 ```
 
 `/v1/aliases` 是给「名字」用的：`"@host"` 设这台机器在 boardlab 上的名字（nyaterm 窗口和页面上的主机名），串口键设槽位名。boardlab 的板名仍归 boardlab，改板名不会覆盖 nyaterm 里给串口起的名字——板名的槽位显示跟着 nyaterm 的名字走。
@@ -85,10 +96,10 @@ curl -X PUT http://<主机>:57223/v1/aliases -d '{"@host":"BENCH-PC"}'  # boardl
 
 | 现象 | 原因 |
 |---|---|
-| `lab verify` 说与地址不通 | 地址要写成 `http://主机:8765` 这种；nyaterm 没开或者没勾「共享串口」 |
+| `lab verify` 说与地址不通 | 地址要写成 `http://主机:8765` 这种；nyaterm 没开或者没打开「共享串口」 |
 | `token 不对` | 面板里设了令牌，设置里的 `password` 要填一样的；没设令牌就留空 |
-| 板子在列表里不见了 | 它登记的串口在 nyaterm 那边不存在了（改名、拔了、换了口）；插回来后自己出现 |
+| 板子在列表里不见了 | 它的串口在 nyaterm 里被关闭了（面板里点「打开」就回来），或者被移除了；拔掉或改名会保留成离线板子，插回来自己出现 |
 | 控制台打得开、打不出字 | 没拿锁；拿锁后 `boardlab send` 才发 |
 | 打不开：`拒绝访问。`（Windows） | 串口被别的程序占了：nyaterm 窗口里先「全部打开」或单独打开它，让 nyaterm 持有，boardlab 跟着看。nyaterm 2.2 起一个进程只有一个串口主人（所有窗口和共享桥共用一个句柄），就不会再抢第二次 |
 | 拔插后板子换了串口号 | 模块按适配器的 USB 身份（vid:pid:序列号）认板子，串口换了名字板子还在；新名字会自动记下。nyaterm 那边也会按 USB 身份把会话自动重连 |
-| 「发现板子」里没有串口可选 | 都登记过了；或者 nyaterm 还没共享新的串口（面板里勾上共享） |
+| 「发现板子」里没有串口可选 | 都登记过了；或者 nyaterm 还没列出新的串口（插上后刷新） |

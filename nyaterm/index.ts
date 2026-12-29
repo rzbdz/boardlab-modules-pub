@@ -8,16 +8,25 @@
  * owner of the hardware, two readers.
  *
  * A person does not write the wiring by hand: the module offers a discovery method that
- * lists the ports the bridge shares, and the page asks for a port and a board name. What
+ * lists the ports the bridge knows, and the page asks for a port and a board name. What
  * was registered that way is kept with the module (`ctx.stateDir`), one record per lab,
  * and each later listing shows it. A boardd can hold more than one nyaterm lab — one per
  * nyaterm desktop, `lab add <name> --kind nyaterm` — and each keeps its own records and
  * its own ports: core puts the lab's id in front of the slot, so the labs' ports stay
- * apart as `<lab1>/nyaterm/<port>` and `<lab2>/nyaterm/<port>`. Every port
+ * apart as `<lab1>/nyaterm/<port>` and `<lab2>/nyaterm/<port>`. Every shared port
  * is a board whether or not a person named it: a port with no record is listed under its
  * own name in nyaterm (its alias, else the hardware name), and renaming it there makes its
  * first record — a serial port is a board that reads and types, it just cannot be reset,
  * put in a download mode or flashed.
+ *
+ * Sharing is per port. A person can close ports in nyaterm's serial panel (or a lab closes
+ * one by removing its board): a closed port is still listed with `shared: false`, so it is
+ * not reported as a board; the same port listed absent is an unplugged board, which stays
+ * listed offline until it comes back. Removing a board closes its port through
+ * `PUT /v1/ports/<port>/share` and forgets its record; registering or opening the port
+ * again shares it again. An older bridge has no share route and no `shared` field: every
+ * port it lists is shared, and a removed port is hidden by a local ignore record until it
+ * is registered again.
  *
  * A console-only lab: nothing resets a board, puts it in a download mode or flashes it,
  * so `relay` and `download` refuse in words and the page offers no such button.
@@ -37,13 +46,14 @@ import { readFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { BoardError, BOOT_MARKS, bootStartLine, findBootLines, readLog, type Backend, type BootMark, type ConsoleSession, type LabConfig, type LabDevice, type LogQuery, type LogRange, type DiscoveryMethod, type Module, type PluginContext } from 'boardlab'
 import { encodePort, nyatermHeaders, requestText } from '../shared/nyaterm/client.mjs'
+import { applyPorts, findObserved, isIgnored, isShared, matchPort, slotName, supportsSharing, uniqueIdentity } from '../shared/nyaterm/policy.mjs'
 
 /** One port nyaterm shares (`GET /v1/ports`). */
 interface SharedPort {
   id: string
-  device: string
-  baud: number
-  state: 'open' | 'closed' | 'error'
+  device?: string | null
+  baud?: number
+  state?: 'open' | 'closed' | 'error' | string
   alias?: string | null
   /** `vid:pid`, for a person. */
   usb?: string | null
@@ -53,16 +63,25 @@ interface SharedPort {
   uid?: string | null
   detail?: string | null
   note?: string | null
+  /** Whether the bridge shares this port with boardlab. Absent on an older
+   *  bridge, where every listed port is shared. */
+  shared?: boolean
 }
 
 /** A port a person registered: this board's console is on this port. */
 interface Binding { name: string, port: string, model?: string | null, soc?: string | null, uid?: string | null }
 
+/** A shared port this lab has seen: kept so an unplugged port stays a board, offline. */
+interface ObservedPort { id: string, uid?: string | null, alias?: string | null, since: number }
+
+/** A port removed on an older bridge that has no share route: hidden locally until registered again. */
+interface IgnoredPort { id: string, uid?: string | null, at: number }
+
 /** How this module reaches one nyaterm: the address and token from the lab's settings. */
 interface NyaTerm { url: string, token: string | null }
 
 /** What was registered on one lab, as it is kept on disk. */
-interface Bonds { bindings: Binding[] }
+interface Bonds { bindings: Binding[], observed: ObservedPort[], ignored: IgnoredPort[] }
 
 /** The presence label a boardlab request carries, so nyaterm can show who is remote; a service without presence ignores it. */
 const PRESENCE_HEADER = 'x-nyaterm-presence'
@@ -119,26 +138,6 @@ function portOf(bindings: Binding[], device: string, hinted: string | null): str
   if (hinted) return hinted
   if (device.startsWith('/dev/') || /^[A-Za-z]+:\/\//.test(device) || /^COM\d+$/i.test(device) || device.startsWith('\\\\.\\')) return device
   throw new BoardError('invalid', `${device} 不是登记过的串口：在页面上「发现板子」里把它登记一下`)
-}
-
-/**
- * Whether an adapter's `uid` names one device, not a model: `vid:pid:serial` with
- * a serial number does; `vid:pid:product` (two identical adapters report the same)
- * does not. The bridge sends `port:<name>` for a device with no USB identity.
- */
-function uniqueIdentity(uid: string): boolean {
-  const parts = uid.split(':')
-  return parts.length >= 3 && parts[0] !== 'port'
-}
-
-/**
- * A boardlab-safe name for a port (`/dev/ttyUSB0` → `ttyUSB0`, `COM17` → `COM17`): a
- * name is `[A-Za-z0-9_.-]`, so a path's separators go and any other run becomes `-`.
- */
-function slotName(port: string): string {
-  const tail = port.split(/[\\/]/).filter(Boolean).at(-1) ?? port
-  const slug = tail.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '')
-  return slug || 'port'
 }
 
 /** The encoded port segment of a URL (`/dev/ttyUSB0` travels as one segment). */
@@ -278,6 +277,7 @@ async function openConsole(nyaterm: NyaTerm, port: string, name: string, label: 
  */
 class Registry {
   private readonly dirty = new Map<string, Bonds>()
+  private readonly saved = new Map<string, string>()
   private readonly dir: string | null
   constructor(dir: string | null) { this.dir = dir }
   private file(lab: string): string | null {
@@ -287,10 +287,14 @@ class Registry {
     const cached = this.dirty.get(lab)
     if (cached) return cached
     const file = this.file(lab)
-    let bonds: Bonds = { bindings: [] }
+    let raw: Partial<Bonds> | null = null
     if (file) {
-      try { bonds = JSON.parse(readFileSync(file, 'utf8')) as Bonds } catch { /* none yet, or unreadable: start empty */ }
-      if (!Array.isArray(bonds.bindings)) bonds = { bindings: [] }
+      try { raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<Bonds> } catch { /* none yet, or unreadable: start empty */ }
+    }
+    const bonds: Bonds = {
+      bindings: Array.isArray(raw?.bindings) ? raw!.bindings : [],
+      observed: Array.isArray(raw?.observed) ? raw!.observed : [],
+      ignored: Array.isArray(raw?.ignored) ? raw!.ignored : [],
     }
     this.dirty.set(lab, bonds)
     return bonds
@@ -299,28 +303,52 @@ class Registry {
     this.dirty.set(lab, bonds)
     const file = this.file(lab)
     if (!file) return
+    const text = JSON.stringify(bonds, null, 2)
+    if (this.saved.get(lab) === text) return
     mkdirSync(dirname(file), { recursive: true })
     const temp = `${file}.new`
-    writeFileSync(temp, JSON.stringify(bonds, null, 2))
+    writeFileSync(temp, text)
     renameSync(temp, file)
+    this.saved.set(lab, text)
   }
   /** Register one port under a name, replacing an earlier record with either name or port. */
   bind(lab: string, binding: Binding): void {
     const bonds = this.load(lab)
     const rest = bonds.bindings.filter(item => item.name !== binding.name && item.port !== binding.port)
-    this.save(lab, { bindings: [...rest, binding] })
+    const ignored = bonds.ignored.filter(item => !isIgnored([item], { id: binding.port, uid: binding.uid }))
+    this.save(lab, { ...bonds, bindings: [...rest, binding], ignored })
   }
   /** A board renamed here: its record follows, and the bridge's alias is updated by the rename itself. */
   rename(lab: string, from: string, to: string): void {
     const bonds = this.load(lab)
     const found = bonds.bindings.find(item => item.name === from)
     if (!found) return
-    this.save(lab, { bindings: bonds.bindings.map(item => item === found ? { ...item, name: to } : item) })
+    this.save(lab, { ...bonds, bindings: bonds.bindings.map(item => item === found ? { ...item, name: to } : item) })
   }
-  /** A board forgotten here (its registry removed it): the record goes too. */
-  forget(lab: string, device: string): void {
+  /** A board forgotten here (its registry removed it): the record and its port's observed entry go too. */
+  forget(lab: string, ref: { id?: string | null, uid?: string | null }): void {
     const bonds = this.load(lab)
-    this.save(lab, { bindings: bonds.bindings.filter(item => item.name !== device && item.port !== device) })
+    const matches = (item: { id?: string | null, port?: string | null, uid?: string | null }) => {
+      if (ref.id && (item.id === ref.id || item.port === ref.id)) return true
+      return !!(ref.uid && item.uid && uniqueIdentity(ref.uid) && item.uid === ref.uid)
+    }
+    this.save(lab, {
+      ...bonds,
+      bindings: bonds.bindings.filter(item => !matches(item)),
+      observed: bonds.observed.filter(item => !matches(item)),
+    })
+  }
+  /** Hide a port removed on an older bridge (one with no share route). */
+  ignore(lab: string, port: string, uid: string | null): void {
+    const bonds = this.load(lab)
+    const ignored = bonds.ignored.filter(item => item.id !== port)
+    this.save(lab, { ...bonds, ignored: [...ignored, { id: port, ...(uid ? { uid } : {}), at: Date.now() }] })
+  }
+  /** Registering or re-sharing a port brings it back out of an older bridge's ignore list. */
+  unignore(lab: string, ref: { id?: string | null, uid?: string | null }): void {
+    const bonds = this.load(lab)
+    const ignored = bonds.ignored.filter(item => !isIgnored([item], { id: ref.id ?? null, uid: ref.uid ?? null }))
+    if (ignored.length !== bonds.ignored.length) this.save(lab, { ...bonds, ignored })
   }
 }
 
@@ -377,79 +405,132 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
       async devices(config): Promise<LabDevice[]> {
         const nyaterm = nyatermOf(config)
         const { ports } = await json<{ ports?: SharedPort[] }>(nyaterm, 'GET', '/v1/ports')
-        const list = ports ?? []
-        const byPort = new Map(list.map(port => [port.id, port]))
-        const bound = new Set(bonds().bindings.map(binding => binding.port))
+        const list = (ports ?? []).filter(port => typeof port?.id === 'string' && port.id)
+        const state = bonds()
+        // What this lab has seen of the shared ports: a port that is listed
+        // absent (unplugged) stays a board, offline; a port listed as not shared
+        // is closed on purpose and leaves the list at once.
+        const resolved = applyPorts(state.observed, list, Date.now())
+        state.observed = resolved.observed
+        // An older bridge has no share route and no `shared` field: every listed
+        // port is shared, and a port a person removed stays hidden through the
+        // local ignore list. A newer bridge lists a closed port as `shared: false`,
+        // so the list itself says what is shared and the ignore list is stale.
+        const sharing = supportsSharing(list)
+        const ignored = sharing ? [] : state.ignored
+        const listed = new Set(list.map(port => port.id))
+        const bound = new Set<string>()
         const devices: LabDevice[] = []
-        for (const binding of bonds().bindings) {
+        const deviceOf = (port: SharedPort, name: string, binding?: Binding): LabDevice => ({
+          name,
+          // One serial port is one board. The slot is the port as a person sees it
+          // in nyaterm (its alias, else the hardware name), so renaming the port in
+          // nyaterm changes what the page shows here; the board's name stays
+          // boardlab's, and the hardware id stays the backend's address. The leading
+          // `nyaterm/` is the host segment: core spells a lab's slot as
+          // `<lab>/<slot>`, so the page groups these under `<lab>` with host `nyaterm`,
+          // and two nyaterm labs each keep their own `<lab>/nyaterm/<port>`.
+          slot: `nyaterm/${port.alias || port.id}`,
+          address: port.id,
+          model: binding?.model ?? null,
+          soc: binding?.soc ?? null,
+          host: null,
+          serialPort: port.alias ? `${port.alias} (${port.id})` : port.id,
+          // The bridge opens a port on demand, so a closed port is still connected;
+          // only a port it cannot use (`error`) is not.
+          serialConnected: port.state !== 'error',
+          online: false,
+          downloadUsbPath: null,
+          ip: null,
+          // Nothing resets or downloads to a console-only board; the stubs below refuse anyway.
+          can: { reset: false, download: false },
+        })
+        const offlineOf = (record: ObservedPort, name: string, binding?: Binding): LabDevice => ({
+          name,
+          slot: `nyaterm/${record.alias || record.id}`,
+          address: binding?.port ?? record.id,
+          model: binding?.model ?? null,
+          soc: binding?.soc ?? null,
+          host: null,
+          serialPort: record.alias ? `${record.alias} (${record.id})` : record.id,
+          serialConnected: false,
+          online: false,
+          downloadUsbPath: null,
+          ip: null,
+          can: { reset: false, download: false },
+        })
+        for (const binding of state.bindings) {
           // A board follows its adapter: by the port it was registered on, by the
           // alias, or (a replug renamed the port) by the adapter's stable id — but
           // that last step only when the id tells the adapter apart from every
           // other one (it carries a USB serial number); two identical adapters
           // without one are followed by name only. A learned name is kept, so the
           // console and the slot follow it too.
-          const port = byPort.get(binding.port)
-            ?? list.find(item => item.alias === binding.port)
-            ?? (binding.uid && uniqueIdentity(binding.uid) ? list.find(item => item.uid === binding.uid) : undefined)
-          if (port && port.id !== binding.port) {
-            binding.port = port.id
-            if (port.uid) binding.uid = port.uid
-            registry.save(lab, bonds())
+          const port = matchPort(list, { id: binding.port, uid: binding.uid })
+          if (port) {
+            // A port the bridge lists but closed on purpose is not a board; the
+            // binding stays, so sharing the port again restores the same board.
+            if (!isShared(port)) continue
+            if (port.id !== binding.port || (port.uid && port.uid !== binding.uid)) {
+              binding.port = port.id
+              if (port.uid) binding.uid = port.uid
+            }
+            bound.add(port.id)
+            devices.push(deviceOf(port, binding.name, binding))
+            continue
           }
-          // A registered port the bridge no longer shares is not reported; the board vanishes until it is back.
-          if (!port) continue
-          devices.push({
-            name: binding.name,
-            // One serial port is one board. The slot is the port as a person sees it
-            // in nyaterm (its alias, else the hardware name), so renaming the port in
-            // nyaterm changes what the page shows here; the board's name stays
-            // boardlab's, and the hardware id stays the backend's address. The leading
-            // `nyaterm/` is the host segment: core spells a lab's slot as
-            // `<lab>/<slot>`, so the page groups these under `<lab>` with host `nyaterm`,
-            // and two nyaterm labs each keep their own `<lab>/nyaterm/<port>`.
-            slot: `nyaterm/${port.alias || port.id}`,
-            address: port.id,
-            model: binding.model ?? null,
-            soc: binding.soc ?? null,
-            host: null,
-            serialPort: port.alias ? `${port.alias} (${port.id})` : port.id,
-            serialConnected: port.state === 'open',
-            online: false,
-            downloadUsbPath: null,
-            ip: null,
-            // Nothing resets or downloads to a console-only board; the stubs below refuse anyway.
-            can: { reset: false, download: false },
-          })
+          // Not listed under its id: a closed port is still listed (shared:false),
+          // so no board; an unplugged port is in `gone` and stays as an offline board.
+          if (listed.has(binding.port)) continue
+          const record = resolved.gone.find(item => item.id === binding.port
+            || !!(binding.uid && uniqueIdentity(binding.uid) && item.uid === binding.uid))
+          if (!record) continue
+          bound.add(record.id)
+          devices.push(offlineOf(record, binding.name, binding))
         }
-        // Every port the bridge shares is a board, named already or not: nyaterm
-        // has a serial port, so it has a board — it can be read and typed on, just
-        // not reset, put in a download mode or flashed. A port nobody named here is
-        // reported under its own name in nyaterm (the alias, else the hardware name,
-        // else a slug), so it is a real, renameable board from the first listing —
-        // never an empty slot a person has to register before it takes a name.
-        for (const port of list) {
-          if (bound.has(port.id)) continue
-          devices.push({
-            // A boardlab name takes no `/`: a device path (`/dev/ttyUSB0`) travels
-            // as a slug, with the raw id in `address`.
-            name: port.alias || slotName(port.id),
-            address: port.id,
-            slot: `nyaterm/${port.alias || port.id}`,
-            model: null,
-            soc: null,
-            host: null,
-            serialPort: port.id,
-            serialConnected: port.state === 'open',
-            online: false,
-            downloadUsbPath: null,
-            ip: null,
-            // Console-only until someone tells it more; the stubs below refuse anyway.
-            can: { reset: false, download: false },
-          })
+        // Every shared port is a board, named already or not: nyaterm has a serial
+        // port, so it has a board — it can be read and typed on, just not reset,
+        // put in a download mode or flashed. A port nobody named here is reported
+        // under its own name in nyaterm (the alias, else the hardware name, else a
+        // slug), so it is a real, renameable board from the first listing — never
+        // an empty slot a person has to register before it takes a name.
+        for (const { port, record } of resolved.present) {
+          if (bound.has(port.id) || isIgnored(ignored, record)) continue
+          devices.push(deviceOf(port, port.alias || slotName(port.id)))
         }
+        // A port seen before and gone now stays as an offline board: unplugging a
+        // board does not delete it from the lab.
+        for (const record of resolved.gone) {
+          if (bound.has(record.id) || isIgnored(ignored, record)) continue
+          devices.push(offlineOf(record, record.alias || slotName(record.id)))
+        }
+        registry.save(lab, state)
         return devices
       },
-      async remove(_config, device) { registry.forget(lab, device) },
+      async remove(config, device) {
+        const nyaterm = nyatermOf(config)
+        const state = bonds()
+        const binding = state.bindings.find(item => item.name === device || item.port === device)
+        const observed = state.observed.find(item => item.id === device)
+          ?? (binding ? findObserved(state.observed, { id: binding.port, uid: binding.uid }) : undefined)
+        const port = binding?.port ?? observed?.id ?? device
+        const uid = binding?.uid ?? observed?.uid ?? null
+        // Removing the board is the user's "close this port": the bridge stops
+        // sharing it at once and its desktop closes the port's tabs and saves it.
+        const answer = await request(nyaterm, 'PUT', `/v1/ports/${encodePort(port)}/share`, { body: JSON.stringify({ shared: false }) })
+        if (answer.status >= 200 && answer.status < 300) {
+          // Closed in nyaterm; the board and its observed record go below.
+        } else if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
+          // An older bridge has no share route: remember the port here so it does
+          // not come back as an unregistered board until it is registered again.
+          registry.ignore(lab, port, uid)
+        } else {
+          let detail = answer.body
+          try { detail = (JSON.parse(answer.body) as { error?: string }).error ?? answer.body } catch { /* as it is */ }
+          throw new BoardError('hardware', `nyaterm 串口桥关不掉 ${port}：${detail || `HTTP ${answer.status}`}`)
+        }
+        registry.forget(lab, { id: port, uid })
+      },
     },
 
     // The ways a person registers a board here: pick a shared port, name it. The bridge resets nothing,
@@ -458,20 +539,23 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
       async methods(config): Promise<DiscoveryMethod[]> {
         const nyaterm = nyatermOf(config)
         const { ports } = await json<{ ports?: SharedPort[] }>(nyaterm, 'GET', '/v1/ports')
-        const free = (ports ?? []).filter(port => !bonds().bindings.some(binding => binding.port === port.id))
+        const list = (ports ?? []).filter(port => typeof port?.id === 'string' && port.id)
+        const state = bonds()
+        const ignored = supportsSharing(list) ? [] : state.ignored
+        const free = list.filter(port => !state.bindings.some(binding => binding.port === port.id) && !isIgnored(ignored, { id: port.id, uid: port.uid }))
         return [{
           id: 'register',
           title: '登记一个共享的串口',
           about: free.length
-            ? '选一个还没登记的串口，给它起个板名。登记后它按这块扳子出现在列表里，读和打字都走 nyaterm 共享的那个串口。'
-            : '这个桥上每个串口都已经登记了；nyaterm 那边新共享一个串口后会出现在这里。',
+            ? '选一个串口，给它起个板名。没共享的串口登记时会自动重新共享给 boardlab。登记后它按这块板子出现在列表里，读和打字都走 nyaterm 共享的那个串口。'
+            : '这个桥上每个串口都已经登记了；nyaterm 那边打开一个串口后会出现在这里。',
           compose: true,
           fields: [
             {
               id: 'port', label: '串口', kind: 'choice', required: true,
               initial: free.length === 1 ? free[0]!.id : null,
-              options: free.map(port => ({ value: port.id, label: `${port.alias ? `${port.alias} = ` : ''}${port.id}${port.detail ? `（${port.detail}）` : ''}${port.state === 'open' ? ' · 已打开' : ''}` })),
-              note: free.length ? null : '没有还没登记的串口：在 nyaterm 的「串口」面板里勾上共享，或者先移除一块已经登记的板子。',
+              options: free.map(port => ({ value: port.id, label: `${port.alias ? `${port.alias} = ` : ''}${port.id}${port.detail ? `（${port.detail}）` : ''}${!isShared(port) ? ' · 未共享' : ''}${port.state === 'open' ? ' · 已打开' : ''}` })),
+              note: free.length ? null : '没有还没登记的串口：在 nyaterm 的「串口」面板里打开要共享的串口，或者先移除一块已经登记的板子。',
             },
             { id: 'name', label: '板名', kind: 'text', required: true, placeholder: '例：bench-a、k3-alpha', note: '只能用字母、数字和 . _ -。nyaterm 里给串口改的名字会显示成槽位，板名由 boardlab 管，两者不冲突。' },
             { id: 'model', label: '型号（可选）', kind: 'text', required: false, placeholder: '例：k3-com260-ifx-8g' },
@@ -483,8 +567,12 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
         if (method !== 'register') throw new Error(`nyaterm 后端没有发现方法 ${method}`)
         // A scan here registers nothing by itself (only a person naming a port does), so it lists what is there.
         const { ports } = await json<{ ports?: SharedPort[] }>(nyatermOf(config), 'GET', '/v1/ports')
-        const free = (ports ?? []).filter(port => !bonds().bindings.some(binding => binding.port === port.id))
-        progress(free.length ? `这个桥共享了 ${ports?.length ?? 0} 个串口，其中 ${free.length} 个还没登记：用「登记一个共享的串口」给它们起名。` : '这个桥的串口都已登记。')
+        const list = (ports ?? []).filter(port => typeof port?.id === 'string' && port.id)
+        const free = list.filter(port => !bonds().bindings.some(binding => binding.port === port.id))
+        const closed = free.filter(port => !isShared(port)).length
+        progress(free.length
+          ? `这个桥列出了 ${list.length} 个串口，其中 ${free.length} 个还没登记${closed ? `（${closed} 个未共享）` : ''}：用「登记一个共享的串口」给它们起名。`
+          : '这个桥的串口都已登记。')
         return { message: free.length ? `还有 ${free.length} 个串口没登记` : '每个串口都登记了', found: [] }
       },
       async register(_config, finding, name) {
@@ -501,8 +589,23 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
         if (!name) throw new Error('登记一块板子要给它起个名字')
         if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) throw new Error('板名只能用字母、数字和 . _ -，最长 64')
         if (bonds().bindings.some(binding => binding.name === name && binding.port !== port)) throw new Error(`已经有板子叫 ${name}`)
-        const { ports } = await json<{ ports?: SharedPort[] }>(nyatermOf(config), 'GET', '/v1/ports')
-        const uid = (ports ?? []).find(item => item.id === port)?.uid ?? null
+        const nyaterm = nyatermOf(config)
+        const { ports } = await json<{ ports?: SharedPort[] }>(nyaterm, 'GET', '/v1/ports')
+        const found = (ports ?? []).find(item => item.id === port)
+        if (found && !isShared(found)) {
+          // Closed in nyaterm (or removed from boardlab earlier): registering the
+          // port as a board shares it again.
+          const answer = await request(nyaterm, 'PUT', `/v1/ports/${encodePort(port)}/share`, { body: JSON.stringify({ shared: true }) })
+          if (answer.status < 200 || answer.status >= 300) {
+            if (answer.status !== 404 && answer.status !== 405 && answer.status !== 501) {
+              let detail = answer.body
+              try { detail = (JSON.parse(answer.body) as { error?: string }).error ?? answer.body } catch { /* as it is */ }
+              throw new BoardError('hardware', `nyaterm 串口桥共享不了 ${port}：${detail || `HTTP ${answer.status}`}`)
+            }
+          }
+          registry.unignore(lab, { id: port, uid: found.uid ?? null })
+        }
+        const uid = found?.uid ?? null
         registry.bind(lab, { name, port, model: values.model?.trim() || null, soc: values.soc?.trim() || null, uid })
         return { name, message: `登记了 ${name}：串口 ${port}${values.model?.trim() ? `，型号 ${values.model.trim()}` : ''}` }
       },
@@ -522,8 +625,8 @@ function nyatermBackend(lab: string, registry: Registry): Backend {
         // A port nobody named yet is still a board: renaming it makes the first
         // record, so the new name is where the board lives from now on (it would
         // otherwise fall back to its auto name on the next listing).
-        const uid = (await json<{ ports?: SharedPort[] }>(nyatermOf(config), 'GET', '/v1/ports'))
-          .ports?.find(item => item.id === port)?.uid ?? null
+        const list = (await json<{ ports?: SharedPort[] }>(nyatermOf(config), 'GET', '/v1/ports')).ports ?? []
+        const uid = list.find(item => item.id === port)?.uid ?? findObserved(bonds().observed, { id: port })?.uid ?? null
         registry.bind(lab, { name: to, port, uid })
         return { device: to, message: `${target.device} → ${to}（串口 ${port}）` }
       },
