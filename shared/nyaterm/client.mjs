@@ -32,3 +32,8 @@ export function requestText(baseUrl, token, method, path, init = {}) {
     req.end()
   })
 }
+
+/** Share or stop sharing one port with boardlab (`PUT /v1/ports/<port>/share`); an older bridge answers 404. */
+export function setPortShared(baseUrl, token, port, shared) {
+  return requestText(baseUrl, token, 'PUT', `/v1/ports/${encodePort(port)}/share`, { body: JSON.stringify({ shared: !!shared }) })
+}
