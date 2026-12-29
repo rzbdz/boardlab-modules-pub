@@ -1,13 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { createServer, request } from 'node:http'
-import { existsSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { encodePort, requestText, nyatermHeaders } from '../../../shared/nyaterm/client.mjs'
+import { applyPorts, isIgnored, isShared, supportsSharing } from '../../../shared/nyaterm/policy.mjs'
 
 const config = (() => { try { return JSON.parse(process.env.BOARDLAB_MODULE_CONFIG ?? '{}') } catch { return {} } })()
 const baseUrl = String(config.url ?? process.env.NYATERM_URL ?? '').replace(/\/+$/, '')
 const token = config.token ?? process.env.NYATERM_TOKEN ?? null
 const socketPath = process.env.BOARDLAB_MODULE_SOCKET ?? join(process.env.BOARDS_MODULE_DATA_DIR ?? '/tmp', 'nyaterm.sock')
+// What this adapter remembers of the shared ports it has seen (so an unplugged
+// port stays an offline board) and of ports removed on an older bridge (which
+// has no share route to close them).
+const stateFile = join(process.env.BOARDS_MODULE_DATA_DIR ?? dirname(socketPath), 'nyaterm-state.json')
 const leases = new Map()
 const gates = new Map()
 const streams = new Map()
@@ -16,6 +21,29 @@ const server = createServer((req, res) => { void route(req, res) })
 const json = (res, status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
 const sendSse = (res, event, value) => res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`)
 const slug = value => String(value).split(/[\\/]/).filter(Boolean).at(-1)?.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '') || 'port'
+
+function loadState() {
+  try {
+    const raw = JSON.parse(readFileSync(stateFile, 'utf8'))
+    return {
+      observed: Array.isArray(raw?.observed) ? raw.observed : [],
+      ignored: Array.isArray(raw?.ignored) ? raw.ignored : [],
+    }
+  } catch {
+    return { observed: [], ignored: [] }
+  }
+}
+
+function saveState(state) {
+  try {
+    mkdirSync(dirname(stateFile), { recursive: true })
+    const temp = `${stateFile}.new`
+    writeFileSync(temp, JSON.stringify(state, null, 2))
+    renameSync(temp, stateFile)
+  } catch {
+    // A state write failure keeps the adapter running; the next listing rebuilds from the bridge.
+  }
+}
 
 async function requestJson(method, path, body, headers = {}) {
   if (!baseUrl) throw Object.assign(new Error('nyaterm URL is not configured'), { status: 400, code: 'invalid' })
@@ -29,38 +57,95 @@ async function requestJson(method, path, body, headers = {}) {
   return parsed
 }
 
+/** Ask the bridge to share or close one port. `supported: false` means an older bridge without the share route. */
+async function sharePort(port, shared) {
+  if (!baseUrl) throw Object.assign(new Error('nyaterm URL is not configured'), { status: 400, code: 'invalid' })
+  const answer = await requestText(baseUrl, token, 'PUT', `/v1/ports/${encodePort(port)}/share`, { body: JSON.stringify({ shared }) })
+  if (answer.status >= 200 && answer.status < 300) return { supported: true }
+  if (answer.status === 404 || answer.status === 405 || answer.status === 501) return { supported: false }
+  let detail = answer.body
+  try { detail = JSON.parse(answer.body).error ?? answer.body } catch {}
+  throw Object.assign(new Error(detail || `nyaterm returned HTTP ${answer.status}`), { status: 502, code: 'hardware' })
+}
+
 async function ports() {
   const result = await requestJson('GET', '/v1/ports')
   return Array.isArray(result.ports) ? result.ports.filter(port => typeof port.id === 'string') : []
 }
 
+function boardRow(port, name, lease) {
+  const online = port.state !== 'error'
+  return {
+    name,
+    slot: `nyaterm/${port.alias || port.id}`,
+    serial: port.uid ?? null,
+    product: port.detail ?? null,
+    baseMac: null,
+    soc: null,
+    notes: port.note ?? null,
+    source: 'remote',
+    mode: online ? 'normal' : 'unknown',
+    lastSeenAt: null,
+    chips: [{ board: name, die: 'die0', serialPath: `nyaterm:${port.id}`, baud: Number(port.baud) || 115200, alias: port.id, online, usbId: port.usb ?? null, downloadUsbPath: null, lastSeenAt: null, gateError: null }],
+    lease: lease ? { id: lease.id, board: name, holder: lease.holder, purpose: lease.purpose, startedAt: lease.startedAt, status: 'held', endedAt: null, endReason: null } : null,
+    waiters: [],
+    lab: null,
+    remote: { moduleId: 'nyaterm', peerId: 'nyaterm', peerLabel: 'nyaterm', remoteBoard: port.id, remoteSlot: null, connected: online, canReset: false, canFastboot: false, permissions: { consoleRead: true, control: false, ramBoot: false, flash: false, steal: false } },
+  }
+}
+
+function offlineRow(record, name, lease) {
+  return {
+    name,
+    slot: `nyaterm/${record.alias || record.id}`,
+    serial: record.uid ?? null,
+    product: null,
+    baseMac: null,
+    soc: null,
+    notes: null,
+    source: 'remote',
+    mode: 'unknown',
+    lastSeenAt: null,
+    chips: [{ board: name, die: 'die0', serialPath: `nyaterm:${record.id}`, baud: 115200, alias: record.id, online: false, usbId: null, downloadUsbPath: null, lastSeenAt: null, gateError: null }],
+    lease: lease ? { id: lease.id, board: name, holder: lease.holder, purpose: lease.purpose, startedAt: lease.startedAt, status: 'held', endedAt: null, endReason: null } : null,
+    waiters: [],
+    lab: null,
+    remote: { moduleId: 'nyaterm', peerId: 'nyaterm', peerLabel: 'nyaterm', remoteBoard: record.id, remoteSlot: null, connected: false, canReset: false, canFastboot: false, permissions: { consoleRead: true, control: false, ramBoot: false, flash: false, steal: false } },
+  }
+}
+
 async function boardRows() {
   const list = await ports()
+  const state = loadState()
+  // Only shared ports are boards. A port the bridge lists as not shared
+  // (`shared: false`) is closed on purpose; a port it does not list at all was
+  // seen before and stays as an offline board until it is plugged back.
+  const resolved = applyPorts(state.observed, list, Date.now())
+  const sharing = supportsSharing(list)
+  const ignored = sharing ? [] : state.ignored
+  if (JSON.stringify(resolved.observed) !== JSON.stringify(state.observed)) {
+    state.observed = resolved.observed
+    saveState(state)
+  }
   const used = new Set()
-  return list.map(port => {
-    let name = `nyaterm-${slug(port.alias || port.id)}`
-    if (used.has(name)) name = `${name}-${slug(port.id)}`
+  const unique = base => {
+    let name = base
+    if (used.has(name)) name = `${name}-${slug(base)}`
     used.add(name)
-    const lease = leases.get(name)
-    const online = port.state === 'open'
-    return {
-      name,
-      slot: `nyaterm/${port.alias || port.id}`,
-      serial: port.uid ?? null,
-      product: port.detail ?? null,
-      baseMac: null,
-      soc: null,
-      notes: port.note ?? null,
-      source: 'remote',
-      mode: online ? 'normal' : 'unknown',
-      lastSeenAt: null,
-      chips: [{ board: name, die: 'die0', serialPath: `nyaterm:${port.id}`, baud: Number(port.baud) || 115200, alias: port.id, online, usbId: port.usb ?? null, downloadUsbPath: null, lastSeenAt: null, gateError: null }],
-      lease: lease ? { id: lease.id, board: name, holder: lease.holder, purpose: lease.purpose, startedAt: lease.startedAt, status: 'held', endedAt: null, endReason: null } : null,
-      waiters: [],
-      lab: null,
-      remote: { moduleId: 'nyaterm', peerId: 'nyaterm', peerLabel: 'nyaterm', remoteBoard: port.id, remoteSlot: null, connected: true, canReset: false, canFastboot: false, permissions: { consoleRead: true, control: false, ramBoot: false, flash: false, steal: false } },
-    }
-  })
+    return name
+  }
+  const rows = []
+  for (const { port, record } of resolved.present) {
+    if (isIgnored(ignored, record)) continue
+    const name = unique(`nyaterm-${slug(port.alias || port.id)}`)
+    rows.push(boardRow(port, name, leases.get(name)))
+  }
+  for (const record of resolved.gone) {
+    if (isIgnored(ignored, record)) continue
+    const name = unique(`nyaterm-${slug(record.alias || record.id)}`)
+    rows.push(offlineRow(record, name, leases.get(name)))
+  }
+  return rows
 }
 
 async function findPort(board) {
@@ -140,7 +225,7 @@ async function route(req, res) {
       const publish = async () => {
         try {
           const list = await ports()
-          if (consoleEvents) sendSse(res, 'online', { aliases: list.filter(port => port.state === 'open').map(port => port.id) })
+          if (consoleEvents) sendSse(res, 'online', { aliases: list.filter(port => isShared(port) && port.state !== 'error').map(port => port.id) })
           else sendSse(res, 'changed', {})
         } catch (error) { sendSse(res, 'error', { message: error.message }) }
       }
@@ -170,6 +255,27 @@ async function route(req, res) {
       return json(res, 200, { ok: true })
     }
     if (req.method === 'POST' && url.pathname === '/boards/unqueue') return json(res, 200, { ok: true })
+    if (req.method === 'POST' && url.pathname === '/boards/remove') {
+      const body = await bodyOf(req)
+      const { row, port } = await findPort(body.board)
+      const state = loadState()
+      const record = state.observed.find(item => item.id === port) ?? state.observed.find(item => item.uid && row.chips[0].serial === item.uid)
+      const uid = record?.uid ?? row.chips[0].serial ?? null
+      // Removing a board closes its port in nyaterm: the bridge stops sharing it
+      // at once and its desktop closes the port's tabs and saves the setting.
+      const answer = await sharePort(port, false)
+      if (!answer.supported) {
+        // An older bridge has no share route: keep the port hidden here until it is shared again.
+        state.ignored = [...state.ignored.filter(item => item.id !== port), { id: port, ...(uid ? { uid } : {}), at: Date.now() }]
+      }
+      state.observed = state.observed.filter(item => item.id !== port && !(uid && item.uid === uid))
+      saveState(state)
+      leases.delete(row.name)
+      gates.delete(port)
+      for (const stream of streams.get(port) ?? []) stream.destroy()
+      streams.delete(port)
+      return json(res, 200, { ok: true })
+    }
     if (req.method === 'POST' && url.pathname === '/boards/send') {
       const body = await bodyOf(req)
       const { row, port } = await findPort(body.board)
@@ -195,7 +301,7 @@ async function route(req, res) {
     if (req.method === 'POST' && url.pathname === '/console/start') {
       const body = await bodyOf(req)
       const alias = body.alias ?? body.adapter?.link
-      if (typeof alias !== 'string' || !(await ports()).some(port => port.id === alias || port.alias === alias)) return json(res, 404, { error: 'nyaterm port not found', code: 'not-found' })
+      if (typeof alias !== 'string' || !(await ports()).some(port => isShared(port) && (port.id === alias || port.alias === alias))) return json(res, 404, { error: 'nyaterm port not found', code: 'not-found' })
       return json(res, 200, { alias })
     }
     if (req.method === 'POST' && url.pathname === '/console/stop') {

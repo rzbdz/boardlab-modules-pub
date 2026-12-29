@@ -2,7 +2,7 @@
   "id": "nyaterm",
   "name": "nyaterm shared serial ports",
   "category": "boards",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Expose shared nyaterm serial ports as console-only external boards.",
   "entry": "node index.mjs",
   "contracts": [],
