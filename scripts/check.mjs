@@ -16,6 +16,9 @@ import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const fail = message => { console.error(`!! ${message}`); process.exit(1) }
+const targetIndex = process.argv.indexOf('--target')
+const target = targetIndex < 0 ? 'better-boardlab' : process.argv[targetIndex + 1]
+if (!['better-boardlab', 'boardlab-mainline'].includes(target)) fail(`unknown target: ${target}`)
 
 // The core this market is written against: beside it as a checkout, a distribution's core submodule (this market is a
 // sibling of the distribution's checkout), or wherever BOARDLAB_CORE names it.
@@ -23,6 +26,29 @@ const candidates = [process.env.BOARDLAB_CORE, join(root, '..', 'better-boardlab
 const checker = candidates.filter(Boolean).map(dir => join(dir, 'scripts', 'check-architecture.mjs')).find(path => existsSync(path))
 if (!checker) fail('没有 boardlab-core 的检查器：把这个市场检出在 better-boardlab 旁边，或设置 BOARDLAB_CORE')
 execFileSync(process.execPath, [checker, root], { stdio: 'inherit' })
+
+if (target === 'boardlab-mainline') {
+  const targetRoot = join(root, 'targets', target)
+  const packageRoot = join(root, '.build', target)
+  const modules = readdirSync(targetRoot).filter(name => statSync(join(targetRoot, name), { throwIfNoEntry: false })?.isDirectory())
+  const problems = []
+  for (const name of modules) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(targetRoot, name, 'manifest.json'), 'utf8'))
+      const entry = typeof manifest.entry === 'string' ? manifest.entry.split(/\s+/).at(-1) : null
+      if (manifest.id !== name) problems.push(`${name}: manifest id mismatch`)
+      if (!entry || !existsSync(join(targetRoot, name, entry))) problems.push(`${name}: entry is missing`)
+      if (!Array.isArray(manifest.capabilities)) problems.push(`${name}: capabilities must be an array`)
+      if (new Set(manifest.capabilities ?? []).size !== (manifest.capabilities ?? []).length) problems.push(`${name}: duplicate capabilities`)
+      const packagedManifest = JSON.parse(readFileSync(join(packageRoot, name, 'manifest.json'), 'utf8'))
+      if (packagedManifest.id !== name || packagedManifest.entry !== 'node index.mjs') problems.push(`${name}: package manifest is invalid`)
+      if (!existsSync(join(packageRoot, name, 'index.mjs'))) problems.push(`${name}: bundled package entry is missing`)
+    } catch (error) { problems.push(`${name}: ${error.message}`) }
+  }
+  if (problems.length) { for (const problem of problems) console.error(`!! ${problem}`); process.exit(1) }
+  console.log(`mainline target: ${modules.length} modules checked`)
+  process.exit(0)
+}
 
 // The manifest is the market's claim about itself: every module it names is a directory with the entry it names, and
 // every directory that is a module is in it (a directory with an entry and no manifest line is a module nobody can

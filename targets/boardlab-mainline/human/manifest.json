@@ -1,0 +1,18 @@
+{
+  "id": "human",
+  "name": "Human requests",
+  "category": "workflow",
+  "version": "0.1.0",
+  "description": "Create durable requests for a person and read their answers.",
+  "entry": "node index.mjs",
+  "contracts": ["module.request-answer@1"],
+  "capabilities": [],
+  "mcp": {
+    "tools": [
+      { "name": "ask", "description": "Ask a person to perform a task", "inputSchema": { "type": "object", "properties": { "title": { "type": "string", "minLength": 1 }, "body": { "type": "string", "minLength": 1 }, "timeoutMs": { "type": "integer", "minimum": 1000 } }, "required": ["title", "body"], "additionalProperties": false } },
+      { "name": "read", "description": "Read a human request and its answer", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "minLength": 1 } }, "required": ["id"], "additionalProperties": false }, "readOnlyHint": true },
+      { "name": "cancel", "description": "Cancel one of this module's human requests", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "minLength": 1 } }, "required": ["id"], "additionalProperties": false } }
+    ]
+  },
+  "ui": { "title": "Human requests", "description": "Create durable requests for people at the bench.", "actions": [{ "id": "ask", "label": "Ask a person" }, { "id": "read", "label": "Read a request" }, { "id": "cancel", "label": "Cancel a request" }] }
+}

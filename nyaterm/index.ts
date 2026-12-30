@@ -32,10 +32,11 @@
  * built-in fetch's WASM response parser on ordinary headers like `Date`, while the plain
  * HTTP client is fine. A backend that owns no HTTP runtime runs everywhere its boardd does.
  */
-import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
+import { request as httpRequest } from 'node:http'
 import { readFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { BoardError, BOOT_MARKS, bootStartLine, findBootLines, readLog, type Backend, type BootMark, type ConsoleSession, type LabConfig, type LabDevice, type LogQuery, type LogRange, type DiscoveryMethod, type Module, type PluginContext } from 'boardlab'
+import { encodePort, nyatermHeaders, requestText } from '../shared/nyaterm/client.mjs'
 
 /** One port nyaterm shares (`GET /v1/ports`). */
 interface SharedPort {
@@ -88,37 +89,15 @@ const nyatermOf = (config: LabConfig): NyaTerm => {
 /** Boardlab's holder, as the nyaterm window shows it (`boardlab: alice`). */
 const presenceOf = (config: LabConfig): string => `boardlab${config.username ? `: ${config.username}` : ''}`
 
-const headers = (nyaterm: NyaTerm, extra: Record<string, string> = {}): Record<string, string> => ({
-  accept: 'application/json',
-  ...(nyaterm.token ? { authorization: `Bearer ${nyaterm.token}` } : {}),
-  ...extra,
-})
-
 /**
  * One HTTP request through `node:http`, its body collected as text. `fetch` is not used on
  * purpose (see the module comment): the plain client is what every boardd's Node runs
  * correctly.
  */
-function request(nyaterm: NyaTerm, method: string, path: string, init: { body?: string, headers?: Record<string, string>, signal?: AbortSignal } = {}): Promise<{ status: number, body: string, stream?: IncomingMessage }> {
-  return new Promise((resolve, reject) => {
-    const target = new URL(`${nyaterm.url}${path}`)
-    const req = httpRequest({
-      hostname: target.hostname,
-      port: target.port || 80,
-      path: `${target.pathname}${target.search}`,
-      method,
-      headers: headers(nyaterm, { ...(init.body !== undefined ? { 'content-type': 'application/json' } : {}), ...init.headers }),
-      signal: init.signal,
-    }, response => {
-      if (init.signal?.aborted) { response.destroy(); return }
-      const chunks: Buffer[] = []
-      response.on('data', (chunk: Buffer) => chunks.push(chunk))
-      response.on('end', () => resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
-      response.on('error', reject)
-    })
-    req.on('error', error => reject((error as NodeJS.ErrnoException).code === 'ABORT_ERR' ? error : new BoardError('hardware', `连不上 nyaterm 串口桥 ${nyaterm.url}：${error.message}`)))
-    if (init.body !== undefined) req.write(init.body)
-    req.end()
+function request(nyaterm: NyaTerm, method: string, path: string, init: { body?: string, headers?: Record<string, string>, signal?: AbortSignal } = {}) {
+  return requestText(nyaterm.url, nyaterm.token, method, path, init).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ABORT_ERR') throw error
+    throw new BoardError('hardware', `连不上 nyaterm 串口桥 ${nyaterm.url}：${(error as Error).message}`)
   })
 }
 
@@ -163,8 +142,6 @@ function slotName(port: string): string {
 }
 
 /** The encoded port segment of a URL (`/dev/ttyUSB0` travels as one segment). */
-const encodePort = (port: string): string => encodeURIComponent(port)
-
 type Frame =
   | { t: 'hello', port: string, device?: string, baud?: number, stamp?: string }
   | { t: 'history', lines: string[] }
@@ -238,7 +215,7 @@ async function openConsole(nyaterm: NyaTerm, port: string, name: string, label: 
     port: target.port || 80,
     path: `${target.pathname}${target.search}`,
     method: 'GET',
-    headers: headers(nyaterm, { accept: 'application/x-ndjson', [PRESENCE_HEADER]: label }),
+    headers: nyatermHeaders(nyaterm.token, { accept: 'application/x-ndjson', [PRESENCE_HEADER]: label }),
     signal: controller.signal,
   }, response => {
     if ((response.statusCode ?? 0) < 200 || (response.statusCode ?? 0) >= 300) {

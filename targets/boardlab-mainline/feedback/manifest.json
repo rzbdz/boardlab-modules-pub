@@ -1,0 +1,18 @@
+{
+  "id": "feedback",
+  "name": "Feedback inbox",
+  "category": "community",
+  "version": "0.1.0",
+  "description": "Durable feedback submitted by BoardLab users and agents.",
+  "entry": "node index.mjs",
+  "contracts": ["module.state@1"],
+  "capabilities": [],
+  "mcp": {
+    "tools": [
+      { "name": "submit", "description": "Submit feedback about BoardLab", "inputSchema": { "type": "object", "properties": { "body": { "type": "string", "minLength": 1 }, "subject": { "type": "string" }, "kind": { "type": "string", "enum": ["bug", "api", "design", "feature", "other"] }, "context": {} }, "required": ["body"], "additionalProperties": false }, "destructiveHint": false },
+      { "name": "list", "description": "List feedback items", "inputSchema": { "type": "object", "properties": { "status": { "type": "string", "enum": ["open", "fixed", "declined", "all"] }, "limit": { "type": "integer", "minimum": 1 } }, "additionalProperties": false }, "readOnlyHint": true },
+      { "name": "resolve", "description": "Resolve or reopen a feedback item", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "minLength": 1 }, "status": { "type": "string", "enum": ["open", "fixed", "declined"] }, "resolution": { "type": "string" } }, "required": ["id", "status"], "additionalProperties": false } }
+    ]
+  },
+  "ui": { "title": "Feedback", "description": "Submit and review durable feedback items.", "actions": [{ "id": "inbox", "label": "Show open feedback" }] }
+}

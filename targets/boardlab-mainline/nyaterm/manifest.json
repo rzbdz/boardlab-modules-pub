@@ -1,0 +1,12 @@
+{
+  "id": "nyaterm",
+  "name": "nyaterm shared serial ports",
+  "category": "boards",
+  "version": "0.2.0",
+  "description": "Expose shared nyaterm serial ports as console-only external boards.",
+  "entry": "node index.mjs",
+  "contracts": [],
+  "capabilities": ["external-boards", "console-backend"],
+  "exclusiveGroup": "console-backend",
+  "ui": { "title": "nyaterm", "description": "共享的 nyaterm 串口", "editMode": true, "fields": [{ "key": "url", "label": "nyaterm 串口桥地址", "type": "text", "required": true }, { "key": "token", "label": "桥的令牌", "type": "password", "required": false }] }
+}

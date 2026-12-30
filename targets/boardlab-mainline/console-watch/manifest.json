@@ -1,0 +1,25 @@
+{
+  "id": "console-watch",
+  "name": "Console watch",
+  "category": "monitoring",
+  "version": "0.1.0",
+  "description": "Poll read-only console history for configured patterns and raise generic alerts.",
+  "entry": "node index.mjs",
+  "contracts": ["module.state@1", "module.events@1"],
+  "capabilities": [],
+  "mcp": {
+    "tools": [
+      { "name": "create", "description": "Create a console watcher", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "minLength": 1 }, "title": { "type": "string" }, "boards": { "type": "array", "items": { "type": "string" } }, "pattern": { "type": "string", "minLength": 1 }, "mode": { "type": "string", "enum": ["line", "absent"] }, "silentMs": { "type": "integer", "minimum": 1000 } }, "required": ["id", "boards", "pattern"], "additionalProperties": false } },
+      { "name": "list", "description": "List console watchers", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }, "readOnlyHint": true },
+      { "name": "start", "description": "Start a console watcher", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "minLength": 1 } }, "required": ["id"], "additionalProperties": false } },
+      { "name": "stop", "description": "Stop a console watcher", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "minLength": 1 } }, "required": ["id"], "additionalProperties": false } }
+    ]
+  },
+  "ui": {
+    "title": "Console watch",
+    "description": "Read-only matching against board console history.",
+    "editMode": true,
+    "fields": [{ "key": "basePath", "label": "BoardLab base path", "type": "string", "optional": true, "placeholder": "/boardlab-mainline" }],
+    "actions": [{ "id": "list", "label": "List watchers" }, { "id": "create", "label": "Create a watcher" }, { "id": "start", "label": "Start a watcher" }, { "id": "stop", "label": "Stop a watcher" }]
+  }
+}

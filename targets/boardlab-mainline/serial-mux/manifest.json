@@ -1,0 +1,12 @@
+{
+  "id": "serial-mux",
+  "name": "serial-mux console backend",
+  "category": "console",
+  "version": "0.1.0",
+  "description": "Expose local serial-mux daemons through the generic console-backend contract.",
+  "entry": "node index.mjs",
+  "contracts": [],
+  "capabilities": ["console-backend"],
+  "exclusiveGroup": "console-backend",
+  "ui": { "title": "serial-mux", "description": "本机 serial-mux 串口桥", "editMode": true, "fields": [{ "key": "home", "label": "serial-mux 目录", "type": "text", "required": false }] }
+}

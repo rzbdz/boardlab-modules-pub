@@ -18,5 +18,5 @@ export default defineConfig({
       { find: /^boardlab$/, replacement: resolve(boardlab, 'core/src/sdk.ts') },
     ],
   },
-  test: { include: ['*/test.ts', '*/ui.test.ts', '*/*.test.ts'], environment: 'node' },
+  test: { include: ['*/test.ts', '*/ui.test.ts', '*/*.test.ts', '**/*.test.mjs'], environment: 'node' },
 })
