@@ -34,7 +34,49 @@ node scripts/check.mjs --target boardlab-mainline
 ```
 
 The mainline build writes self-contained module packages with `manifest.json` and a bundled `index.mjs` under
-`.build/boardlab-mainline/<module>/`; these directories are suitable package roots for local registry generation.
+`.build/boardlab-mainline/<module>/`.
+
+### Prepare the mainline remote registry
+
+The offline preparation command packages the built mainline modules, writes a complete `schemaVersion: 1` registry,
+and records each archive's SHA-256. Tar entries have sorted names, fixed timestamps and ownership, normalized modes,
+and gzip metadata is omitted, so repeated builds from the same inputs produce identical files. The builder needs GNU
+`tar` and `gzip`.
+
+GitHub Releases is the configured publication layout for this repository. Each registry publication uses a new,
+versioned release tag; its tarballs have module-version filenames, and the registry points at that release's immutable
+assets. The consumer can use GitHub's stable latest-release asset URL for the index. GitHub Pages is not enabled for
+this repository, and no releases currently exist.
+
+After merging the registry tooling to `main`, prepare and inspect a release locally (the commands below do not run as
+part of preparation):
+
+```sh
+node build.mjs --target boardlab-mainline
+node scripts/check.mjs --target boardlab-mainline
+TAG=mainline-registry-2026-12-28
+node scripts/registry.mjs --base-url "https://github.com/rzbdz/boardlab-modules-pub/releases/download/$TAG"
+node scripts/registry.mjs --base-url "https://github.com/rzbdz/boardlab-modules-pub/releases/download/$TAG" --check
+```
+
+Review `.build/remote-registry/registry.json` and its `.tgz` files, then publish those exact files as a GitHub Release
+on `main`:
+
+```sh
+gh release create "$TAG" .build/remote-registry/* \
+  --repo rzbdz/boardlab-modules-pub --target main --title "$TAG" \
+  --notes "BoardLab mainline module registry" --latest
+```
+
+Set the mainline server's `BOARDS_OFFICIAL_REGISTRY_URL` to
+`https://github.com/rzbdz/boardlab-modules-pub/releases/latest/download/registry.json`. The release-specific archive
+URLs in the registry continue to address the assets that were checked against their recorded checksums. For each
+subsequent publication, choose a new tag and rerun preparation so the registry points to that release; keep module
+manifest versions in sync with the versions being published.
+
+`node scripts/registry.mjs --base-url HTTPS_DIR --check` rebuilds expected bytes in memory and fails if the prepared
+directory differs. Without `--check`, it writes `.build/remote-registry/registry.json` and one `<id>-<version>.tgz`
+per built mainline module.
 
 ## What is in the market
 
